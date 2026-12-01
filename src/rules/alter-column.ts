@@ -4,6 +4,14 @@
  * Detects:
  * - ALTER COLUMN TYPE (table rewrite, ACCESS EXCLUSIVE)
  * - ALTER COLUMN SET NOT NULL (ACCESS EXCLUSIVE, full table scan)
+ * - ALTER COLUMN SET EXPRESSION / DROP EXPRESSION (generated columns, PG17+)
+ * - ALTER COLUMN SET DEFAULT / DROP DEFAULT (ACCESS EXCLUSIVE, catalog-only)
+ * - ALTER COLUMN ADD GENERATED / SET GENERATED / DROP IDENTITY (ACCESS EXCLUSIVE, catalog-only)
+ *
+ * Lock modes below were checked against AlterTableGetLockLevel in tablecmds.c
+ * (REL_17_STABLE and REL_18_STABLE are identical): AT_SetExpression, AT_DropExpression,
+ * AT_ColumnDefault, AT_AddIdentity, AT_SetIdentity and AT_DropIdentity all take
+ * AccessExclusiveLock.
  *
  * Safe type changes require schema context:
  * - varchar(N) -> text or varchar without length, only when the current column is already text-family
@@ -31,6 +39,7 @@ interface AlterTableCmd {
     subtype: string;
     name?: string;
     behavior: string;
+    missing_ok?: boolean;
     def?: {
       ColumnDef?: {
         typeName?: TypeNameNode;
@@ -198,6 +207,7 @@ export function checkAlterColumn(
   const node = stmt.node as {
     relation: { relname: string };
     cmds: AlterTableCmd[];
+    objtype?: string;
   };
 
   const results: CheckResult[] = [];
@@ -321,6 +331,146 @@ export function checkAlterColumn(
             `-- Set lock_timeout to bound worst-case wait time and avoid blocking concurrent traffic behind a stalled DDL.`,
             `SET lock_timeout = '2s';`,
             `ALTER TABLE ${tableName} ALTER COLUMN ${colName} DROP NOT NULL;`,
+          ],
+        },
+      });
+    }
+
+    // ALTER VIEW ... ALTER COLUMN ... SET/DROP DEFAULT shares these subtypes but is a
+    // view-definition change, not a table lock hazard.
+    if (node.objtype === 'OBJECT_VIEW') continue;
+
+    // PG17+: ALTER COLUMN SET EXPRESSION AS (...). ATExecSetExpression schedules a table
+    // rewrite for a STORED generated column (PG17: `tab->rewrite |= AT_REWRITE_DEFAULT_VAL`;
+    // PG18: `rewrite = (attgenerated == ATTRIBUTE_GENERATED_STORED)`), recomputing every row
+    // and rebuilding every index while ACCESS EXCLUSIVE is held (tablecmds.c, AT_SetExpression
+    // is AccessExclusiveLock in AlterTableGetLockLevel). A PG18 VIRTUAL column does not
+    // rewrite, but the SQL alone does not say which kind the column is, so the worst case
+    // is reported.
+    if (c.subtype === 'AT_SetExpression') {
+      const colName = c.name ?? '<unknown>';
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName,
+        lockMode: LockMode.ACCESS_EXCLUSIVE,
+        blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+        risk: RiskLevel.HIGH,
+        message: `ALTER COLUMN "${colName}" SET EXPRESSION: on a STORED generated column this rewrites the entire table and rebuilds its indexes under ACCESS EXCLUSIVE (PG17+). A PG18 VIRTUAL generated column does not rewrite, but pgfence cannot tell the column kind from the SQL, so the worst case is reported.`,
+        ruleId: 'alter-column-set-expression',
+        safeRewrite: {
+          description: 'Avoid rewriting under ACCESS EXCLUSIVE: introduce the new expression as a separate column, backfill it in batches, then switch readers and drop the old column.',
+          steps: [
+            `-- 1. Add a plain nullable column (metadata only; a STORED generated column would rewrite again).`,
+            `ALTER TABLE ${tableName} ADD COLUMN ${colName}_v2 <type>;`,
+            `-- 2. Keep it in sync for new writes (trigger or application code), then backfill existing rows out-of-band in batches.`,
+            `-- 3. Switch application reads to ${colName}_v2, deploy, and verify.`,
+            `-- 4. Drop the old column in a later migration.`,
+            `-- On PG18+, a VIRTUAL generated column avoids the stored rewrite entirely.`,
+            `-- If the rewrite is acceptable, run it in a maintenance window with: SET lock_timeout = '2s';`,
+          ],
+        },
+      });
+    }
+
+    // ALTER COLUMN DROP EXPRESSION: ATExecDropExpression only clears attgenerated; there
+    // is no rewrite (tablecmds.c). Stored values stay as ordinary data, and inserts that
+    // omitted the column no longer get a computed value. PG18 rejects it on VIRTUAL columns.
+    if (c.subtype === 'AT_DropExpression') {
+      const colName = c.name ?? '<unknown>';
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName,
+        lockMode: LockMode.ACCESS_EXCLUSIVE,
+        blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+        risk: RiskLevel.LOW,
+        message: `ALTER COLUMN "${colName}" DROP EXPRESSION: metadata-only (no rewrite), but ACCESS EXCLUSIVE queues behind every running transaction. Existing values are kept as plain data and inserts that omit the column stop getting a computed value.`,
+        ruleId: 'alter-column-drop-expression',
+        safeRewrite: {
+          description: 'Set lock_timeout so the brief ACCESS EXCLUSIVE lock cannot stall traffic, and make writers supply the value first.',
+          steps: [
+            `-- Deploy writers that set "${colName}" explicitly first.`,
+            `SET lock_timeout = '2s';`,
+            `ALTER TABLE ${tableName} ALTER COLUMN ${colName} DROP EXPRESSION;`,
+          ],
+        },
+      });
+    }
+
+    // ALTER COLUMN SET DEFAULT / DROP DEFAULT: AT_ColumnDefault is AccessExclusiveLock in
+    // AlterTableGetLockLevel (tablecmds.c). Metadata only, no rewrite or scan.
+    // DROP DEFAULT is MEDIUM only when a snapshot proves the column is NOT NULL: inserts
+    // that omit it then start failing with 23502.
+    if (c.subtype === 'AT_ColumnDefault') {
+      const colName = c.name ?? '<unknown>';
+      const isDrop = c.def === undefined;
+      const snapshotColumn = isDrop && schemaLookup && tableKey
+        ? schemaLookup.getColumn(tableKey, colName)
+        : null;
+      const breaksInserts = snapshotColumn !== null && !snapshotColumn.isNullable;
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName,
+        lockMode: LockMode.ACCESS_EXCLUSIVE,
+        blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+        risk: breaksInserts ? RiskLevel.MEDIUM : RiskLevel.LOW,
+        message: !isDrop
+          ? `ALTER COLUMN "${colName}" SET DEFAULT: metadata-only (no rewrite, existing rows are unchanged), but ACCESS EXCLUSIVE queues behind every running transaction. Clients that relied on the previous default now get the new one.`
+          : breaksInserts
+            ? `ALTER COLUMN "${colName}" DROP DEFAULT: the snapshot says this column is NOT NULL, so inserts that omit it will start failing with a not-null violation (23502). Metadata-only, but ACCESS EXCLUSIVE queues behind every running transaction.`
+            : `ALTER COLUMN "${colName}" DROP DEFAULT: metadata-only, but ACCESS EXCLUSIVE queues behind every running transaction. If the column is NOT NULL, inserts that omit it will start failing (23502): provide a schema snapshot to check.`,
+        ruleId: 'alter-column-default',
+        safeRewrite: {
+          description: isDrop
+            ? 'Deploy writers that always supply the column first, then drop the default with a short lock_timeout.'
+            : 'Set lock_timeout so the brief ACCESS EXCLUSIVE lock cannot stall traffic. Deploy application writes that tolerate both defaults first.',
+          steps: [
+            `SET lock_timeout = '2s';`,
+            isDrop
+              ? `ALTER TABLE ${tableName} ALTER COLUMN ${colName} DROP DEFAULT;`
+              : `ALTER TABLE ${tableName} ALTER COLUMN ${colName} SET DEFAULT <new_default>;`,
+            `-- Retry in a loop if lock_timeout expires.`,
+          ],
+        },
+      });
+    }
+
+    // Identity changes on an existing column: AT_AddIdentity, AT_SetIdentity and
+    // AT_DropIdentity are AccessExclusiveLock in AlterTableGetLockLevel (tablecmds.c).
+    // ATExecAddIdentity requires the column to be NOT NULL already and does not rewrite
+    // or scan the table, but the new sequence starts at 1 regardless of existing values.
+    if (c.subtype === 'AT_AddIdentity' || c.subtype === 'AT_SetIdentity' || c.subtype === 'AT_DropIdentity') {
+      const colName = c.name ?? '<unknown>';
+      const isAdd = c.subtype === 'AT_AddIdentity';
+      const isDrop = c.subtype === 'AT_DropIdentity';
+      const action = isAdd ? 'ADD GENERATED AS IDENTITY' : isDrop ? 'DROP IDENTITY' : 'SET GENERATED / identity option';
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName,
+        lockMode: LockMode.ACCESS_EXCLUSIVE,
+        blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+        risk: isDrop ? RiskLevel.MEDIUM : RiskLevel.LOW,
+        message: isAdd
+          ? `ALTER COLUMN "${colName}" ${action}: no rewrite or scan (the column must already be NOT NULL), but ACCESS EXCLUSIVE queues behind every running transaction, and the new identity sequence starts at 1 regardless of existing values, so move it past the current maximum.`
+          : isDrop
+            ? `ALTER COLUMN "${colName}" ${action}: metadata-only, but ACCESS EXCLUSIVE queues behind every running transaction, and inserts that rely on the generator will start failing because the column stays NOT NULL with no default.`
+            : `ALTER COLUMN "${colName}" ${action}: metadata-only, but ACCESS EXCLUSIVE queues behind every running transaction.`,
+        ruleId: 'alter-column-identity',
+        safeRewrite: {
+          description: 'Identity changes are catalog-only. Set lock_timeout, and for ADD GENERATED enforce NOT NULL and align the sequence with existing data first.',
+          steps: [
+            ...(isAdd
+              ? [
+                  `-- The column must already be NOT NULL (use the CHECK ... NOT VALID + VALIDATE recipe if it is not).`,
+                  `-- After adding the identity, move its sequence past existing values:`,
+                  `--   SELECT setval(pg_get_serial_sequence('${tableName}', '${colName}'), (SELECT max(${colName}) FROM ${tableName}));`,
+                ]
+              : []),
+            `SET lock_timeout = '2s';`,
+            `-- Retry in a loop if lock_timeout expires.`,
           ],
         },
       });

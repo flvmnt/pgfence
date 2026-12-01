@@ -14,7 +14,7 @@ This tracked reference keeps the shipped open-source rule families easy to audit
 
 ### ALTER COLUMN checks
 
-`ALTER COLUMN checks` cover type changes, `SET NOT NULL`, `DROP NOT NULL`, `SET DEFAULT`, and cases where schema snapshots can turn a heuristic warning into a more definitive result.
+`ALTER COLUMN checks` cover type changes, `SET NOT NULL`, `DROP NOT NULL`, `SET DEFAULT` and `DROP DEFAULT`, `SET EXPRESSION` and `DROP EXPRESSION` on generated columns, identity changes, and cases where schema snapshots can turn a heuristic warning into a more definitive result.
 
 ### ALTER TYPE ... ADD VALUE (enum)
 
@@ -30,7 +30,7 @@ This tracked reference keeps the shipped open-source rule families easy to audit
 
 ### Destructive operation checks
 
-`Destructive operation checks` cover `DROP TABLE`, `DROP SCHEMA`, `DROP COLUMN`, `TRUNCATE`, dangerous `DELETE`, and similar operations where the migration is intentionally destructive or easy to misuse.
+`Destructive operation checks` cover `DROP TABLE`, `DROP SCHEMA`, `DROP COLUMN`, `TRUNCATE`, dangerous `DELETE`, `DROP ... CASCADE`, drops of views, sequences, types, domains, extensions and functions, and similar operations where the migration is intentionally destructive or easy to misuse.
 
 ### Partition operations (ATTACH/DETACH)
 
@@ -50,7 +50,7 @@ This tracked reference keeps the shipped open-source rule families easy to audit
 
 ### RENAME checks
 
-`RENAME checks` cover column, table, and schema rename operations, including version-sensitive guidance where a rename is instant but still disruptive at the application layer.
+`RENAME checks` cover column, table, and schema rename operations, including version-sensitive guidance where a rename is instant but still disruptive at the application layer. Renames of indexes, views, sequences, types, functions, triggers, policies and constraints, and `SET SCHEMA` moves, are reported as compatibility hazards.
 
 ### Trigger operations
 

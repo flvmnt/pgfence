@@ -467,4 +467,22 @@ CREATE INDEX idx ON users (x);`;
     expect(check!.risk).toBe(RiskLevel.CRITICAL);
     expect(check!.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
   });
+
+  it('does not suppress findings after CREATE TABLE IF NOT EXISTS', async () => {
+    const result = await analyzeText({
+      content: 'CREATE TABLE IF NOT EXISTS big (id bigint, v text);\nCREATE INDEX idx_big_v ON big (v);\n',
+      filePath: 'migrations/001.sql',
+      config: defaultConfig,
+    });
+    expect(result.checks.find((c) => c.ruleId === 'create-index-not-concurrent')).toBeDefined();
+  });
+
+  it('still suppresses findings after a plain CREATE TABLE', async () => {
+    const result = await analyzeText({
+      content: 'CREATE TABLE fresh (id bigint, v text);\nCREATE INDEX idx_fresh_v ON fresh (v);\n',
+      filePath: 'migrations/001.sql',
+      config: defaultConfig,
+    });
+    expect(result.checks.find((c) => c.ruleId === 'create-index-not-concurrent')).toBeUndefined();
+  });
 });

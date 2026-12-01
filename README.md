@@ -425,6 +425,21 @@ These ship in v0.6 and are not flagged by Eugene, Squawk, pgrubic, or strong_mig
 | 48 | `CREATE POLICY` | ACCESS EXCLUSIVE (brief) | MEDIUM | Inert until RLS is enabled; verify ordering with `ALTER TABLE ENABLE ROW LEVEL SECURITY` |
 | 49 | `CREATE TYPE ... AS ENUM` | n/a | LOW | Postgres has no `ALTER TYPE ... DROP VALUE`; prefer lookup table or CHECK constraint for evolving sets |
 
+### Generated columns, defaults, identity, drops, renames and replication
+
+| # | Pattern | Lock Mode | Risk | Safe Alternative |
+|---|---------|-----------|------|------------------|
+| 60 | `ALTER COLUMN ... SET EXPRESSION AS (...)` (PG17+, `alter-column-set-expression`) | ACCESS EXCLUSIVE | HIGH | Rewrites the table for a STORED generated column; add a new column, backfill, swap (a PG18 VIRTUAL column does not rewrite) |
+| 61 | `ALTER COLUMN ... DROP EXPRESSION` (`alter-column-drop-expression`) | ACCESS EXCLUSIVE (brief) | LOW | No rewrite; set `lock_timeout`, make writers supply the value first |
+| 62 | `ALTER COLUMN ... SET DEFAULT` / `DROP DEFAULT` (`alter-column-default`) | ACCESS EXCLUSIVE (brief) | LOW (MEDIUM for DROP DEFAULT on a NOT NULL column proven by `--snapshot`) | Catalog-only; set `lock_timeout`, deploy writers first |
+| 63 | `ALTER COLUMN ... ADD GENERATED` / `SET GENERATED` / `DROP IDENTITY` (`alter-column-identity`) | ACCESS EXCLUSIVE (brief) | LOW (MEDIUM for DROP IDENTITY) | No rewrite (column must already be NOT NULL); the new sequence starts at 1, so align it with existing data |
+| 64 | `DROP ... CASCADE` on views, types, domains, extensions, functions, indexes and more (`drop-cascade`) | ACCESS EXCLUSIVE on every dependent | HIGH | Never CASCADE in a migration; drop dependents explicitly, then the object |
+| 65 | `DROP VIEW` / `MATERIALIZED VIEW` / `SEQUENCE` / `TYPE` / `DOMAIN` / `EXTENSION` / `FUNCTION` (`drop-object`) | ACCESS EXCLUSIVE on the object | MEDIUM | Remove all uses first, drop in a later release; objects created earlier in the same file are not reported |
+| 66 | `ALTER ... SET SCHEMA` (`set-schema`) | ACCESS EXCLUSIVE | HIGH | Expand and contract: keep the old path working until callers have moved |
+| 67 | `ALTER INDEX` / `VIEW` / `SEQUENCE` / `TYPE` / `FUNCTION` / `TRIGGER` / `POLICY ... RENAME`, `RENAME CONSTRAINT` (`rename-object`) | ACCESS EXCLUSIVE (SHARE UPDATE EXCLUSIVE for `ALTER INDEX`) | MEDIUM | Compatibility hazard: introduce the new name, migrate callers, retire the old name |
+| 68 | `REPLICA IDENTITY NOTHING` (`replica-identity-nothing`) | ACCESS EXCLUSIVE (brief) | MEDIUM | Use the primary key (`DEFAULT`) or `USING INDEX` on a unique NOT NULL index |
+| 69 | `CREATE TABLE` without a primary key or unique NOT NULL key (`create-table-no-primary-key`) | none | LOW | Declare a key; not reported for temp, unlogged, partition and `LIKE` tables or when the same file adds a key later |
+
 ### Transaction & Policy Checks
 
 | # | Pattern | Severity |

@@ -27,6 +27,9 @@ import { checkRefreshMatView } from './rules/refresh-matview.js';
 import { checkTrigger } from './rules/trigger.js';
 import { checkPartition } from './rules/partition.js';
 import { checkProdFootguns } from './rules/prod-footguns.js';
+import { checkDropObject } from './rules/drop-object.js';
+import { checkRenameObject } from './rules/rename-object.js';
+import { createdObjectKeys, keyAddedLater, lastKeyAddedAt } from './object-ref.js';
 import { checkPolicies } from './rules/policy.js';
 import { fetchTableStats } from './db-stats.js';
 import { getAnalysisHooks } from './analysis-hooks.js';
@@ -187,11 +190,6 @@ export async function analyze(
 
   const results: AnalysisResult[] = [];
 
-  // Gap 8: Cross-file migration state - track tables created across files
-  // so that operations on newly-created tables in later files are suppressed.
-  const crossFileCreatedTables = new Set<string>();
-  const crossFileWrittenTables = new Set<string>();
-
   for (const filePath of filePaths) {
     // A file that cannot be READ is a hard error (the caller passed a bad path)
     // and intentionally rejects. A SOURCE parse error inside an ORM extractor is
@@ -218,25 +216,32 @@ export async function analyze(
     // Track tables created in this migration for visibility logic (Eugene's pattern).
     // Operations on newly-created tables don't need safety warnings since
     // the table has no existing data or concurrent readers.
-    // Gap 8: merge cross-file created tables from earlier files in the batch.
-    const createdTables = new Set<string>(crossFileCreatedTables);
-    const writtenTables = new Set<string>(crossFileWrittenTables);
+    // Deliberately per-file: in CI each migration file is applied at a different time to
+    // a database where earlier migrations have already run and the table holds data, so a
+    // table created in an EARLIER file of the batch is NOT new when a later file touches it.
+    const createdTables = new Set<string>();
+    const writtenTables = new Set<string>();
 
     // Apply statement-level rules (respecting inline ignore directives + visibility logic)
     const checks: CheckResult[] = [];
+    // Non-table objects (views, sequences, types, functions, ...) created earlier in THIS file,
+    // so dropping them again is recognised as migration-local.
+    const createdObjects = new Set<string>();
+    const keyAddedAt = lastKeyAddedAt(stmts);
     for (const [stmtIndex, stmt] of stmts.entries()) {
       const stmtTableKey = getStatementTableKey(stmt);
+      for (const key of createdObjectKeys(stmt)) createdObjects.add(key);
       const visibilityKeys = getVisibilityTableKeys(stmt);
-      if (stmt.nodeType === 'CreateStmt') {
+      // CREATE TABLE IF NOT EXISTS is a no-op when the table already exists, so it does
+      // not prove the table is new: later statements on it keep their findings.
+      if (stmt.nodeType === 'CreateStmt' && (stmt.node as { if_not_exists?: boolean }).if_not_exists !== true) {
         for (const key of visibilityKeys) {
           createdTables.add(key);
-          crossFileCreatedTables.add(key);
         }
       }
       if (isDataModifyingStatement(stmt)) {
         for (const key of visibilityKeys) {
           writtenTables.add(key);
-          crossFileWrittenTables.add(key);
         }
       }
 
@@ -256,7 +261,7 @@ export async function analyze(
         continue;
       }
 
-      const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup);
+      const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup, createdObjects);
       // Gap 14: Run plugin rules alongside built-in rules
       if (plugins.rules.length > 0) {
         builtInChecks.push(...runPluginRules(plugins.rules, stmt, config, extraction.warnings, filePath));
@@ -266,6 +271,8 @@ export async function analyze(
         // Filter: inline ignore directives
         // '*' = suppress all (bare -- pgfence-ignore), or match specific ruleId
         if (stmt.ignoredRules?.includes('*') || stmt.ignoredRules?.includes(check.ruleId)) continue;
+        // A keyless CREATE TABLE is fine when the same file adds a primary key (or replica identity) afterwards.
+        if (check.ruleId === 'create-table-no-primary-key' && keyAddedLater(keyAddedAt, check.tableName, stmtIndex)) continue;
         // Filter: visibility logic - skip warnings for tables created in this migration
         // (but best-practice checks with appliesToNewTables still fire)
         const visibilityKey = getCheckVisibilityKey(stmt, check.tableName);
@@ -423,6 +430,7 @@ export function applyRules(
   stmt: ParsedStatement,
   config: PgfenceConfig,
   schemaLookup?: SchemaLookup,
+  createdObjects?: ReadonlySet<string>,
 ): CheckResult[] {
   const results: CheckResult[] = [];
   results.push(...checkAddColumn(stmt, config));
@@ -440,6 +448,8 @@ export function applyRules(
   results.push(...checkTrigger(stmt));
   results.push(...checkPartition(stmt, config));
   results.push(...checkProdFootguns(stmt));
+  results.push(...checkDropObject(stmt, createdObjects));
+  results.push(...checkRenameObject(stmt));
   results.push(...checkDomainConstraint(stmt));
   return results;
 }
