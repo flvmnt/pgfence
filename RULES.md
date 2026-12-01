@@ -227,7 +227,7 @@ for the whole backfill.
 
 - `CREATE UNLOGGED TABLE`: truncated after a crash and not replicated to standbys (`sql-createtable`). MEDIUM. `ALTER TABLE ... SET LOGGED / UNLOGGED` is the separate `set-logged-unlogged` rewrite.
 - `autovacuum_enabled = false` (via `ALTER TABLE SET` or `CREATE TABLE WITH`): the lock is SHARE UPDATE EXCLUSIVE, the hazard is bloat and stale statistics. MEDIUM. Tune thresholds instead.
-- `SECURITY DEFINER` functions without `SET search_path`: privilege escalation through objects that shadow the ones the function uses (`sql-createfunction`, "Writing SECURITY DEFINER Functions Safely"). MEDIUM; LOW advisory when `search_path` does not end in `pg_temp`. A security finding, not a lock finding.
+- `SECURITY DEFINER` functions without `SET search_path`: privilege escalation through objects that shadow the ones the function uses (`sql-createfunction`, "Writing SECURITY DEFINER Functions Safely"). MEDIUM; LOW advisory when `search_path` does not end in `pg_temp`, including an empty `search_path = ''` (PostgreSQL searches the temporary schema first for relations and types unless `pg_temp` is listed). A security finding, not a lock finding.
 - Identifiers longer than 63 bytes are silently truncated (`NAMEDATALEN - 1`, bytes not characters). LOW. Two long names sharing a 63-byte prefix collide.
 
 ### Statement shape

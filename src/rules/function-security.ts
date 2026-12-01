@@ -14,11 +14,15 @@
  * is searched first by default, and is normally writable by anyone. A secure arrangement can be
  * obtained by forcing the temporary schema to be searched last. To do this, write pg_temp as the
  * last entry in search_path." The same page recommends revoking the default PUBLIC EXECUTE
- * privilege. namespace.c recomputes the path with the temporary schema first unless pg_temp is
- * listed explicitly, which is why an explicit search_path that omits pg_temp is still advisory.
+ * privilege. The runtime-config page for search_path adds: "If [pg_temp] is not listed in the path
+ * then it is searched first (even before pg_catalog). However, the temporary schema is only
+ * searched for relation ... and data type names." namespace.c recomputes the path with the
+ * temporary schema first unless pg_temp is listed explicitly, which is why an explicit
+ * search_path that omits pg_temp is still advisory, and that includes an EMPTY search_path: it
+ * does not list pg_temp, so an unqualified table or type name in the body can still be shadowed by
+ * a temporary object. The advisory fix is to list pg_temp (SET search_path = pg_temp).
  *
- * Deliberately not flagged: an empty search_path (every reference must be schema-qualified, so
- * nothing can be shadowed) and SET search_path FROM CURRENT (pinned to the session value, which a
+ * Deliberately not flagged: SET search_path FROM CURRENT (pinned to the session value, which a
  * static check cannot see). ALTER FUNCTION ... SECURITY DEFINER is not checked because an
  * existing function may already carry its own search_path setting.
  */
@@ -100,12 +104,16 @@ export function checkFunctionSecurity(stmt: ParsedStatement): CheckResult[] {
 
   if (searchPathSet.kind === 'VAR_SET_VALUE') {
     const entries = searchPathEntries(searchPathSet.args ?? []);
-    // An empty path forces schema-qualified references and cannot be shadowed.
-    if (entries.length > 0 && entries[entries.length - 1] !== 'pg_temp') {
+    // An empty path does not list pg_temp either, so the temporary schema is still searched
+    // first (for relations and types): treat it like any path that does not end in pg_temp.
+    if (entries[entries.length - 1] !== 'pg_temp') {
+      const isEmpty = entries.length === 0;
       return [{
         ...base,
         risk: RiskLevel.LOW,
-        message: `CREATE ${kind} "${name}" is SECURITY DEFINER with search_path (${entries.join(', ')}) that does not end in pg_temp: the temporary schema is then searched first, which the PostgreSQL documentation advises against for SECURITY DEFINER functions. Advisory, not a lock issue`,
+        message: isEmpty
+          ? `CREATE ${kind} "${name}" is SECURITY DEFINER with an empty search_path: an empty path does not list pg_temp, so the temporary schema is still searched first for relation and type names and an unqualified table or type in the body can be shadowed by a temporary object. List pg_temp explicitly. Advisory, not a lock issue`
+          : `CREATE ${kind} "${name}" is SECURITY DEFINER with search_path (${entries.join(', ')}) that does not end in pg_temp: the temporary schema is then searched first, which the PostgreSQL documentation advises against for SECURITY DEFINER functions. Advisory, not a lock issue`,
         safeRewrite: {
           description: 'List pg_temp as the last entry of the function search_path',
           steps: [
