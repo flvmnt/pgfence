@@ -93,6 +93,16 @@ export function checkMergeAlterTable(stmts: ParsedStatement[]): Map<ParsedStatem
     }
 
     const tableName = node.relation?.relname ?? null;
+    // SET NOT NULL scans only when no validated CHECK (col IS NOT NULL) proves the column
+    // non-null (tablecmds.c ATExecSetNotNull, PG12+). This rule has no view of that proof, so
+    // the wording must not state a scan as certain when SET NOT NULL is the reason it fired.
+    const sharing = (node.cmds ?? []).filter(sharesScanOrRewrite);
+    const hasSetNotNull = sharing.some((cmd) => cmd.AlterTableCmd?.subtype === 'AT_SetNotNull');
+    const onlySetNotNull = sharing.every((cmd) => cmd.AlterTableCmd?.subtype === 'AT_SetNotNull');
+    const setNotNullNote = hasSetNotNull
+      ? ' (SET NOT NULL scans unless a validated CHECK (col IS NOT NULL) already proves the column non-null, PG12+)'
+      : '';
+    const verb = onlySetNotNull ? 'may scan' : 'scans or rewrites';
     results.set(stmt, [{
       statement: stmt.sql,
       statementPreview: makePreview(stmt.sql),
@@ -100,7 +110,7 @@ export function checkMergeAlterTable(stmts: ParsedStatement[]): Map<ParsedStatem
       lockMode: LockMode.ACCESS_EXCLUSIVE,
       blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
       risk: RiskLevel.LOW,
-      message: `ALTER TABLE "${tableName}" again: this statement scans or rewrites the table separately from "${makePreview(first.sql, 60)}". Actions listed in one ALTER TABLE share a single scan or rewrite, so merging them costs one pass and one lock acquisition instead of several`,
+      message: `ALTER TABLE "${tableName}" again: this statement ${verb} the table separately from "${makePreview(first.sql, 60)}"${setNotNullNote}. Actions listed in one ALTER TABLE share a single scan or rewrite, so merging them costs one pass and one lock acquisition instead of several`,
       ruleId: 'merge-alter-table',
       safeRewrite: {
         description: 'Combine the actions into one ALTER TABLE statement',

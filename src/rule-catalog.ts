@@ -60,6 +60,7 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'add-column-stored-generated': L('ADD COLUMN GENERATED ALWAYS AS ... STORED', 'A stored generated column is computed for every existing row, which rewrites the table under an ACCESS EXCLUSIVE lock.'),
   'add-column-identity': L('ADD COLUMN with an identity', 'Adding an identity column populates every existing row from a sequence, which rewrites the table under an ACCESS EXCLUSIVE lock.'),
   'add-column-inline-unique': L('ADD COLUMN with inline UNIQUE', 'An inline UNIQUE constraint builds a unique index while holding an ACCESS EXCLUSIVE lock. Create the index concurrently and attach it with USING INDEX.'),
+  'add-column-inline-check': L('ADD COLUMN with an inline CHECK', 'An inline CHECK on a new column is validated against every existing row while the ALTER holds an ACCESS EXCLUSIVE lock. Add the column, then add the CHECK as NOT VALID and validate it separately.'),
   'add-column-inline-foreign-key': L('ADD COLUMN with an inline foreign key', 'An inline REFERENCES validates against the referenced table while locks are held. Add the column, then add the foreign key as NOT VALID and validate it separately.'),
   'add-column-inline-foreign-key-not-valid': L('ADD COLUMN with an inline foreign key marked NOT VALID', 'The foreign key skips validation, but the ALTER still takes an ACCESS EXCLUSIVE lock on the table.'),
   'add-column-constrained-domain': L('ADD COLUMN using a domain with constraints', 'Adding a column of a constrained domain validates the domain constraint against existing rows and can rewrite the table under an ACCESS EXCLUSIVE lock.'),
@@ -94,7 +95,7 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'rename-schema': L('RENAME SCHEMA', 'Breaks every query that qualifies objects with the old schema name.'),
 
   // Enums
-  'alter-enum-add-value': L('ALTER TYPE ADD VALUE', 'On PostgreSQL 12 and later the new value is added instantly but cannot be used in the same transaction. Before PostgreSQL 12 the statement takes an ACCESS EXCLUSIVE lock on the type and cannot run in a transaction block.'),
+  'alter-enum-add-value': L('ALTER TYPE ADD VALUE', 'The statement takes an EXCLUSIVE lock on the type object, not on any table. On PostgreSQL 12 and later the new value is added instantly but cannot be used in the same transaction. Before PostgreSQL 12 the statement cannot run inside a transaction block.'),
   'alter-enum-no-ordering': L('ALTER TYPE ADD VALUE without explicit ordering', 'Without BEFORE or AFTER the new value is appended at the end of the enum ordering. Enum value positions are permanent.'),
   'create-enum-type': L('CREATE TYPE AS ENUM', 'Enum values cannot be removed once added. Consider a lookup table if the set of values will change.'),
 
@@ -188,7 +189,7 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'drop-cascade': L('DROP ... CASCADE', 'CASCADE silently drops every dependent object, each under an ACCESS EXCLUSIVE lock. Drop dependents explicitly so the migration shows what it removes.'),
   'drop-object': L('DROP VIEW, SEQUENCE, TYPE, FUNCTION or similar', 'Dropping a view, sequence, type, domain, extension or function breaks any application code still using it. Remove all uses first and drop in a later release.'),
   'set-schema': L('ALTER ... SET SCHEMA', 'Moving an object to another schema breaks every query that names it with the old schema. Keep the old path working until callers have moved.'),
-  'rename-object': L('RENAME of an index, view, sequence, type, function, constraint, trigger or policy', 'Renaming breaks code that uses the old name. Index renames take SHARE UPDATE EXCLUSIVE; constraint, trigger and policy renames take ACCESS EXCLUSIVE on the table.'),
+  'rename-object': L('RENAME of an index, view, sequence, type, function, constraint, trigger or policy', 'Renaming breaks code that uses the old name. Index renames take SHARE UPDATE EXCLUSIVE on PG12 and later (ACCESS EXCLUSIVE on the index before that); constraint, trigger and policy renames take ACCESS EXCLUSIVE on the table.'),
 
   // Added in 0.9: replication and table shape
   'replica-identity-nothing': L('REPLICA IDENTITY NOTHING', 'With no replica identity, UPDATE and DELETE fail on a table that is part of a publication. Use the primary key (DEFAULT) or a unique NOT NULL index.'),

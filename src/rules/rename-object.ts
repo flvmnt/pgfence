@@ -14,6 +14,8 @@
  * - RenameRelation (tablecmds.c): ALTER TABLE/VIEW/MATERIALIZED VIEW/SEQUENCE/FOREIGN TABLE
  *   RENAME takes AccessExclusiveLock on the relation; ALTER INDEX RENAME takes only
  *   ShareUpdateExclusiveLock on the index ("For indexes, we can use a reduced lock level").
+ *   That reduced lock appeared in REL_12; REL_11 took AccessExclusiveLock for indexes too,
+ *   so the index rename branches on config.minPostgresVersion.
  * - RenameConstraint (tablecmds.c): AccessExclusiveLock on the table. The same holds for
  *   ALTER TRIGGER ... RENAME (renametrig, trigger.c) and ALTER POLICY ... RENAME
  *   (rename_policy, policy.c).
@@ -25,7 +27,7 @@
  */
 
 import type { ParsedStatement } from '../parser.js';
-import type { BlockedOperations, CheckResult } from '../types.js';
+import type { BlockedOperations, CheckResult, PgfenceConfig } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
 
@@ -93,7 +95,7 @@ function objectName(object: NameNode | undefined): string | null {
   return object.String?.sval ?? null;
 }
 
-export function checkRenameObject(stmt: ParsedStatement): CheckResult[] {
+export function checkRenameObject(stmt: ParsedStatement, config?: PgfenceConfig): CheckResult[] {
   if (stmt.nodeType === 'RenameStmt') {
     const node = stmt.node as {
       renameType?: string;
@@ -116,7 +118,16 @@ export function checkRenameObject(stmt: ParsedStatement): CheckResult[] {
     let lockMode: LockMode;
     let blocks: BlockedOperations;
     let lockNote: string;
-    if (kind.lock === 'index') {
+    // The reduced index lock exists only from REL_12: RenameRelation() there has
+    // `lockmode = is_index_stmt ? ShareUpdateExclusiveLock : AccessExclusiveLock`,
+    // while REL_11 always took AccessExclusiveLock. A migration that may still run on
+    // PG < 12 therefore has to assume the stronger lock.
+    const indexRenameIsReduced = config === undefined || config.minPostgresVersion >= 12;
+    if (kind.lock === 'index' && !indexRenameIsReduced) {
+      lockMode = LockMode.ACCESS_EXCLUSIVE;
+      blocks = getBlockedOperations(LockMode.ACCESS_EXCLUSIVE);
+      lockNote = 'takes ACCESS EXCLUSIVE on the index before PG12 (the reduced SHARE UPDATE EXCLUSIVE lock needs PG12+), so queries that use the index wait behind it';
+    } else if (kind.lock === 'index') {
       lockMode = LockMode.SHARE_UPDATE_EXCLUSIVE;
       blocks = getBlockedOperations(LockMode.SHARE_UPDATE_EXCLUSIVE);
       lockNote = 'takes only SHARE UPDATE EXCLUSIVE on the index, so queries keep running';

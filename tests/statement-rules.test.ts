@@ -368,6 +368,24 @@ describe('security-definer-search-path', () => {
     expect(check.message).toContain('pg_temp');
   });
 
+  // Runtime config docs (search_path): "If [pg_temp] is not listed in the path then it is searched
+  // first (even before pg_catalog). However, the temporary schema is only searched for relation ...
+  // and data type names." An empty path does not list it, so unqualified relation names in the
+  // body can still be shadowed by a temporary table.
+  it('gives a LOW advisory for an empty search_path, which still searches pg_temp first', async () => {
+    for (const value of ["''", "TO ''"]) {
+      const [check] = checks(
+        await run(`CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path ${value.startsWith('TO') ? '' : '= '}${value} ${body};`),
+        'security-definer-search-path',
+      );
+      expect(check, value).toBeDefined();
+      expect(check.risk).toBe(RiskLevel.LOW);
+      expect(check.message).toContain('empty search_path');
+      expect(check.message).toContain('pg_temp');
+      expect(check.safeRewrite?.steps.join(' ')).toContain('SET search_path = pg_temp');
+    }
+  });
+
   it('gives a LOW advisory when pg_temp is first', async () => {
     const result = await run(`CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = pg_temp, public ${body};`);
     expect(checks(result, 'security-definer-search-path')[0]?.risk).toBe(RiskLevel.LOW);
@@ -376,7 +394,7 @@ describe('security-definer-search-path', () => {
   it.each([
     `CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp ${body};`,
     `CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = 'pg_catalog, pg_temp' ${body};`,
-    `CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = '' ${body};`,
+    `CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = pg_temp ${body};`,
     `CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path FROM CURRENT ${body};`,
     `CREATE FUNCTION f() RETURNS text LANGUAGE sql ${body};`,
     `CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY INVOKER ${body};`,
@@ -500,6 +518,25 @@ ALTER TABLE users ALTER COLUMN b SET NOT NULL;`);
     expect(found).toHaveLength(1);
     expect(found[0].risk).toBe(RiskLevel.LOW);
     expect(found[0].message).toContain('ALTER COLUMN a SET NOT NULL');
+  });
+
+  // tablecmds.c ATExecSetNotNull(): PG12+ skips the phase 3 scan when a validated CHECK proves
+  // the column non-null, and this rule cannot see that proof, so it must not claim a scan.
+  it('words SET NOT NULL as a possible scan, not a certain one', async () => {
+    const result = await run(`ALTER TABLE users ALTER COLUMN a SET NOT NULL;
+ALTER TABLE users ALTER COLUMN b SET NOT NULL;`);
+    const [found] = checks(result, 'merge-alter-table');
+    expect(found.message).toContain('may scan');
+    expect(found.message).toContain('unless a validated CHECK');
+    expect(found.message).not.toContain('scans or rewrites the table separately');
+  });
+
+  it('keeps the definite wording for type changes', async () => {
+    const result = await run(`ALTER TABLE users ALTER COLUMN a TYPE bigint;
+ALTER TABLE users ALTER COLUMN b TYPE bigint;`);
+    const [found] = checks(result, 'merge-alter-table');
+    expect(found.message).toContain('scans or rewrites the table separately');
+    expect(found.message).not.toContain('unless a validated CHECK');
   });
 
   it('fires on repeated type changes and validated CHECK adds, and across schema-less case differences only once', async () => {

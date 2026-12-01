@@ -3,6 +3,7 @@
  *
  * Detects:
  * - DROP ... CASCADE on any object except tables and schemas (drop-cascade, HIGH; includes DROP INDEX ... CASCADE, which drops constraints)
+ * - DROP INDEX CONCURRENTLY ... CASCADE, which PostgreSQL rejects (drop-cascade, HIGH, reported as a failing statement)
  * - DROP VIEW / MATERIALIZED VIEW / SEQUENCE / TYPE / DOMAIN / EXTENSION / FUNCTION / PROCEDURE (drop-object, MEDIUM)
  *
  * DROP TABLE, DROP SCHEMA [CASCADE], DROP INDEX, DROP TRIGGER, DROP POLICY and
@@ -65,6 +66,7 @@ export function checkDropObject(
     removeType?: string;
     behavior?: string;
     missing_ok?: boolean;
+    concurrent?: boolean;
   };
   const removeType = node.removeType ?? '';
   const isCascade = node.behavior === 'DROP_CASCADE';
@@ -77,7 +79,45 @@ export function checkDropObject(
     const { name, key } = describeDroppedObject(removeType, object);
     if (key !== null && createdObjects?.has(key)) continue;
 
+    // DROP INDEX CONCURRENTLY ... CASCADE never runs: RemoveRelations() (tablecmds.c,
+    // REL_17_STABLE and REL_18_STABLE) raises "DROP INDEX CONCURRENTLY does not support
+    // CASCADE" before taking any lock on the index (ShareUpdateExclusiveLock is only the
+    // mode it would have used). Report it as a statement PostgreSQL rejects, not as an
+    // ACCESS EXCLUSIVE drop. The docs say the same: "the CASCADE option is not supported".
+    if (isCascade && removeType === 'OBJECT_INDEX' && node.concurrent === true) {
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName: null,
+        lockMode: LockMode.SHARE_UPDATE_EXCLUSIVE,
+        blocks: getBlockedOperations(LockMode.SHARE_UPDATE_EXCLUSIVE),
+        risk: RiskLevel.HIGH,
+        message: `DROP INDEX CONCURRENTLY "${name}" CASCADE: PostgreSQL rejects this statement ("DROP INDEX CONCURRENTLY does not support CASCADE"), so the migration fails with an error and drops nothing`,
+        ruleId: 'drop-cascade',
+        safeRewrite: {
+          description: 'DROP INDEX CONCURRENTLY cannot cascade: find what depends on the index, drop those objects explicitly, then drop the index without CASCADE.',
+          steps: [
+            `-- 1. Find what depends on "${name}" (for example a foreign key that relies on it as its unique index).`,
+            `-- 2. Drop or migrate each dependent explicitly in its own migration.`,
+            `-- 3. Drop the index concurrently, without CASCADE and outside a transaction:`,
+            `DROP INDEX CONCURRENTLY IF EXISTS ${name};`,
+          ],
+        },
+      });
+      continue;
+    }
+
     if (isCascade) {
+      // A dropped index takes its dependents with it, but never table columns: what depends
+      // on an index is chiefly foreign keys that use it as their referenced unique index
+      // (conindid, DEPENDENCY_NORMAL) and attached partition indexes. A constraint-owned index
+      // cannot be dropped directly at all, CASCADE or not.
+      const dependents = removeType === 'OBJECT_INDEX'
+        ? 'every object that depends on it (foreign keys that rely on it as their unique index, attached partition indexes)'
+        : 'every object that depends on it (table columns and their data, views, functions, constraints)';
+      const lockScope = removeType === 'OBJECT_INDEX'
+        ? 'takes ACCESS EXCLUSIVE on the indexed table and on each table whose foreign key is dropped'
+        : 'takes ACCESS EXCLUSIVE on each affected table';
       results.push({
         statement: stmt.sql,
         statementPreview: makePreview(stmt.sql),
@@ -85,7 +125,7 @@ export function checkDropObject(
         lockMode: LockMode.ACCESS_EXCLUSIVE,
         blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
         risk: RiskLevel.HIGH,
-        message: `DROP ${label} "${name}" CASCADE: silently drops every object that depends on it (table columns and their data, views, functions, constraints) and takes ACCESS EXCLUSIVE on each affected table`,
+        message: `DROP ${label} "${name}" CASCADE: silently drops ${dependents} and ${lockScope}`,
         ruleId: 'drop-cascade',
         safeRewrite: {
           description: 'Never CASCADE in a migration: list the dependents, drop or migrate each one explicitly, then drop the object without CASCADE.',

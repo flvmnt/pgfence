@@ -25,9 +25,12 @@
  * count.
  *
  * Safe type changes require schema context:
- * - varchar(N) -> text or varchar without length, only when the current column is already text-family
- * - varchar(N) -> varchar(M) where M > N, only when the current length is known
- * - numeric(P,S) -> numeric(P2,S) where P2 > P, only when the current precision is known
+ * - varchar(N) -> text or varchar without length, only when the current column is varchar or text
+ *   (character(n) is NOT binary coercible to text/varchar: pg_cast.dat uses text(bpchar))
+ * - varchar(N) -> varchar(M) where M >= N, only when the current length is known (varchar_support)
+ * - numeric(P,S) -> numeric(P2,S) where P2 >= P, only when the current precision is known
+ *   (numeric_support in numeric.c: same scale and precision not decreasing)
+ * - any USING clause other than a bare reference to the same column forces a rewrite
  *
  * When source schema is unavailable, we default to HIGH risk rather than
  * understating the chance of a table rewrite.
@@ -47,6 +50,11 @@ interface TypeNameNode {
   typmods?: Array<{ A_Const?: { ival?: { ival: number } } }>;
 }
 
+interface UsingExprNode {
+  ColumnRef?: { fields?: Array<{ String?: { sval: string } }> };
+  TypeCast?: { arg?: UsingExprNode; typeName?: TypeNameNode };
+}
+
 interface AlterTableCmd {
   AlterTableCmd: {
     subtype: string;
@@ -56,6 +64,8 @@ interface AlterTableCmd {
     def?: {
       ColumnDef?: {
         typeName?: TypeNameNode;
+        /** The USING expression of ALTER COLUMN ... TYPE ... USING expr. */
+        raw_default?: UsingExprNode;
       };
     };
   };
@@ -64,6 +74,8 @@ interface AlterTableCmd {
 interface TargetType {
   name: string;
   modifier: number | null;
+  /** Second type modifier (numeric scale); null when absent. */
+  modifier2: number | null;
 }
 
 /**
@@ -85,22 +97,58 @@ function extractTargetType(def: AlterTableCmd['AlterTableCmd']['def']): TargetTy
 
   const typmods = typeName.typmods ?? [];
   const firstMod = typmods[0]?.A_Const?.ival?.ival ?? null;
+  const secondMod = typmods[1]?.A_Const?.ival?.ival ?? null;
 
-  return { name, modifier: firstMod };
+  return { name, modifier: firstMod, modifier2: secondMod };
 }
 
 /**
- * Determine the risk level for an ALTER COLUMN TYPE based on the target type.
+ * Does the USING clause of ALTER COLUMN TYPE change the column contents?
  *
- * Without the source type (which is not available from the AST), we classify
- * based on what we can determine from the target alone:
+ * ALTER TABLE docs: a rewrite is skipped only "if the USING clause does not
+ * change the column contents and the old type is either binary coercible to
+ * the new type or an unconstrained domain over the new type". tablecmds.c
+ * ATColumnChangeRequiresRewrite() walks the transformed USING expression and
+ * only accepts a bare Var of the column being altered (looking through
+ * RelabelType and the typmod-only coercion functions); any other expression,
+ * for example lower(v) or v || 'x', forces a rewrite.
  *
- * - Target is `text` or `varchar` without length: LOW (metadata-only when source is a
- *   text-family type. Converting from non-text types still requires a rewrite, but
- *   without schema info we report LOW as a reasonable default)
- * - Target is `varchar(N)` or `numeric(P,S)`: MEDIUM (safe if widening, but
- *   we cannot verify without schema info)
- * - Everything else: HIGH (potential table rewrite)
+ * Only a bare reference to the same column, optionally cast to the target
+ * type itself, is treated as content-preserving. Anything else fails closed.
+ */
+function usingChangesContents(
+  def: AlterTableCmd['AlterTableCmd']['def'],
+  colName: string,
+  target: TargetType | null,
+): boolean {
+  const using = def?.ColumnDef?.raw_default;
+  if (using === undefined || using === null) return false;
+
+  let expr: UsingExprNode | undefined = using;
+  if (expr.TypeCast) {
+    const castTarget = extractTargetType({ ColumnDef: { typeName: expr.TypeCast.typeName } });
+    if (
+      !target ||
+      !castTarget ||
+      castTarget.name !== target.name ||
+      castTarget.modifier !== target.modifier ||
+      castTarget.modifier2 !== target.modifier2
+    ) {
+      return true;
+    }
+    expr = expr.TypeCast.arg;
+  }
+
+  const fields = expr?.ColumnRef?.fields;
+  if (!fields || fields.length === 0) return true;
+  return fields[fields.length - 1]?.String?.sval !== colName;
+}
+
+/**
+ * Determine the risk level for an ALTER COLUMN TYPE from the target type, the
+ * USING clause and, when a schema snapshot is available, the current column type.
+ * Without the source type the answer is always HIGH (potential table rewrite);
+ * with it, the rewrite-skipping conversions are LOW and everything else is HIGH.
  */
 interface SourceColumn {
   dataType: string;
@@ -115,15 +163,33 @@ interface TypeClassification {
   message: string;
 }
 
-const TEXT_FAMILY_TYPES = new Set(['text', 'varchar', 'bpchar']);
+// Source types whose cast to text / varchar is binary coercible (pg_cast.dat,
+// REL_17_STABLE: text->varchar and varchar->text have castfunc 0, castmethod 'b').
+// bpchar (character(n)) is deliberately NOT here: bpchar->text and
+// bpchar->varchar use castfunc text(bpchar), which strips the blank padding, so
+// ATColumnChangeRequiresRewrite() sees a function call and rewrites the table.
+// (The reverse, text/varchar -> bpchar, is binary coercible, but bpchar targets
+// are not special-cased here and stay HIGH.)
+const TEXT_FAMILY_TYPES = new Set(['text', 'varchar']);
 
-function classifyTypeChange(target: TargetType | null, sourceColumn?: SourceColumn | null): TypeClassification | null {
+function classifyTypeChange(
+  target: TargetType | null,
+  sourceColumn?: SourceColumn | null,
+  usingChanges = false,
+): TypeClassification | null {
   if (!target) return null;
 
   const { name, modifier } = target;
   const sourceType = sourceColumn?.udtName.toLowerCase() ?? null;
   const sourceIsTextFamily = sourceType ? TEXT_FAMILY_TYPES.has(sourceType) : false;
   const sourceTypeLabel = sourceColumn?.dataType ?? 'unknown';
+
+  if (usingChanges) {
+    return {
+      risk: RiskLevel.HIGH,
+      message: `TYPE ${formatTargetType(target)} USING <expression>: the USING clause changes the column contents, so the entire table is rewritten (a rewrite is skipped only when USING leaves the contents unchanged)`,
+    };
+  }
 
   if (name === 'text') {
     if (!sourceColumn) {
@@ -176,10 +242,12 @@ function classifyTypeChange(target: TargetType | null, sourceColumn?: SourceColu
         message: `TYPE varchar(${modifier}): rewrites the table when the current type is ${sourceTypeLabel}`,
       };
     }
-    if (sourceColumn.characterMaximumLength !== null && sourceColumn.characterMaximumLength <= modifier) {
+    // varchar_support() (varchar.c) drops the length-coercion call only when
+    // the source is varchar(M) with M <= N; text and bpchar sources do not qualify.
+    if (sourceType === 'varchar' && sourceColumn.characterMaximumLength !== null && sourceColumn.characterMaximumLength <= modifier) {
       return {
-        risk: RiskLevel.MEDIUM,
-        message: `TYPE varchar(${modifier}), safe if widening from varchar(${sourceColumn.characterMaximumLength}), but requires schema to verify. Narrowing causes a table rewrite.`,
+        risk: RiskLevel.LOW,
+        message: `metadata-only type change (varchar(${sourceColumn.characterMaximumLength}) widened to varchar(${modifier}), no table rewrite)`,
       };
     }
     return {
@@ -201,9 +269,32 @@ function classifyTypeChange(target: TargetType | null, sourceColumn?: SourceColu
         message: `TYPE numeric: rewrites the table when the current type is ${sourceTypeLabel}`,
       };
     }
+    // numeric_support() (numeric.c, REL_17_STABLE) drops the typmod coercion only
+    // when the source typmod is valid, the scale is unchanged and the precision
+    // does not decrease. An unconstrained source numeric always rewrites.
+    const sourcePrecision = sourceColumn.numericPrecision;
+    const sourceScale = sourceColumn.numericScale ?? 0;
+    const targetPrecision = modifier;
+    const targetScale = target.modifier2 ?? 0;
+    const targetLabel = `numeric(${targetPrecision}${target.modifier2 === null ? '' : `,${targetScale}`})`;
+    if (sourcePrecision === null) {
+      return {
+        risk: RiskLevel.HIGH,
+        message: `TYPE ${targetLabel}: rewrites the table because the current column is an unconstrained numeric`,
+      };
+    }
+    if (targetScale === sourceScale && targetPrecision >= sourcePrecision) {
+      return {
+        risk: RiskLevel.LOW,
+        message: `metadata-only type change (numeric(${sourcePrecision},${sourceScale}) to ${targetLabel}: same scale, precision not decreased, no table rewrite)`,
+      };
+    }
+    const why = targetScale !== sourceScale
+      ? `the scale changes from ${sourceScale} to ${targetScale}`
+      : `the precision decreases from ${sourcePrecision} to ${targetPrecision}`;
     return {
-      risk: RiskLevel.MEDIUM,
-      message: `TYPE numeric, safe if widening precision, but requires schema to verify. Narrowing causes a table rewrite.`,
+      risk: RiskLevel.HIGH,
+      message: `TYPE ${targetLabel}: rewrites the table because ${why} (the current type is numeric(${sourcePrecision},${sourceScale}))`,
     };
   }
 
@@ -269,20 +360,11 @@ export function checkAlterColumn(
         characterMaximumLength: sourceColumn.characterMaximumLength,
         numericPrecision: sourceColumn.numericPrecision,
         numericScale: sourceColumn.numericScale,
-      } : null);
+      } : null, usingChangesContents(c.def, colName, target));
 
       if (classification) {
         let safeRewrite;
-        if (classification.risk === RiskLevel.MEDIUM) {
-          safeRewrite = {
-            description: 'Verify this is a widening change (increasing length/precision). Narrowing requires expand/contract.',
-            steps: [
-              `-- Confirm the current type of "${colName}" is narrower than the target.`,
-              `-- If widening: this ALTER is metadata-only and safe.`,
-              `-- If narrowing: use the expand/contract pattern instead.`,
-            ],
-          };
-        } else if (classification.risk === RiskLevel.HIGH) {
+        if (classification.risk === RiskLevel.HIGH) {
           safeRewrite = {
             description: 'Use expand/contract pattern: add new column, backfill, swap',
             steps: [

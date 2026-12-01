@@ -487,12 +487,16 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | | `CREATE INDEX` on a known partitioned table (non-`ONLY`, or `CONCURRENTLY`; `ON ONLY` on a table of unknown partitioning is reported as `create-index-not-concurrent`) | SHARE on the parent and every partition | HIGH | `CREATE INDEX ... ON ONLY parent`, `CONCURRENTLY` per partition, then `ALTER INDEX ... ATTACH PARTITION` |
 | 6 | `DROP INDEX` (non-concurrent) | ACCESS EXCLUSIVE | MEDIUM | `DROP INDEX CONCURRENTLY` |
 | 7 | `ALTER COLUMN TYPE` (text/varchar widening, schema verified) | ACCESS EXCLUSIVE | LOW | Metadata-only, no table rewrite |
+| | `ALTER COLUMN TYPE numeric(P2,S)` from `numeric(P,S)`, P2 >= P (schema verified) | ACCESS EXCLUSIVE | LOW | Metadata-only; a scale change or a precision decrease is HIGH (rewrite) |
+| | `ALTER COLUMN TYPE text/varchar` from `character(n)` | ACCESS EXCLUSIVE | HIGH | The bpchar cast strips padding, so the table is rewritten: expand/contract |
 | | `ALTER COLUMN TYPE varchar(N)` (schema unknown) | ACCESS EXCLUSIVE | HIGH | Provide a schema snapshot to prove widening |
 | | `ALTER COLUMN TYPE` (cross-family) | ACCESS EXCLUSIVE | HIGH | Expand/contract pattern |
+| | `ALTER COLUMN TYPE ... USING <expr>` (anything but the bare column) | ACCESS EXCLUSIVE | HIGH | USING changes the contents, so the table is always rewritten: expand/contract |
 | 8 | `ALTER COLUMN SET NOT NULL` | ACCESS EXCLUSIVE | MEDIUM | CHECK constraint NOT VALID + validate |
 | | `ALTER COLUMN SET NOT NULL` after a validated `CHECK (col IS NOT NULL)` earlier in the run (PG12+) | ACCESS EXCLUSIVE (brief) | LOW | Scan is skipped: this is the recommended recipe's last step |
 | 9 | `ADD CONSTRAINT ... FOREIGN KEY` | SHARE ROW EXCLUSIVE | HIGH | NOT VALID + VALIDATE CONSTRAINT |
 | 10 | `ADD CONSTRAINT ... CHECK` | ACCESS EXCLUSIVE | MEDIUM | NOT VALID + VALIDATE CONSTRAINT |
+| | `ADD COLUMN ... CHECK (...)` (inline CHECK on a new column) | ACCESS EXCLUSIVE | MEDIUM | Add the column, then `ADD CONSTRAINT ... CHECK ... NOT VALID` + `VALIDATE CONSTRAINT` |
 | | `ADD CONSTRAINT ... CHECK / FOREIGN KEY ... NOT ENFORCED` (PG18) | ACCESS EXCLUSIVE (brief) / SHARE ROW EXCLUSIVE | LOW | No scan; rows are not checked until enforced |
 | | `ADD CONSTRAINT ... NOT NULL col` (PG18) | ACCESS EXCLUSIVE | MEDIUM | `NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
 | | `ADD CONSTRAINT ... NOT NULL col NOT VALID` (PG18) | ACCESS EXCLUSIVE (brief) | LOW | Validate later with `VALIDATE CONSTRAINT` |
@@ -567,10 +571,10 @@ These ship in v0.6. Some overlap with other linters: `CLUSTER` is also flagged b
 | 61 | `ALTER COLUMN ... DROP EXPRESSION` (`alter-column-drop-expression`) | ACCESS EXCLUSIVE (brief) | LOW | No rewrite; set `lock_timeout`, make writers supply the value first |
 | 62 | `ALTER COLUMN ... SET DEFAULT` / `DROP DEFAULT` (`alter-column-default`) | ACCESS EXCLUSIVE (brief) | LOW (MEDIUM for DROP DEFAULT on a NOT NULL column proven by `--snapshot`) | Catalog-only; set `lock_timeout`, deploy writers first |
 | 63 | `ALTER COLUMN ... ADD GENERATED` / `SET GENERATED` / `DROP IDENTITY` (`alter-column-identity`) | ACCESS EXCLUSIVE (brief) | LOW (MEDIUM for DROP IDENTITY) | No rewrite (column must already be NOT NULL); the new sequence starts at 1, so align it with existing data |
-| 64 | `DROP ... CASCADE` on views, types, domains, extensions, functions, indexes and more (`drop-cascade`) | ACCESS EXCLUSIVE on every dependent | HIGH | Never CASCADE in a migration; drop dependents explicitly, then the object |
+| 64 | `DROP ... CASCADE` on views, types, domains, extensions, functions, indexes and more (`drop-cascade`) | ACCESS EXCLUSIVE on every dependent | HIGH | Never CASCADE in a migration; drop dependents explicitly, then the object. `DROP INDEX CONCURRENTLY ... CASCADE` is rejected by PostgreSQL and reported as a failing statement |
 | 65 | `DROP VIEW` / `MATERIALIZED VIEW` / `SEQUENCE` / `TYPE` / `DOMAIN` / `EXTENSION` / `FUNCTION` (`drop-object`) | ACCESS EXCLUSIVE on the object | MEDIUM | Remove all uses first, drop in a later release; objects created earlier in the same file are not reported |
 | 66 | `ALTER ... SET SCHEMA` (`set-schema`) | ACCESS EXCLUSIVE | HIGH | Expand and contract: keep the old path working until callers have moved |
-| 67 | `ALTER INDEX` / `VIEW` / `SEQUENCE` / `TYPE` / `FUNCTION` / `TRIGGER` / `POLICY ... RENAME`, `RENAME CONSTRAINT` (`rename-object`) | ACCESS EXCLUSIVE (SHARE UPDATE EXCLUSIVE for `ALTER INDEX`) | MEDIUM | Compatibility hazard: introduce the new name, migrate callers, retire the old name |
+| 67 | `ALTER INDEX` / `VIEW` / `SEQUENCE` / `TYPE` / `FUNCTION` / `TRIGGER` / `POLICY ... RENAME`, `RENAME CONSTRAINT` (`rename-object`) | ACCESS EXCLUSIVE (SHARE UPDATE EXCLUSIVE for `ALTER INDEX` on PG12+, ACCESS EXCLUSIVE on the index before PG12) | MEDIUM | Compatibility hazard: introduce the new name, migrate callers, retire the old name |
 | 68 | `REPLICA IDENTITY NOTHING` (`replica-identity-nothing`) | ACCESS EXCLUSIVE (brief) | MEDIUM | Use the primary key (`DEFAULT`) or `USING INDEX` on a unique NOT NULL index |
 | 69 | `CREATE TABLE` without a primary key or unique NOT NULL key (`create-table-no-primary-key`) | none | LOW | Declare a key; not reported for temp, unlogged, partition and `LIKE` tables or when the same file adds a key later |
 
@@ -587,7 +591,7 @@ Added in 0.9. Several of these are not table-lock hazards (server settings, dura
 | `set-tablespace-all` | `ALTER TABLE / INDEX / MATERIALIZED VIEW ALL IN TABLESPACE ... SET TABLESPACE` | ACCESS EXCLUSIVE on every matching relation at once | CRITICAL | Move relations one at a time, or `pg_repack --tablespace` |
 | `drop-tablespace` | `DROP TABLESPACE` | none on tables | MEDIUM | Separate ops procedure |
 | `autovacuum-disabled` | `SET (autovacuum_enabled = false)`, `toast.autovacuum_enabled`, `CREATE TABLE ... WITH (autovacuum_enabled = false)` | SHARE UPDATE EXCLUSIVE (ALTER) | MEDIUM | Tune scale factors and thresholds instead of disabling |
-| `security-definer-search-path` | `CREATE FUNCTION / PROCEDURE ... SECURITY DEFINER` without `SET search_path` (MEDIUM), or a `search_path` that does not end in `pg_temp` (LOW) | none | MEDIUM / LOW | `SET search_path = pg_catalog, public, pg_temp`, schema-qualify, revoke `PUBLIC` execute |
+| `security-definer-search-path` | `CREATE FUNCTION / PROCEDURE ... SECURITY DEFINER` without `SET search_path` (MEDIUM), or a `search_path` that does not end in `pg_temp`, including an empty one (LOW) | none | MEDIUM / LOW | `SET search_path = pg_catalog, public, pg_temp`, schema-qualify, revoke `PUBLIC` execute |
 | `identifier-too-long` | Identifiers longer than 63 bytes (UTF-8 bytes, not characters), which PostgreSQL silently truncates | none | LOW | Shorten the name |
 | `merge-alter-table` | Repeated ALTER TABLE on one table: consecutive `ALTER TABLE` statements that each scan or rewrite (`SET NOT NULL`, type change, validated `CHECK`, rewriting `ADD COLUMN`, `SET LOGGED`) | ACCESS EXCLUSIVE | LOW | One `ALTER TABLE t action1, action2;` |
 

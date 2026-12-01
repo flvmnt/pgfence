@@ -525,7 +525,7 @@ export function applyRules(
   results.push(...checkAddConstraint(stmt));
   results.push(...checkAlterConstraint(stmt));
   results.push(...checkCreateTableConstraints(stmt));
-  results.push(...checkDestructive(stmt));
+  results.push(...checkDestructive(stmt, context));
   results.push(...checkRenameColumn(stmt, config));
   results.push(...checkBestPractices(stmt));
   results.push(...checkPreferRobustStmts(stmt, context, schemaLookup));
@@ -536,7 +536,7 @@ export function applyRules(
   results.push(...checkPartition(stmt, config));
   results.push(...checkProdFootguns(stmt));
   results.push(...checkDropObject(stmt, createdObjects));
-  results.push(...checkRenameObject(stmt));
+  results.push(...checkRenameObject(stmt, config));
   results.push(...checkDomainConstraint(stmt));
   results.push(...checkSessionAndServer(stmt));
   results.push(...checkTableStorage(stmt));

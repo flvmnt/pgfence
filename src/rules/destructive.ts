@@ -12,15 +12,25 @@
  * - SET LOGGED/UNLOGGED (ACCESS EXCLUSIVE, HIGH) - full table rewrite
  * - SET TABLESPACE (ACCESS EXCLUSIVE, HIGH) - copies the relation's data files
  * - SET ACCESS METHOD (ACCESS EXCLUSIVE, HIGH) - full table rewrite
- * - DROP CONSTRAINT (ACCESS EXCLUSIVE, MEDIUM)
+ * - DROP CONSTRAINT (ACCESS EXCLUSIVE, MEDIUM; LOW when the analysis context shows it is a CHECK added earlier)
+ *
+ * DROP CONSTRAINT lock: AlterTableGetLockLevel (tablecmds.c, REL_17_STABLE) lists AT_DropConstraint
+ * with AccessExclusiveLock ("as DROP INDEX"). For a CHECK, ATExecDropConstraint only deletes the
+ * pg_constraint row: no table scan and no rewrite, so the lock is held briefly. pgfence can tell a
+ * constraint is a CHECK only from an earlier statement in the same run (the null-proving CHECKs
+ * tracked in the analysis context, which includes the helper CHECK of the recommended SET NOT NULL
+ * recipe); a bare name could be a foreign key, unique or primary key constraint, so everything else
+ * stays MEDIUM.
  */
 
 import type { ParsedStatement } from '../parser.js';
 import type { CheckResult } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import type { AnalysisContext } from '../analysis-context.js';
+import { relationContextKey } from '../analysis-context.js';
 
-export function checkDestructive(stmt: ParsedStatement): CheckResult[] {
+export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContext): CheckResult[] {
   const results: CheckResult[] = [];
 
   switch (stmt.nodeType) {
@@ -109,14 +119,19 @@ export function checkDestructive(stmt: ParsedStatement): CheckResult[] {
         }
         if (subtype === 'AT_DropConstraint') {
           const constraintName = cmd.AlterTableCmd.name ?? '<unknown>';
+          const relationKey = relationContextKey(alterNode.relation);
+          const knownCheck = relationKey !== null
+            && context?.notNullChecks.get(relationKey)?.has(constraintName.toLowerCase()) === true;
           results.push({
             statement: stmt.sql,
             statementPreview: makePreview(stmt.sql),
             tableName,
             lockMode: LockMode.ACCESS_EXCLUSIVE,
             blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
-            risk: RiskLevel.MEDIUM,
-            message: `DROP CONSTRAINT "${constraintName}" on "${tableName}": acquires ACCESS EXCLUSIVE lock`,
+            risk: knownCheck ? RiskLevel.LOW : RiskLevel.MEDIUM,
+            message: knownCheck
+              ? `DROP CONSTRAINT "${constraintName}" on "${tableName}": drops a CHECK constraint added earlier in this run, a catalog-only change with no table scan or rewrite, but ACCESS EXCLUSIVE queues behind every running transaction. If it is the helper CHECK of a SET NOT NULL recipe whose SET NOT NULL already ran, the column stays protected by NOT NULL`
+              : `DROP CONSTRAINT "${constraintName}" on "${tableName}": acquires ACCESS EXCLUSIVE lock`,
             ruleId: 'drop-constraint',
           });
         }
