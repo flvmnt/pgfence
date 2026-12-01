@@ -1,5 +1,80 @@
 # Changelog
 
+## 0.9.0 (2026-12-01)
+
+33 new rules (125 in total), a PostgreSQL 18 parser, line-accurate findings, and the configuration a team needs to adopt pgfence on an existing codebase. Every lock mode added or changed in this release was checked against the PostgreSQL source (REL_17_STABLE and REL_18_STABLE, plus REL_11 and REL_12 where behavior is version dependent), and the citation sits next to the rule in the code.
+
+### Breaking
+
+- **Expect new findings on migrations that passed under 0.8.1.** Three changes report more, on purpose:
+  - **Findings on tables created in an earlier file are no longer hidden.** When several files were analyzed in one run, any table created in an earlier file was treated as new, so a risky change to it in a later file was suppressed. In CI each migration runs against a database where earlier migrations already ran and the table holds data, so those findings were real. A table now counts as new only within the file that creates it. The default `migrations/*.sql` glob of the GitHub Action hit this: on one open-source app, a whole-history run reported 10 of the 29 non-concurrent index builds that per-file runs report. `CREATE TABLE IF NOT EXISTS` no longer counts as creating a table either, since it is a no-op when the table exists.
+  - **33 new rules**, listed below. Several are HIGH.
+  - **Rules that were silent on dangerous SQL now report it**: `ADD COLUMN` with an inline `UNIQUE`, `PRIMARY KEY` or `CHECK`; `ALTER TABLE ... SET TABLESPACE` and `SET ACCESS METHOD`; `ALTER COLUMN TYPE` with a `USING` expression that changes the contents; `char(n)` to `text` or `varchar` (a function cast that rewrites, not a relabel); `CREATE INDEX ... ON ONLY` when pgfence cannot tell whether the table is partitioned (on a plain table `ONLY` is ignored and the index is built under a SHARE lock); ORM data calls such as `knex('t').del()` that were silently dropped are now reported as unanalyzable.
+  - To see the full picture without blocking, run once with `--max-risk critical --no-lock-timeout --no-statement-timeout`, or record the current state with `--write-baseline` (see below) and fail only on new findings.
+- **pgfence no longer recommends `CREATE INDEX CONCURRENTLY IF NOT EXISTS`.** If an earlier concurrent build failed, it left an INVALID index behind, and `IF NOT EXISTS` checks only the name (`index.c`), so the retry silently skips it and the table is left without a usable index. The recipes, `prefer-robust-create-index` and `--fix` now use `DROP INDEX CONCURRENTLY IF EXISTS idx;` followed by `CREATE INDEX CONCURRENTLY idx ...`, `--fix` strips an `IF NOT EXISTS` you wrote, and the new `create-index-concurrent-if-not-exists` rule flags the pattern.
+- **JSON report envelope is now `version: "1.2"`.** Additive only: `fingerprint`, `docsUrl`, `location` and `statement` on findings, `governance` on the report, and `results[].suppressed`. A consumer validating with `additionalProperties: false` needs to allow them.
+- **GitLab Code Quality fingerprints change once.** They now hash the rule, the file, the normalized statement text and an occurrence index, so they stop changing when unrelated lines move. GitLab will show every existing finding as resolved and re-opened on the first run after upgrading.
+- **The SQL parser is now `libpg-query` 18.3.0 (PostgreSQL 18).** Statement offsets changed in the parser; pgfence keeps its own offsets identical to 0.8.1, verified on 246 snippets, so ignore comments attach to the same statements as before.
+
+### New rules
+
+Lock and rewrite hazards:
+- `lock-held-across-long-operation` (HIGH): a strong lock (ACCESS EXCLUSIVE or SHARE ROW EXCLUSIVE) taken early in a transaction is held until commit, so a later backfill, index build or `VALIDATE` keeps the table blocked for its whole duration. A fast-default `ADD COLUMN` followed by a backfill in the same transaction is the common case. Fires for explicit `BEGIN`/`COMMIT`, TypeORM, Knex, Drizzle, Kysely and goose, sql-migrate and dbmate files, and for Prisma only before 7.4: since Prisma 7.4.0 each statement of a migration runs on its own. The Prisma version comes from the nearest `package.json` or the installed package, or from `--prisma-version` / `prisma-version` in config; an unknown version assumes no transaction.
+- `alter-column-set-expression` (HIGH): `SET EXPRESSION` on a stored generated column rewrites the table (PG17+).
+- `set-tablespace`, `set-tablespace-all` (HIGH, CRITICAL), `set-access-method` (HIGH): table copies under ACCESS EXCLUSIVE.
+- `add-column-inline-unique` (HIGH), `add-column-inline-check` (MEDIUM): an inline constraint on `ADD COLUMN` builds an index or scans the table under ACCESS EXCLUSIVE.
+- `alter-constraint-enforced` (HIGH): making a `NOT ENFORCED` foreign key `ENFORCED` (PG18) recreates its triggers and scans every row under the lock.
+- `alter-constraint`, `add-constraint-not-null-no-not-valid`, `add-constraint-not-null-not-valid` (PG18 syntax).
+- `lock-table`: explicit `LOCK TABLE`, risk by mode.
+- `create-index-partitioned-parent` (HIGH): an index on a partitioned parent cannot be built concurrently and locks every partition.
+- `merge-alter-table` (LOW): consecutive `ALTER TABLE` statements on one table that each scan or rewrite it.
+
+Compatibility, durability and operations:
+- `drop-cascade`, `drop-object`, `set-schema`, `rename-object`: changes that break running application code, with the right lock per object type (an index rename takes SHARE UPDATE EXCLUSIVE on PG12+, ACCESS EXCLUSIVE before).
+- `alter-column-default`, `alter-column-drop-expression`, `alter-column-identity`, `alter-enum-rename-value`.
+- `replica-identity-nothing`, `create-table-no-primary-key` (LOW): logical replication and CDC breakage.
+- `create-unlogged-table`, `autovacuum-disabled`, `drop-tablespace`.
+- `non-transactional-in-transaction` (error): `VACUUM`, `ALTER SYSTEM`, `CREATE/DROP DATABASE` and `TABLESPACE`, database-wide `CLUSTER` and `REINDEX SCHEMA/DATABASE/SYSTEM` fail inside a transaction block.
+- `alter-system`, `alter-database-role-set`: server and role settings changed from a migration.
+- `security-definer-search-path`: a `SECURITY DEFINER` function without a pinned `search_path` ending in `pg_temp`.
+- `identifier-too-long` (LOW): PostgreSQL silently truncates identifiers to 63 bytes (measured in bytes, so multibyte names count correctly).
+- `MERGE ... WHEN MATCHED THEN DELETE` or `UPDATE` with an always-true join is reported like a `DELETE` or `UPDATE` without `WHERE`.
+
+### PostgreSQL 18
+
+- `VIRTUAL` generated columns (the PG18 default) are recognized and do not report a rewrite; `STORED` still does.
+- `NOT NULL ... NOT VALID`, `NOT ENFORCED` and `ALTER CONSTRAINT ... ENFORCED` are analyzed instead of being reported as unanalyzable.
+
+### Accuracy
+
+- `ALTER TYPE ... ADD VALUE` before PG12 takes an EXCLUSIVE lock on the type, not ACCESS EXCLUSIVE (`pg_enum.c`, REL9_6 to REL_11). The real pre-PG12 hazard is that it cannot run inside a transaction block, and the message now says so.
+- `DROP INDEX CONCURRENTLY` takes SHARE UPDATE EXCLUSIVE, so `lock_timeout` set after it no longer raises a false ordering error.
+- `SET NOT NULL` after the recommended `CHECK (col IS NOT NULL) NOT VALID` then `VALIDATE` recipe is LOW on PG12+, where PostgreSQL skips the scan. Only a named, validated, inheritable `CHECK` on exactly that column counts, compared case-sensitively, and a rename, type change or drop of the column invalidates it. Dropping the recipe's helper `CHECK` afterwards is LOW.
+- A non-volatile `ADD COLUMN` default (`ARRAY[]::int[]`, `decode(...)`, casts of constants) is recognized as a PG11+ fast default instead of a rewrite. Every allowlisted function was checked against `provolatile` in `pg_proc.dat`.
+- Custom types and domains created earlier in the run are resolved, schema-aware, including domains that gain a constraint through `ALTER DOMAIN` and domains built on other domains.
+- With a schema snapshot, `numeric` and `varchar` type changes get a definite answer instead of "verify with schema". Without one, `ALTER COLUMN TYPE` says the table is likely rewritten and lists the conversions that are not.
+- `CREATE INDEX ... ON ONLY` on a known partitioned parent is no longer flagged (it is the catalog-only first step of the partitioned index recipe).
+- goose, sql-migrate and dbmate files: only the Up section is analyzed (Down sections produced false findings), and their transaction markers are honored.
+- `COMMIT AND CHAIN` and `ROLLBACK AND CHAIN` keep the transaction open; `PREPARE TRANSACTION` closes it.
+- A trailing `-- pgfence-ignore` after a semicolon applies to its own line, not to the next statement.
+- The Sequelize extractor keeps `defaultValue` and `ARRAY` element types, and reports what it cannot resolve.
+
+### Locations, fingerprints and docs links
+
+- Every finding carries its line and column in the original file, including ORM migrations, in JSON (`location`), SARIF (`region`), GitLab and the CLI and GitHub tables. Unanalyzable statements now point at their own first line, which also fixes the line numbers in the coverage summary.
+- Every finding has a stable `fingerprint` (the same value in JSON, SARIF and GitLab, and in baselines) and a `docsUrl` pointing at its row on pgfence.com. SARIF rules carry a title, description, help link, default level and tags.
+
+### Configuration for teams
+
+- **Per-rule severity overrides**: `rules = { "create-index-not-concurrent" = "high", "identifier-too-long" = "off" }`. Unknown rule IDs are an error with a suggestion, and every active override is echoed in the report and recorded in the SARIF artifact.
+- **Baselines**: `--write-baseline pgfence-baseline.json` records today's findings; `--baseline` fails only on new ones and lists stale entries. A baseline never hides an unanalyzable statement.
+- **`--changed-since <ref>`**: analyze only migrations changed since a git ref. A file git cannot vouch for (untracked, ignored, outside the repository) is analyzed, never skipped.
+- **Ignores with a reason and an expiry**: `-- pgfence-ignore: rule-id -- reason: backfilled, expires: 2027-01-31`. An expired ignore stops suppressing and says so, an ignore that suppresses nothing is reported, and `-- pgfence-ignore-file` covers a whole file in the CLI and the editor.
+- **`exclude` globs**, matched in linear time.
+- **Config discovery**: pgfence walks up to the repository root for its config, `--config` names one explicitly, and `extends` inherits from another file inside the repository.
+- **`assume-in-transaction`**: for runners that wrap each migration in a transaction.
+- Suppressed findings are always counted in the report, never dropped silently. `trace` applies the same severity overrides and says that it does not apply `exclude` or `baseline`.
+
 ## 0.8.1 (2026-09-17)
 
 - **`analyze --ci` now prints one line pointing at https://pgfence.com when it blocks.** It names
