@@ -8,7 +8,11 @@
  *   1.2  per finding: `fingerprint` (stable across line moves), `docsUrl`; per statement
  *        finding and statement-level policy violation: `location` (1-based line and
  *        column in the original source file) and `statement` on policy violations;
- *        per extraction warning: `fingerprint`, `docsUrl`
+ *        per extraction warning: `fingerprint`, `docsUrl`; top level `governance` (what
+ *        was suppressed, excluded, skipped by --changed-since or overridden, present
+ *        only when a governance feature was in use, and carrying `notApplied` for
+ *        trace); per result `suppressed` (findings hidden by an inline ignore, a
+ *        file-level ignore or a baseline, with source, reason and fingerprint)
  */
 
 import type { AnalysisResult, CheckResult, ExtractionWarning, PolicyViolation } from '../types.js';

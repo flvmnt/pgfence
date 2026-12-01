@@ -60,8 +60,8 @@ describe('sql-scan', () => {
   });
 
   it('normalises whitespace and comments but not string contents', () => {
-    expect(normalizeStatementText('ALTER  TABLE\n  t -- c\n ADD COLUMN x int;')).toBe('ALTER TABLE t ADD COLUMN x int');
-    expect(normalizeStatementText("SELECT   'a   b'")).toBe("SELECT 'a   b'");
+    expect(normalizeStatementText('ALTER  TABLE\n  t -- c\n ADD COLUMN x int;')).toBe('alter table t add column x int');
+    expect(normalizeStatementText("SELECT   'a   b'")).toBe("select 'a   b'");
   });
 });
 

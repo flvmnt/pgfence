@@ -71,7 +71,7 @@ describe('fingerprints', () => {
       ],
       '/p',
     );
-    expect(twice.map((entry) => entry.occurrence)).toEqual([1, 2, 1]);
+    expect(twice.map((entry) => entry.occurrence)).toEqual([0, 1, 0]);
     expect(new Set(twice.map((entry) => entry.fingerprint)).size).toBe(3);
   });
 
@@ -197,7 +197,7 @@ describe('baseline workflow', () => {
     await recordBaseline([file('001.sql')]);
     expect(await readFile(baselinePath(), 'utf8')).toBe(first);
     const parsed = JSON.parse(first) as { version: number; entries: Array<{ file: string }> };
-    expect(parsed.version).toBe(1);
+    expect(parsed.version).toBe(2);
     expect(parsed.entries.every((entry) => entry.file === 'migrations/001.sql')).toBe(true);
     expect(first).not.toMatch(/generated|timestamp|\d{4}-\d{2}-\d{2}T/);
   });
@@ -219,7 +219,7 @@ describe('baseline workflow', () => {
     await expect(loadBaselineFile(baselinePath(), dir)).rejects.toThrow('not valid JSON');
     await writeFile(baselinePath(), JSON.stringify({ version: 99, entries: [] }), 'utf8');
     await expect(loadBaselineFile(baselinePath(), dir)).rejects.toThrow('unsupported format');
-    await writeFile(baselinePath(), JSON.stringify({ version: 1, entries: [{ nope: true }] }), 'utf8');
+    await writeFile(baselinePath(), JSON.stringify({ version: 2, entries: [{ nope: true }] }), 'utf8');
     await expect(loadBaselineFile(baselinePath(), dir)).rejects.toThrow('malformed');
   });
 

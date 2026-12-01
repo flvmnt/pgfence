@@ -12,6 +12,12 @@
  * (the line of the query call for ORM migrations). Findings with no known position, such
  * as file-level policy violations, report line 1. Fingerprints are shared with the JSON
  * and SARIF outputs and do not depend on line numbers.
+ *
+ * The Code Quality format is a bare array of violations with no run-level field, so the
+ * governance summary (suppressions, baselines, excludes, severity overrides) cannot live
+ * in this artifact without inventing fields that make the report invalid. It is written to
+ * stderr by the CLI instead; capture it in the CI log or use `--output json` or
+ * `--output sarif`, which carry it in the artifact.
  */
 
 import type { AnalysisResult, SourceLocation } from '../types.js';

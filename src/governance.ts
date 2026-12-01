@@ -41,12 +41,19 @@ export interface GovernanceSummary {
   changedSince?: NonNullable<FileSelection['changedSince']>;
   severityOverrides: SeverityOverrideSummary;
   assumeInTransaction: boolean;
+  /**
+   * Config keys that are set but that this command does not apply (`trace` does not
+   * apply `exclude` or `baseline`). Present only when non-empty, so the summary is
+   * unchanged for commands that apply everything.
+   */
+  notApplied?: string[];
 }
 
 export function buildGovernanceSummary(
   results: readonly AnalysisResult[],
   config: PgfenceConfig,
   selection?: Pick<FileSelection, 'excluded' | 'changedSince'>,
+  notApplied: readonly string[] = [],
 ): GovernanceSummary {
   const suppressedAll: SuppressedFinding[] = results.flatMap((result) => result.suppressed ?? []);
   const countBy = (source: SuppressedFinding['source']): number =>
@@ -66,6 +73,7 @@ export function buildGovernanceSummary(
     assumeInTransaction: config.assumeInTransaction === true,
   };
   if (selection?.changedSince) summary.changedSince = selection.changedSince;
+  if (notApplied.length > 0) summary.notApplied = [...notApplied];
   if (config.baseline) {
     summary.baseline = {
       path: config.baseline.path,
@@ -86,7 +94,8 @@ export function hasGovernanceNotes(summary: GovernanceSummary): boolean {
     summary.changedSince !== undefined ||
     summary.severityOverrides.off.length > 0 ||
     Object.keys(summary.severityOverrides.changed).length > 0 ||
-    summary.assumeInTransaction
+    summary.assumeInTransaction ||
+    (summary.notApplied?.length ?? 0) > 0
   );
 }
 
@@ -171,6 +180,12 @@ export function formatGovernanceLines(summary: GovernanceSummary): string[] {
   const changedEntries = Object.entries(changed);
   if (changedEntries.length > 0) {
     lines.push(`Rule severities changed by config: ${changedEntries.map(([rule, level]) => `${rule} -> ${level}`).join(', ')}.`);
+  }
+  if (summary.notApplied && summary.notApplied.length > 0) {
+    lines.push(
+      `Config ${summary.notApplied.map((key) => `"${key}"`).join(' and ')} ${summary.notApplied.length === 1 ? 'is' : 'are'} ` +
+      `set but not applied by trace: every file given is traced and every finding is reported.`,
+    );
   }
   if (summary.assumeInTransaction) {
     lines.push('assume-in-transaction is on: migrations are treated as running inside a transaction.');

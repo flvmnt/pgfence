@@ -425,6 +425,13 @@ program
       if (opts.baseline && opts.writeBaseline) {
         throw new Error('--baseline and --write-baseline cannot be used together: writing a baseline records every finding, so it must not read one');
       }
+      if (opts.writeBaseline && opts.changedSince) {
+        throw new Error(
+          '--write-baseline cannot be combined with --changed-since: the baseline would only record ' +
+          'the changed files, and every finding in the unchanged ones would surface as new on the next full run. ' +
+          'Write the baseline from a full run, without --changed-since',
+        );
+      }
       const config = mergeConfig(fileConfig, cliOverrides, project?.dir);
 
       // Baseline: --baseline wins over the config key. When writing one, never read one, so
@@ -506,7 +513,7 @@ program
           process.stdout.write(formatGovernanceMarkdown(governance) + '\n');
           break;
         case 'sarif':
-          process.stdout.write(reportSARIF(finalResults) + '\n');
+          process.stdout.write(reportSARIF(finalResults, governance) + '\n');
           writeGovernanceToStderr(governance);
           break;
         case 'gitlab':
@@ -599,7 +606,7 @@ program
 
 program
   .command('trace')
-  .description('Trace migration files against a disposable Docker Postgres container')
+  .description('Trace migration files against a disposable Docker Postgres container (config exclude and baseline are not applied)')
   .argument('<files...>', 'Migration files to trace')
   .option('--config <path>', 'Config file to use instead of discovering .pgfence.toml / .pgfence.json')
   .option('--format <format>', 'Migration format: sql, typeorm, prisma, knex, drizzle, sequelize, kysely, auto', 'auto')
@@ -825,23 +832,34 @@ program
           errored: traceCoverage.analyzedNothing,
         });
 
-        // 8. Output
+        // 8. Output. Same governance notes as analyze: severity overrides change what
+        // trace reports and how it exits, so they must be visible here too. trace does not
+        // apply config `exclude` or `baseline` (it traces every file it is given and
+        // reports every finding, the stricter choice), and says so.
+        const notApplied: string[] = [];
+        if (config.exclude && config.exclude.length > 0) notApplied.push('exclude');
+        if (fileConfig?.baseline) notApplied.push('baseline');
+        const governance = buildGovernanceSummary(traceResults, config, undefined, notApplied);
         switch (config.output) {
           case 'json':
-            process.stdout.write(reportJSON(traceResults) + '\n');
+            process.stdout.write(reportJSON(traceResults, governance) + '\n');
             break;
           case 'github':
             process.stdout.write(reportGitHub(traceResults) + '\n');
+            process.stdout.write(formatGovernanceMarkdown(governance) + '\n');
             break;
           case 'sarif':
-            process.stdout.write(reportSARIF(traceResults) + '\n');
+            process.stdout.write(reportSARIF(traceResults, governance) + '\n');
+            writeGovernanceToStderr(governance);
             break;
           case 'gitlab':
             process.stdout.write(reportGitLab(traceResults) + '\n');
+            writeGovernanceToStderr(governance);
             break;
           case 'cli':
           default:
             process.stdout.write(reportTraceCLI(traceResults) + '\n');
+            process.stdout.write(formatGovernanceText(governance));
             break;
         }
 

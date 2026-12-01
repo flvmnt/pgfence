@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { createExcludeMatcher, globToRegExp } from '../src/glob.js';
+import { createExcludeMatcher, compileGlob } from '../src/glob.js';
 import { changedFilesSince } from '../src/git-changes.js';
 import { selectFiles } from '../src/file-selection.js';
 import { loadProjectConfig } from '../src/config.js';
@@ -59,7 +59,7 @@ describe('exclude globs', () => {
   });
 
   it('rejects an empty pattern', () => {
-    expect(() => globToRegExp('  ')).toThrow('empty glob pattern');
+    expect(() => compileGlob('  ')).toThrow('empty glob pattern');
   });
 
   it('is validated when the config loads', async () => {

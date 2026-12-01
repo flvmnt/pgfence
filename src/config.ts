@@ -21,7 +21,7 @@ import { realpath } from 'node:fs/promises';
 import type { PgfenceConfig, RuleSeverityOverride } from './types.js';
 import { RiskLevel } from './types.js';
 import { describeUnknownRuleId, isBuiltinRuleId, isPluginRuleId } from './rule-ids.js';
-import { globToRegExp } from './glob.js';
+import { compileGlob } from './glob.js';
 import { parseVersionOrRange } from './prisma-version.js';
 
 export interface PgfenceConfigFile {
@@ -188,7 +188,7 @@ function validateConfigFile(configPath: string, parsed: PgfenceConfigFile): Pgfe
     expectStringArray(parsed.exclude, 'exclude', configPath);
     for (const pattern of parsed.exclude) {
       try {
-        globToRegExp(pattern);
+        compileGlob(pattern);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         throw new Error(`Invalid config file ${configPath}: "exclude" pattern "${pattern}" is not valid: ${message}`);

@@ -15,61 +15,19 @@
  * twice.
  */
 
-import { createHash } from 'node:crypto';
-import path from 'node:path';
 import type { AnalysisResult, ExtractionWarning, TraceResult } from '../types.js';
-import { normalizeStatementText } from '../sql-scan.js';
+import { FingerprintSequence, hashFingerprint, normalizeReportPath } from '../fingerprint.js';
 import { checksForReport } from './checks.js';
+
+// One implementation, in src/fingerprint.ts, shared with baselines. Re-exported here
+// because the reporters import it from this module.
+export { FingerprintSequence, hashFingerprint, normalizeReportPath };
 
 /** Name of the SARIF partialFingerprints entry, versioned so the algorithm can change. */
 export const FINGERPRINT_KEY = 'pgfence/v1';
 
 /** Rule id used for findings that originate from extraction warnings. */
 export const EXTRACTION_WARNING_RULE_ID = 'pgfence-extraction-warning';
-
-/**
- * Path as it appears in reports: relative to the working directory with no leading
- * `./`, so the same file fingerprints identically on a laptop and in CI.
- */
-export function normalizeReportPath(filePath: string): string {
-  const slashed = filePath.replace(/\\/g, '/');
-  if (path.isAbsolute(filePath)) {
-    const relative = path.relative(process.cwd(), filePath);
-    if (!relative.startsWith('..') && !path.isAbsolute(relative)) {
-      return relative.replace(/\\/g, '/');
-    }
-  }
-  return slashed.replace(/^\.\//, '').replace(/^\//, '');
-}
-
-export function hashFingerprint(
-  ruleId: string,
-  filePath: string,
-  statement: string,
-  occurrence: number,
-): string {
-  return createHash('sha256')
-    .update([ruleId, filePath, statement, String(occurrence)].join('\n'))
-    .digest('hex');
-}
-
-/**
- * Hands out fingerprints for one file, counting repeats of the same
- * (rule, path, statement) so identical findings stay distinct.
- */
-export class FingerprintSequence {
-  private readonly seen = new Map<string, number>();
-
-  constructor(private readonly reportPath: string) {}
-
-  next(ruleId: string, statement: string): string {
-    const normalized = normalizeStatementText(statement);
-    const key = `${ruleId}\n${normalized}`;
-    const occurrence = this.seen.get(key) ?? 0;
-    this.seen.set(key, occurrence + 1);
-    return hashFingerprint(ruleId, this.reportPath, normalized, occurrence);
-  }
-}
 
 /**
  * Text that identifies an extraction warning independent of where it sits: line

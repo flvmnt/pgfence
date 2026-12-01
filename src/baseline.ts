@@ -20,7 +20,12 @@ import path from 'node:path';
 import type { AnalysisResult, BaselineEntry, CheckResult, LoadedBaseline, PolicyViolation } from './types.js';
 import { fingerprintFindings, normalizeFindingPath } from './fingerprint.js';
 
-export const BASELINE_VERSION = 1;
+/**
+ * Version 2 baselines carry the shared 64-hex fingerprint (src/fingerprint.ts), the same
+ * value the JSON, SARIF and GitLab reports carry. Version 1 was an unreleased format with
+ * its own 40-hex hash; its entries can never match, so it is rejected, not half-honored.
+ */
+export const BASELINE_VERSION = 2;
 
 /** Statement text kept in an entry is for human review of the baseline diff only. */
 const ENTRY_STATEMENT_MAX = 160;
@@ -58,10 +63,19 @@ export function identifyFindings(
       statement: violation.statement ?? '',
     })),
   ];
-  const fingerprinted = fingerprintFindings(filePath, inputs, baseDir);
+  // Policy violations are fingerprinted as `policy-<ruleId>`, exactly as the reporters do,
+  // so the baseline entry equals the finding's `fingerprint` in JSON, SARIF and GitLab.
+  const fingerprinted = fingerprintFindings(
+    filePath,
+    inputs.map((input) => ({
+      ruleId: input.kind === 'policy' ? `policy-${input.ruleId}` : input.ruleId,
+      statement: input.statement,
+    })),
+    baseDir,
+  );
   return fingerprinted.map((entry, index) => ({
     kind: inputs[index].kind,
-    ruleId: entry.ruleId,
+    ruleId: inputs[index].ruleId,
     statement: entry.statement,
     fingerprint: entry.fingerprint,
   }));
@@ -143,7 +157,13 @@ export async function loadBaselineFile(baselinePath: string, cwd: string = proce
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(`Baseline file "${baselinePath}" is not valid JSON: ${message}`);
   }
-  const file = parsed as Partial<BaselineFile> | null;
+  const file = parsed as (Partial<Omit<BaselineFile, 'version'>> & { version?: unknown }) | null;
+  if (typeof file === 'object' && file !== null && file.version === 1) {
+    throw new Error(
+      `Baseline file "${baselinePath}" was written by an older pgfence build (format version 1) and its ` +
+      `fingerprints no longer match. Regenerate it with: pgfence analyze --write-baseline ${baselinePath} <files>`,
+    );
+  }
   if (typeof file !== 'object' || file === null || file.version !== BASELINE_VERSION) {
     throw new Error(
       `Baseline file "${baselinePath}" has an unsupported format (expected version ${BASELINE_VERSION}). ` +

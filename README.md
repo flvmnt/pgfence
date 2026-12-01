@@ -387,7 +387,7 @@ Valid values are `off`, `safe`, `low`, `medium`, `high` and `critical`.
 exclude = ["migrations/legacy/", "**/generated/**", "seed.sql"]
 ```
 
-`*` matches within one path segment, `**` across directories, `?` one character, `[abc]` a class, `{a,b}` alternation. A pattern with no `/` matches at any depth, and a trailing `/` (or naming a directory) excludes everything below it. Excluded files are listed in the report. If every file you passed is excluded, pgfence says so and exits 0: that is a deliberate, visible outcome, unlike a run that reads files and finds no SQL, which still fails.
+`*` matches within one path segment, `**` across directories, `?` one character, `[abc]` a class, `{a,b}` alternation. A pattern with no `/` matches at any depth, and a trailing `/` (or naming a directory) excludes everything below it. Patterns are matched in linear time (no pattern can stall a run), and a pattern longer than 512 characters or with braces that expand to more than 64 alternatives is rejected as a config error. Excluded files are listed in the report. If every file you passed is excluded, pgfence says so and exits 0: that is a deliberate, visible outcome, unlike a run that reads files and finds no SQL, which still fails.
 
 ### Suppressing warnings
 
@@ -448,6 +448,7 @@ pgfence analyze --ci --baseline pgfence-baseline.json migrations/*.sql
 You can also set `baseline = "pgfence-baseline.json"` in the config file.
 
 - A finding is identified by its rule ID, the file path, the normalized statement text (comments and whitespace removed, case-insensitive outside quotes) and its occurrence number within the file. Inserting lines above a statement, reformatting it or editing comments does not change its identity, so the baseline does not churn. Editing the statement itself, moving it to another file, or adding a second identical copy makes it a new finding.
+- Each baseline entry's `fingerprint` is the same value that `--output json`, SARIF and GitLab report as the finding's `fingerprint`, so an entry can be matched to a report line directly. (The path is hashed relative to the directory the baseline file sits in, which is the directory you run pgfence from in the usual setup.) The baseline file format is versioned: a file written by an older pre-release build is rejected with a message telling you to regenerate it.
 - File paths in the baseline are relative to the baseline file, so it works from any working directory and on any OS. The file has no timestamps and is sorted, so diffs are clean.
 - Findings in the baseline are suppressed and counted. Findings that are not in it are reported as usual.
 - Baseline entries that no longer match anything (the statement was fixed or changed) are listed so you can regenerate the file. Only entries for files analyzed in this run are considered, so a partial run does not call the rest stale.
@@ -461,6 +462,10 @@ pgfence analyze --ci --changed-since origin/main migrations/*.sql
 ```
 
 From the files you pass, `--changed-since <ref>` keeps only those that differ from the merge base of `<ref>` and `HEAD`: committed branch changes, staged and unstaged edits, and untracked files that are not ignored (deleted files are skipped). Using the merge base means commits that landed on the base branch after you branched are not counted as your changes. The report says how many files were analyzed out of how many were considered, and if none changed pgfence says so and exits 0.
+
+A file is skipped only when git can vouch for it: it must exist, be tracked, and be identical to the merge base. Gitignored files, files outside the repository and paths that do not exist are always analyzed (a missing path then fails exactly as it does without the flag).
+
+`--write-baseline` cannot be combined with `--changed-since` (exit 2): the baseline would cover only the changed files, so write it from a full run.
 
 It fails loudly instead of analyzing nothing: if git is missing, the directory is not a repository, or the ref does not resolve, pgfence exits 2 with the reason. In CI, check out full history (for example `actions/checkout` with `fetch-depth: 0`), because a shallow clone cannot be diffed against a base branch.
 
@@ -690,11 +695,15 @@ Upload pgfence findings to GitHub Code Scanning for inline PR annotations:
     sarif_file: pgfence.sarif
 ```
 
+The SARIF run carries the coverage summary in `runs[0].properties.coverageSummary`, and, when anything was suppressed, baselined, excluded, skipped by `--changed-since` or overridden by the `rules` severity table, the same summary that `--output json` reports under `governance` in `runs[0].properties.governance`. The key is absent when none of those features is in use.
+
 ### GitLab Code Quality
 
 Upload pgfence findings to GitLab's Code Quality widget:
 
 The GitLab reporter emits finding entries, extraction warnings, and a coverage summary entry so unanalyzable SQL still stays visible in CI.
+
+The GitLab Code Quality format is a bare array with no run-level field, so the governance notes (suppressions, baselines, excludes, severity overrides) are written to stderr, not into the artifact. Capture stderr in the job log, or use `--output json` or `--output sarif` when the artifact itself must record them.
 
 ```yaml
 # .gitlab-ci.yml
@@ -711,10 +720,10 @@ pgfence:
 JSON, SARIF, and GitLab output share the same finding identity:
 
 - **Location**: each statement finding carries the 1-based line and column of the statement in the original migration file. For TypeORM, Knex, Kysely, and Sequelize migrations that is the position inside the query string (exact for plain string and template literals, otherwise the query call). JSON exposes it as `location`, SARIF as `region`, GitLab as `lines.begin` and `lines.end`.
-- **Fingerprint**: a SHA-256 hash of the rule id, the file path, the normalized statement text (comments and whitespace removed), and an occurrence index. It does not include the line number, so adding lines above a finding does not turn it into a "new" finding. JSON `fingerprint`, SARIF `partialFingerprints["pgfence/v1"]`, and GitLab `fingerprint` carry the same value.
+- **Fingerprint**: a SHA-256 hash of the rule id, the file path, the normalized statement text (comments and whitespace removed, keywords and unquoted identifiers lower-cased), and an occurrence index. It does not include the line number, so adding lines above a finding does not turn it into a "new" finding. JSON `fingerprint`, SARIF `partialFingerprints["pgfence/v1"]`, and GitLab `fingerprint` carry the same value, and so do baseline entries.
 - **Rule links**: JSON findings carry `docsUrl`, and SARIF rules carry `helpUri`, a title, a full description, a default level, and tags.
 
-The JSON `version` field is `1.2`. Changes since `1.1` are additive: `fingerprint`, `docsUrl`, `location`, and, on policy violations, `statement`.
+The JSON `version` field is `1.2`. Changes since `1.1` are additive: `fingerprint`, `docsUrl`, `location`, and, on policy violations, `statement`; the top-level `governance` object (present only when something was suppressed, excluded, skipped by `--changed-since` or overridden by the `rules` table; `trace` adds `notApplied` for config keys it does not apply); and `results[].suppressed`, the findings hidden by an inline ignore, a file-level ignore or a baseline.
 
 ## Trace Mode (Verified Analysis)
 
@@ -742,6 +751,8 @@ Each statement gets a verification status:
 - **Mismatch**: static prediction was wrong (trace result takes precedence)
 - **Trace-only**: trace found something static analysis missed (e.g., table rewrite)
 - **Static-only**: policy/best-practice check that trace cannot verify
+
+Trace prints the same suppressed-and-skipped notes as `analyze` (severity overrides from the `rules` table, inline ignores, `assume-in-transaction`), on stdout for `cli` and `github`, as a `governance` key for `json`, and on stderr for `sarif` and `gitlab`. Trace does not apply the config `exclude` list or the `baseline` file: it traces every file you pass and reports every finding, and if either is set in the config the notes say so.
 
 Requires Docker. Use `pgfence analyze` for static-only analysis without Docker.
 

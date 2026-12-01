@@ -4,9 +4,11 @@
  * Upload the output with actions/upload-sarif in your CI workflow to get
  * pgfence findings as inline annotations on pull requests.
  *
- * Every result carries a region (line and column in the original migration file,
- * when known), a `pgfence/v1` partial fingerprint that survives unrelated line moves,
- * and a rule entry with a title, full description, default level, tags and help URI.
+ * Statement results carry a region (line and column in the original migration file,
+ * when known). File-level results, such as policy violations about the whole file, have
+ * an artifact location but no region. Every result carries a `pgfence/v1` partial
+ * fingerprint that survives unrelated line moves, and a rule entry with a title, full
+ * description, default level, tags and help URI.
  *
  * See: https://docs.github.com/en/code-security/code-scanning/integrating-with-code-scanning/sarif-support-for-code-scanning
  */
@@ -14,6 +16,8 @@
 import type { AnalysisResult, SourceLocation } from '../types.js';
 import { RiskLevel } from '../types.js';
 import { countUnanalyzable, summarizeCoverage } from './coverage.js';
+import { hasGovernanceNotes } from '../governance.js';
+import type { GovernanceSummary } from '../governance.js';
 import { checksForReport } from './checks.js';
 import { EXTRACTION_WARNING_RULE_ID, FINGERPRINT_KEY, fingerprintFile } from './findings.js';
 import {
@@ -256,7 +260,12 @@ function toSarifResults(
   return sarifResults;
 }
 
-export function reportSARIF(results: AnalysisResult[]): string {
+/**
+ * `governance`, when given and non-empty, is recorded in `runs[0].properties.governance`
+ * (a SARIF property bag) next to `coverageSummary`, so a stored artifact still says what
+ * was suppressed, excluded, baselined or overridden.
+ */
+export function reportSARIF(results: AnalysisResult[], governance?: GovernanceSummary): string {
   const rules = new Map<string, SarifRule>();
   const sarifResults: SarifResult[] = [];
 
@@ -289,6 +298,7 @@ export function reportSARIF(results: AnalysisResult[]): string {
             analyzedNothing: coverage.analyzedNothing,
             filesWithNoStatements: coverage.filesWithNoStatements,
           },
+          ...(governance && hasGovernanceNotes(governance) ? { governance } : {}),
         },
       },
     ],

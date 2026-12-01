@@ -8,7 +8,7 @@
 
 import path from 'node:path';
 import { createExcludeMatcher } from './glob.js';
-import { canonicalPath, changedFilesSince } from './git-changes.js';
+import { canonicalPath, gitFileStateSince, pathExists } from './git-changes.js';
 import type { PgfenceConfig } from './types.js';
 
 export interface ExcludedFile {
@@ -52,10 +52,16 @@ export async function selectFiles(
     return { files: candidates, excluded };
   }
 
-  const changed = await changedFilesSince(options.changedSince, options.cwd);
+  const { changed, tracked } = await gitFileStateSince(options.changedSince, options.cwd);
   const selected: string[] = [];
   for (const file of candidates) {
-    if (changed.has(await canonicalPath(file, options.cwd))) selected.push(file);
+    // Only a file git positively tracks, that exists, and that does not differ from the
+    // merge base is "unchanged". Ignored files, files outside the repository and paths
+    // that do not exist are ones git cannot vouch for: they stay in the run, and a
+    // missing path then fails exactly as it does without --changed-since.
+    const canonical = await canonicalPath(file, options.cwd);
+    const provablyUnchanged = pathExists(file, options.cwd) && tracked.has(canonical) && !changed.has(canonical);
+    if (!provablyUnchanged) selected.push(file);
   }
   return {
     files: selected,
