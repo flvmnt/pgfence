@@ -28,6 +28,7 @@ import { checkTrigger } from './rules/trigger.js';
 import { checkPartition } from './rules/partition.js';
 import { checkProdFootguns } from './rules/prod-footguns.js';
 import { checkPolicies } from './rules/policy.js';
+import { checkLockHeldAcrossLongOperation, formatRunsInTransaction } from './rules/lock-held-across-long-operation.js';
 import { fetchTableStats } from './db-stats.js';
 import { getAnalysisHooks } from './analysis-hooks.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from './table-ref.js';
@@ -301,6 +302,15 @@ export async function analyze(
         builtInPolicies.push(...runPluginPolicies(plugins.policies, stmts, config, extraction.warnings, filePath));
       }
       policyViolations = filterByRulesConfig(builtInPolicies, config.rules);
+
+      // Computed after the policy pass on purpose: this finding is attached to the long
+      // statement, which must not be mistaken for an ACCESS EXCLUSIVE statement by the
+      // lock_timeout ordering policy above.
+      const lockHeldFindings = checkLockHeldAcrossLongOperation(stmts, {
+        autoCommit: extraction.autoCommit,
+        implicitTransaction: formatRunsInTransaction(extraction.format),
+      });
+      checks.push(...filterByRulesConfig(lockHeldFindings.map((finding) => finding.check), config.rules));
     }
 
     // Adjust risk if DB stats available

@@ -433,6 +433,7 @@ These ship in v0.6 and are not flagged by Eugene, Squawk, pgrubic, or strong_mig
 | 40 | Multiple ACCESS EXCLUSIVE statements compounding | warning |
 | 41 | `CREATE INDEX CONCURRENTLY` inside transaction | error |
 | 42 | Bulk `UPDATE` without `WHERE` in migration | warning |
+| 50 | Lock held across long operation: ACCESS EXCLUSIVE / SHARE ROW EXCLUSIVE lock followed by a backfill, index build or VALIDATE in the same transaction | HIGH |
 
 ## Policy Checks
 
@@ -445,6 +446,7 @@ Beyond DDL analysis, pgfence enforces operational best practices:
 - **`CREATE INDEX CONCURRENTLY` inside transaction**: will fail at runtime
 - **NOT VALID + VALIDATE in same transaction**: defeats the purpose of NOT VALID
 - **Multiple ACCESS EXCLUSIVE statements**: compounding lock duration
+- **Lock held across long operation** (`lock-held-across-long-operation`): a table lock, even from a metadata-only `ADD COLUMN`, stays held until the transaction ends, so a following backfill, `CREATE INDEX` or `VALIDATE CONSTRAINT` in the same transaction blocks the table for its whole duration. Applies to explicit `BEGIN`/`COMMIT` and to runners that wrap each migration in one transaction (Prisma, TypeORM, Knex, Drizzle, Kysely, goose, dbmate, sql-migrate)
 - **Bulk `UPDATE` without `WHERE`**: should run out-of-band in batches
 - **Inline ignore**: `-- pgfence: ignore <ruleId>` to suppress specific checks
 - **Visibility logic**: skips warnings for tables created in the same migration

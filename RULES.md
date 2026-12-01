@@ -116,6 +116,24 @@ Most Postgres migration linters miss these, but pgfence flags them:
 - **`ALTER TABLE child NO INHERIT parent`**: brief ACCESS EXCLUSIVE on child and parent.
 - **`CREATE TYPE x AS ENUM (...)`**: Postgres has no `ALTER TYPE x DROP VALUE`. If you may ever need to remove a value, prefer a lookup table or a `CHECK` constraint.
 
+### Lock held across a long operation
+
+Table locks are held until the end of the transaction, not the end of the statement
+(PostgreSQL docs, explicit-locking.html). A brief ACCESS EXCLUSIVE `ADD COLUMN` followed
+by a backfill in the same transaction therefore blocks every read and write on the table
+for the whole backfill.
+
+- `lock-held-across-long-operation` (HIGH): an ACCESS EXCLUSIVE or SHARE ROW EXCLUSIVE lock
+  (any `ALTER TABLE` that takes one, including a fast-default `ADD COLUMN`) followed in the
+  same transaction by `UPDATE`/`DELETE`/`MERGE`, `INSERT ... SELECT`, `CREATE INDEX`,
+  `REINDEX`, `REFRESH MATERIALIZED VIEW`, `CREATE TABLE AS`, `VALIDATE CONSTRAINT`, or a DO
+  block that modifies data. Fix: commit the lock-taking statement first, by splitting the
+  backfill or index build into a separate migration or an out-of-band job.
+- The transaction is an explicit `BEGIN ... COMMIT`, or a runner that wraps the whole file:
+  Prisma, TypeORM, Knex, Drizzle, Kysely, goose, dbmate and sql-migrate (unless
+  `NO TRANSACTION` / `transaction = false`). Plain `.sql` files without `BEGIN` are not
+  assumed to be transactional. A lock on a table created earlier in the same file is not reported.
+
 ### Enum changes
 
 - `ALTER TYPE ... ADD VALUE` on PG12+: instant; EXCLUSIVE lock on the type object only (not the table). Safe.

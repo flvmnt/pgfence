@@ -10,6 +10,7 @@ import { parseSQL } from '../parser.js';
 import type { ParsedStatement } from '../parser.js';
 import { applyRules, filterByRulesConfig, adjustRisk, detectFormat, RISK_ORDER } from '../analyzer.js';
 import { checkPolicies } from '../rules/policy.js';
+import { checkLockHeldAcrossLongOperation, formatRunsInTransaction } from '../rules/lock-held-across-long-operation.js';
 import { collectCreatedTypes } from '../created-types.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from '../table-ref.js';
 import { loadSnapshot, loadSnapshotFile } from '../schema-snapshot.js';
@@ -313,6 +314,17 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   }
   const policies = filterByRulesConfig(builtInPolicies, config.rules);
   result.policyViolations = policies;
+
+  // After the policy pass on purpose: the finding is attached to the long statement,
+  // which must not be treated as an ACCESS EXCLUSIVE statement by lock_timeout ordering.
+  for (const finding of checkLockHeldAcrossLongOperation(stmts, {
+    autoCommit,
+    implicitTransaction: formatRunsInTransaction(format),
+  })) {
+    if (filterByRulesConfig([finding.check], config.rules).length === 0) continue;
+    result.checks.push(finding.check);
+    result.sourceRanges.push(statementSourceRanges[finding.statementIndex]);
+  }
   // Map statement-level policies to their actual statement byte offsets;
   // file-level policies (no statementIndex) get null.
   result.policySourceRanges = policies.map((v) => {
