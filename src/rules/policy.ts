@@ -456,6 +456,7 @@ function isAccessExclusiveStatement(stmt: ParsedStatement): boolean {
           sub === 'AT_DropConstraint' ||
           sub === 'AT_AttachPartition' || sub === 'AT_DetachPartition' ||
           sub === 'AT_SetLogged' || sub === 'AT_SetUnLogged' ||
+          sub === 'AT_SetTableSpace' || sub === 'AT_SetAccessMethod' ||
           sub === 'AT_EnableRowSecurity' || sub === 'AT_DisableRowSecurity' ||
           sub === 'AT_ForceRowSecurity' || sub === 'AT_NoForceRowSecurity') {
           return true;

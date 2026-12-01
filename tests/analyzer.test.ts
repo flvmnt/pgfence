@@ -978,6 +978,20 @@ DROP TABLE old_data;`;
     expect(checks[1].safeRewrite?.steps.join('\n')).toContain('PRIMARY KEY USING INDEX');
   });
 
+  it('should flag SET TABLESPACE and SET ACCESS METHOD as ACCESS EXCLUSIVE data moves', async () => {
+    const results = await analyze([fixture('set-tablespace-access-method.sql')], defaultConfig);
+    const checks = results[0].checks;
+    const tablespace = checks.find((c) => c.ruleId === 'set-tablespace');
+    const accessMethod = checks.find((c) => c.ruleId === 'set-access-method');
+    expect(tablespace).toBeDefined();
+    expect(tablespace!.tableName).toBe('users');
+    expect(tablespace!.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
+    expect(tablespace!.risk).toBe(RiskLevel.HIGH);
+    expect(accessMethod).toBeDefined();
+    expect(accessMethod!.tableName).toBe('events');
+    expect(accessMethod!.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
+  });
+
   // --- P1: ADD COLUMN json ---
 
   it('should detect ADD COLUMN with json type and suggest jsonb', async () => {
