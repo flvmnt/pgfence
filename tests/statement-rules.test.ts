@@ -502,6 +502,25 @@ ALTER TABLE users ALTER COLUMN b SET NOT NULL;`);
     expect(found[0].message).toContain('ALTER COLUMN a SET NOT NULL');
   });
 
+  // tablecmds.c ATExecSetNotNull(): PG12+ skips the phase 3 scan when a validated CHECK proves
+  // the column non-null, and this rule cannot see that proof, so it must not claim a scan.
+  it('words SET NOT NULL as a possible scan, not a certain one', async () => {
+    const result = await run(`ALTER TABLE users ALTER COLUMN a SET NOT NULL;
+ALTER TABLE users ALTER COLUMN b SET NOT NULL;`);
+    const [found] = checks(result, 'merge-alter-table');
+    expect(found.message).toContain('may scan');
+    expect(found.message).toContain('unless a validated CHECK');
+    expect(found.message).not.toContain('scans or rewrites the table separately');
+  });
+
+  it('keeps the definite wording for type changes', async () => {
+    const result = await run(`ALTER TABLE users ALTER COLUMN a TYPE bigint;
+ALTER TABLE users ALTER COLUMN b TYPE bigint;`);
+    const [found] = checks(result, 'merge-alter-table');
+    expect(found.message).toContain('scans or rewrites the table separately');
+    expect(found.message).not.toContain('unless a validated CHECK');
+  });
+
   it('fires on repeated type changes and validated CHECK adds, and across schema-less case differences only once', async () => {
     const types = await run(`ALTER TABLE users ALTER COLUMN a TYPE bigint;
 ALTER TABLE users ALTER COLUMN b TYPE bigint;`);
