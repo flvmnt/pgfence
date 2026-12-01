@@ -95,7 +95,7 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'rename-schema': L('RENAME SCHEMA', 'Breaks every query that qualifies objects with the old schema name.'),
 
   // Enums
-  'alter-enum-add-value': L('ALTER TYPE ADD VALUE', 'On PostgreSQL 12 and later the new value is added instantly but cannot be used in the same transaction. Before PostgreSQL 12 the statement takes an ACCESS EXCLUSIVE lock on the type and cannot run in a transaction block.'),
+  'alter-enum-add-value': L('ALTER TYPE ADD VALUE', 'The statement takes an EXCLUSIVE lock on the type object, not on any table. On PostgreSQL 12 and later the new value is added instantly but cannot be used in the same transaction. Before PostgreSQL 12 the statement cannot run inside a transaction block.'),
   'alter-enum-no-ordering': L('ALTER TYPE ADD VALUE without explicit ordering', 'Without BEFORE or AFTER the new value is appended at the end of the enum ordering. Enum value positions are permanent.'),
   'create-enum-type': L('CREATE TYPE AS ENUM', 'Enum values cannot be removed once added. Consider a lookup table if the set of values will change.'),
 
