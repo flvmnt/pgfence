@@ -37,6 +37,7 @@ export interface PolicySuppression {
   /** The directive that suppressed it, when it can be identified. */
   directive?: IgnoreDirective;
 }
+import { classifyDefaultExpression } from './default-volatility.js';
 
 /**
  * Parse a Postgres timeout string to milliseconds.
@@ -614,36 +615,8 @@ export function isAddColumnRewriteRisk(cmd: {
 }
 
 function isFastDefault(expr: Record<string, unknown>): boolean {
-  if ('A_Const' in expr) return true;
-  if ('TypeCast' in expr) {
-    const cast = expr.TypeCast as { arg?: Record<string, unknown> };
-    if (cast.arg != null && 'A_Const' in cast.arg) return true;
-  }
-  if ('FuncCall' in expr) {
-    const call = expr.FuncCall as { funcname?: Array<{ String?: { sval?: string } }> };
-    const functionName = call.funcname?.map((part) => part.String?.sval).filter(Boolean).join('.').toLowerCase();
-    return functionName != null && STABLE_DEFAULT_FUNCTIONS.has(functionName);
-  }
-  if ('SQLValueFunction' in expr) {
-    const sqlValue = expr.SQLValueFunction as { op?: string };
-    return sqlValue.op != null && STABLE_SQL_VALUE_FUNCTIONS.has(sqlValue.op);
-  }
-  return false;
+  return classifyDefaultExpression(expr) !== 'volatile';
 }
-
-const STABLE_DEFAULT_FUNCTIONS = new Set([
-  'now',
-  'transaction_timestamp',
-  'statement_timestamp',
-]);
-
-const STABLE_SQL_VALUE_FUNCTIONS = new Set([
-  'SVFOP_CURRENT_DATE',
-  'SVFOP_CURRENT_TIME',
-  'SVFOP_CURRENT_TIME_N',
-  'SVFOP_CURRENT_TIMESTAMP',
-  'SVFOP_CURRENT_TIMESTAMP_N',
-]);
 
 /**
  * Extract the primary table name from a statement (for lock tracking).

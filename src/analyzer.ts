@@ -38,12 +38,16 @@ import { checkFunctionSecurity } from './rules/function-security.js';
 import { checkIdentifierLength } from './rules/identifier-length.js';
 import { checkMerge } from './rules/merge-statements.js';
 import { checkMergeAlterTable } from './rules/merge-alter-table.js';
+import { checkLockHeldAcrossLongOperation } from './rules/lock-held-across-long-operation.js';
+import { resolveImplicitTransaction } from './prisma-version.js';
+import type { PrismaVersion } from './prisma-version.js';
 import { fetchTableStats } from './db-stats.js';
 import { getAnalysisHooks } from './analysis-hooks.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from './table-ref.js';
 import { loadSnapshot, loadSnapshotFile } from './schema-snapshot.js';
 import { createAnalysisContext, recordStatement, startFileContext } from './analysis-context.js';
 import type { AnalysisContext } from './analysis-context.js';
+import { collectCreatedTypes } from './created-types.js';
 import { loadPlugins, runPluginRules, runPluginPolicies } from './plugins.js';
 import type { LoadedPlugins } from './plugins.js';
 import {
@@ -211,6 +215,12 @@ export async function analyze(
   // null-proving CHECKs, dropped indexes). These are facts about the database, not
   // "this table is new" suppression, so they may persist across files in the batch.
   const analysisContext = createAnalysisContext();
+  // Custom types / constrained domains created by earlier files of the same batch. Like the
+  // analysis context these are facts (the type exists once that migration ran), not suppression.
+  const crossFileKnownTypes = new Set<string>();
+  const crossFileConstrainedDomains = new Set<string>();
+  // package.json lookups for Prisma version detection, shared by the files of this run.
+  const prismaVersionCache = new Map<string, PrismaVersion | null>();
 
   for (const filePath of filePaths) {
     startFileContext(analysisContext);
@@ -226,11 +236,18 @@ export async function analyze(
     const locations = locateStatements(extraction, stmts).map((source) =>
       toSourceLocation(lineIndex, source.start, source.end),
     );
-    const constrainedDomains = collectConstrainedDomains(stmts);
+    // Types and domains created by this migration (or an earlier file of the same
+    // batch) are resolvable: an enum/composite/range is never a constrained domain.
+    const fileTypes = collectCreatedTypes(stmts);
+    for (const domain of fileTypes.constrainedDomains) crossFileConstrainedDomains.add(domain);
+    for (const type of fileTypes.knownTypes) crossFileKnownTypes.add(type);
+    const constrainedDomains = new Set<string>(crossFileConstrainedDomains);
     for (const domain of snapshotDomainInfo?.constrainedDomains ?? []) {
       constrainedDomains.add(domain);
     }
-    const knownCustomTypes = snapshotDomainInfo?.knownCustomTypes;
+    const knownCustomTypes = (snapshotDomainInfo || crossFileKnownTypes.size > 0)
+      ? new Set<string>([...(snapshotDomainInfo?.knownCustomTypes ?? []), ...crossFileKnownTypes])
+      : undefined;
     const ruleConfig: PgfenceConfig = (constrainedDomains.size > 0 || knownCustomTypes)
       ? { ...config, constrainedDomains, knownCustomTypes }
       : config;
@@ -359,6 +376,23 @@ export async function analyze(
         violation.statement ??= stmts[stmtIndex].sql;
         violation.location ??= locations[stmtIndex];
       }
+
+      // Computed after the policy pass on purpose: this finding is attached to the long
+      // statement, which must not be mistaken for an ACCESS EXCLUSIVE statement by the
+      // lock_timeout ordering policy above. It gets the same severity overrides, inline
+      // ignores and source location as every other check.
+      const lockHeldFindings = checkLockHeldAcrossLongOperation(stmts, {
+        autoCommit: extraction.autoCommit,
+        implicitTransaction: await resolveImplicitTransaction(extraction.format, filePath, config.prismaVersion, prismaVersionCache),
+      });
+      for (const finding of lockHeldFindings) {
+        const [check] = applyCheckSeverityOverrides(filterByRulesConfig([finding.check], config.rules), config.severityOverrides);
+        if (!check) continue;
+        const longStmt = stmts[finding.statementIndex];
+        if (longStmt && suppressions.suppressCheckInline(longStmt, check)) continue;
+        check.location ??= locations[finding.statementIndex];
+        checks.push(check);
+      }
     }
 
     // File-level ignore comments, then the baseline. Both only ever remove checks and
@@ -425,26 +459,6 @@ export async function analyze(
   }
 
   return results;
-}
-
-function collectConstrainedDomains(stmts: ParsedStatement[]): Set<string> {
-  const domains = new Set<string>();
-  for (const stmt of stmts) {
-    if (stmt.nodeType !== 'CreateDomainStmt') continue;
-    const node = stmt.node as {
-      domainname?: Array<{ String?: { sval?: string } }>;
-      constraints?: Array<{ Constraint?: { contype?: string } }>;
-    };
-    const hasConstraint = (node.constraints ?? []).some((constraint) => constraint.Constraint?.contype != null);
-    if (!hasConstraint) continue;
-    const names = (node.domainname ?? [])
-      .map((part) => part.String?.sval)
-      .filter((part): part is string => Boolean(part));
-    if (names.length === 0) continue;
-    domains.add(names.join('.').toLowerCase());
-    domains.add(names[names.length - 1].toLowerCase());
-  }
-  return domains;
 }
 
 function collectSnapshotDomainInfo(schemaLookup: SchemaLookup): {

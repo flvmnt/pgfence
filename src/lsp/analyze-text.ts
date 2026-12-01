@@ -12,6 +12,9 @@ import { applyRules, filterByRulesConfig, adjustRisk, detectFormat, RISK_ORDER }
 import { checkPolicies } from '../rules/policy.js';
 import { checkMergeAlterTable } from '../rules/merge-alter-table.js';
 import { applyCheckSeverityOverrides, applyPolicySeverityOverrides } from '../severity.js';
+import { checkLockHeldAcrossLongOperation } from '../rules/lock-held-across-long-operation.js';
+import { resolveImplicitTransaction } from '../prisma-version.js';
+import { collectCreatedTypes } from '../created-types.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from '../table-ref.js';
 import { createdObjectKeys, keyAddedLater, lastKeyAddedAt } from '../object-ref.js';
 import { loadSnapshot, loadSnapshotFile } from '../schema-snapshot.js';
@@ -81,7 +84,8 @@ async function extractSQLFromContent(
     if (sql.charCodeAt(0) === 0xfeff) {
       sql = sql.slice(1);
     }
-    return { sql, warnings: [] };
+    const { extractRawSQLFromText } = await import('../extractors/raw-sql.js');
+    return extractRawSQLFromText(sql);
   }
 
   switch (format) {
@@ -230,8 +234,9 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   const writtenTables = new Set<string>();
   const createdObjects = new Set<string>();
   const keyAddedAt = lastKeyAddedAt(stmts);
-  const constrainedDomains = collectConstrainedDomains(stmts);
-  const knownCustomTypes = new Set<string>();
+  const createdTypes = collectCreatedTypes(stmts);
+  const constrainedDomains = new Set<string>(createdTypes.constrainedDomains);
+  const knownCustomTypes = new Set<string>(createdTypes.knownTypes);
   for (const domain of schemaLookup?.getDomains() ?? []) {
     const exact = `${domain.schemaName}.${domain.domainName}`.toLowerCase();
     const bare = domain.domainName.toLowerCase();
@@ -330,6 +335,21 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
     config.severityOverrides,
   );
   result.policyViolations = policies;
+
+  // After the policy pass on purpose: the finding is attached to the long statement,
+  // which must not be treated as an ACCESS EXCLUSIVE statement by lock_timeout ordering.
+  for (const finding of checkLockHeldAcrossLongOperation(stmts, {
+    autoCommit,
+    implicitTransaction: await resolveImplicitTransaction(format, filePath, config.prismaVersion),
+  })) {
+    // Same severity overrides and inline ignores as every other check (matches the CLI).
+    const [check] = applyCheckSeverityOverrides(filterByRulesConfig([finding.check], config.rules), config.severityOverrides);
+    if (!check) continue;
+    const longStmt = stmts[finding.statementIndex];
+    if (longStmt?.ignoredRules?.includes('*') || longStmt?.ignoredRules?.includes(check.ruleId)) continue;
+    result.checks.push(check);
+    result.sourceRanges.push(statementSourceRanges[finding.statementIndex]);
+  }
   // Map statement-level policies to their actual statement byte offsets;
   // file-level policies (no statementIndex) get null.
   result.policySourceRanges = policies.map((v) => {
@@ -399,26 +419,6 @@ function lineFromOffset(content: string, offset: number): number {
     if (content.charCodeAt(i) === 10) line++;
   }
   return line;
-}
-
-function collectConstrainedDomains(stmts: ParsedStatement[]): Set<string> {
-  const domains = new Set<string>();
-  for (const stmt of stmts) {
-    if (stmt.nodeType !== 'CreateDomainStmt') continue;
-    const node = stmt.node as {
-      domainname?: Array<{ String?: { sval?: string } }>;
-      constraints?: Array<{ Constraint?: { contype?: string } }>;
-    };
-    const hasConstraint = (node.constraints ?? []).some((constraint) => constraint.Constraint?.contype != null);
-    if (!hasConstraint) continue;
-    const names = (node.domainname ?? [])
-      .map((part) => part.String?.sval)
-      .filter((part): part is string => Boolean(part));
-    if (names.length === 0) continue;
-    domains.add(names.join('.').toLowerCase());
-    domains.add(names[names.length - 1].toLowerCase());
-  }
-  return domains;
 }
 
 function isDataModifyingStatement(stmt: ParsedStatement): boolean {

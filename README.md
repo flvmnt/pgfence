@@ -597,6 +597,7 @@ Added in 0.9. Several of these are not table-lock hazards (server settings, dura
 | 41 | `CREATE INDEX CONCURRENTLY` inside transaction | error |
 | 42 | Bulk `UPDATE` without `WHERE` in migration | warning |
 | | `non-transactional-in-transaction`: `VACUUM`, `ALTER SYSTEM`, `CREATE/DROP DATABASE`, `CREATE/DROP TABLESPACE`, `ALTER DATABASE ... SET TABLESPACE`, `CLUSTER` without a table, `REINDEX SCHEMA/DATABASE/SYSTEM` inside a transaction | error |
+| | `lock-held-across-long-operation`: lock held across long operation: ACCESS EXCLUSIVE / SHARE ROW EXCLUSIVE lock followed by a backfill, index build or VALIDATE in the same transaction | HIGH |
 
 ## Policy Checks
 
@@ -610,6 +611,7 @@ Beyond DDL analysis, pgfence enforces operational best practices:
 - **Other non-transactional statements inside a transaction** (`VACUUM`, `ALTER SYSTEM`, `CREATE/DROP DATABASE`, `CREATE/DROP TABLESPACE`, `CLUSTER` without a table, `REINDEX SCHEMA/DATABASE/SYSTEM`): will fail at runtime (`non-transactional-in-transaction`)
 - **NOT VALID + VALIDATE in same transaction**: defeats the purpose of NOT VALID
 - **Multiple ACCESS EXCLUSIVE statements**: compounding lock duration
+- **Lock held across long operation** (`lock-held-across-long-operation`): a table lock, even from a metadata-only `ADD COLUMN`, stays held until the transaction ends, so a following backfill, `CREATE INDEX` or `VALIDATE CONSTRAINT` in the same transaction blocks the table for its whole duration. Applies to explicit `BEGIN`/`COMMIT` and to runners that wrap each migration in one transaction (TypeORM, Knex, Drizzle, Kysely, goose, dbmate, sql-migrate, and Prisma before 7.4; the Prisma version is read from the nearest `package.json` or set with `--prisma-version` / `prisma-version` in config, and an unknown version is not assumed transactional)
 - **Bulk `UPDATE` without `WHERE`**: should run out-of-band in batches
 - **Inline ignore**: `-- pgfence: ignore <ruleId>` to suppress specific checks
 - **Visibility logic**: skips warnings for tables created in the same migration

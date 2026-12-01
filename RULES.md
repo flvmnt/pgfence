@@ -154,6 +154,30 @@ current rule list before relying on this.
 - **`ALTER TABLE child NO INHERIT parent`**: brief ACCESS EXCLUSIVE on child and parent.
 - **`CREATE TYPE x AS ENUM (...)`**: Postgres has no `ALTER TYPE x DROP VALUE`. If you may ever need to remove a value, prefer a lookup table or a `CHECK` constraint.
 
+### Lock held across a long operation
+
+Table locks are held until the end of the transaction, not the end of the statement
+(PostgreSQL docs, explicit-locking.html). A brief ACCESS EXCLUSIVE `ADD COLUMN` followed
+by a backfill in the same transaction therefore blocks every read and write on the table
+for the whole backfill.
+
+- `lock-held-across-long-operation` (HIGH): an ACCESS EXCLUSIVE or SHARE ROW EXCLUSIVE lock
+  (any `ALTER TABLE` that takes one, including a fast-default `ADD COLUMN`) followed in the
+  same transaction by `UPDATE`/`DELETE`/`MERGE`, `INSERT ... SELECT`, `CREATE INDEX`,
+  `REINDEX`, `REFRESH MATERIALIZED VIEW`, `CREATE TABLE AS`, `VALIDATE CONSTRAINT`, or a DO
+  block that modifies data. Fix: commit the lock-taking statement first, by splitting the
+  backfill or index build into a separate migration or an out-of-band job.
+- The transaction is an explicit `BEGIN ... COMMIT`, or a runner that wraps the whole file:
+  TypeORM, Knex, Drizzle, Kysely, goose, dbmate and sql-migrate (unless
+  `NO TRANSACTION` / `transaction = false`). Plain `.sql` files without `BEGIN` are not
+  assumed to be transactional.
+- Prisma runs the whole `migration.sql` in one implicit transaction only before 7.4.0; from
+  7.4.0 each statement autocommits (prisma-engines PR #5767). pgfence reads the Prisma version
+  from the nearest `package.json` that lists `prisma` or `@prisma/client` (preferring the
+  installed `node_modules/prisma` version, and the lowest version the range allows), or from
+  `--prisma-version` / `prisma-version` in the config file for monorepos. An unknown version is
+  not assumed to be transactional. A lock on a table created earlier in the same file is not reported.
+
 ### Enum changes
 
 - `ALTER TYPE ... ADD VALUE` on PG12+: instant; EXCLUSIVE lock on the type object only (not the table). Safe.

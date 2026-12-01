@@ -216,6 +216,12 @@ export interface LoadedBaseline {
 export interface PgfenceConfig {
   /** Minimum Postgres version to assume (affects which operations are instant) */
   minPostgresVersion: number;
+  /**
+   * Prisma version of the project (e.g. "7.3.0" or a range such as "^7.3.0"). Overrides the
+   * package.json detection used to decide whether Prisma runs a migration.sql in one transaction
+   * (versions before 7.4.0 do). Set it for monorepos where package.json is not above the migrations.
+   */
+  prismaVersion?: string;
   /** Maximum risk level allowed before CI failure */
   maxAllowedRisk: RiskLevel;
   /** Whether to require lock_timeout in every migration */
