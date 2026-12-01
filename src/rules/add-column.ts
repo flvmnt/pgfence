@@ -239,6 +239,17 @@ export function checkAddColumn(
     if (inlineUnique) {
       const isPrimary = inlineUnique.Constraint.contype === 'CONSTR_PRIMARY';
       const kind = isPrimary ? 'PRIMARY KEY' : 'UNIQUE';
+      // What the DEFAULT (if any) does to the index build. A constant or stable DEFAULT
+      // gives every existing row the same value, so a unique index over more than one row
+      // fails with a duplicate key. A volatile DEFAULT gives distinct values (and a rewrite,
+      // reported separately). Either way the DEFAULT also satisfies the PRIMARY KEY's
+      // implied NOT NULL, so that failure only applies when there is no DEFAULT.
+      const uniqueDefaultKind = hasDefault && defaultExpr ? classifyDefault(defaultExpr) : null;
+      const defaultNote = uniqueDefaultKind === 'constant' || uniqueDefaultKind === 'stable'
+        ? `; every existing row gets the same DEFAULT value, so the unique index build fails on any table with more than one row`
+        : uniqueDefaultKind === 'volatile'
+          ? `; the DEFAULT supplies the values, including the implied NOT NULL`
+          : '';
       const safeTableName = tableName ? quoteIdentifier(tableName) : '<table>';
       const safeColumnName = quoteIdentifier(colDef.colname);
       const tableFragment = sanitizeIdentifierFragment(tableName ?? 'tbl');
@@ -253,8 +264,8 @@ export function checkAddColumn(
         blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
         risk: RiskLevel.HIGH,
         message: isPrimary
-          ? `ADD COLUMN "${colDef.colname}" with inline PRIMARY KEY: builds a unique index over the whole table under ACCESS EXCLUSIVE lock, and the implied NOT NULL fails on non-empty tables`
-          : `ADD COLUMN "${colDef.colname}" with inline UNIQUE: builds a unique index over the whole table under ACCESS EXCLUSIVE lock`,
+          ? `ADD COLUMN "${colDef.colname}" with inline PRIMARY KEY: builds a unique index over the whole table under ACCESS EXCLUSIVE lock${hasDefault ? defaultNote : ', and the implied NOT NULL fails on non-empty tables'}`
+          : `ADD COLUMN "${colDef.colname}" with inline UNIQUE: builds a unique index over the whole table under ACCESS EXCLUSIVE lock${defaultNote}`,
         ruleId: 'add-column-inline-unique',
         safeRewrite: {
           description: `Add the column without the constraint, build the unique index concurrently, then attach the ${kind} constraint using the index`,
@@ -314,6 +325,17 @@ export function checkAddColumn(
       });
     }
 
+    const typeKeys = typeLookupKeys(colDef.typeName);
+    const isConstrainedDomain = typeKeys.some((key) => config.constrainedDomains?.has(key));
+
+    // Other findings on this same ADD COLUMN that still build an index or scan the table.
+    // A constant or stable DEFAULT is metadata-only by itself, but the statement as a whole
+    // is not instant while one of these is present, so that finding must not say it is.
+    const scanCompanions: string[] = [];
+    if (inlineUnique) scanCompanions.push('add-column-inline-unique');
+    if (inlineChecks.length > 0) scanCompanions.push('add-column-inline-check');
+    if (isConstrainedDomain) scanCompanions.push('add-column-constrained-domain');
+
     // Case 1: NOT NULL without DEFAULT → HIGH
     if (hasNotNull && !hasDefault) {
       results.push({
@@ -361,16 +383,26 @@ export function checkAddColumn(
           lockMode: LockMode.ACCESS_EXCLUSIVE,
           blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
           risk: RiskLevel.LOW,
-          message: defaultKind === 'constant'
-            ? `ADD COLUMN "${colDef.colname}" with constant DEFAULT: instant metadata-only on PG11+ (ACCESS EXCLUSIVE lock is brief)${notNullNote}`
-            : `ADD COLUMN "${colDef.colname}" with stable DEFAULT: instant metadata-only on PG11+ (ACCESS EXCLUSIVE lock is brief)${notNullNote}`,
+          message: scanCompanions.length > 0
+            ? `ADD COLUMN "${colDef.colname}" with ${defaultKind} DEFAULT: the DEFAULT itself is stored as metadata only on PG11+ (no rewrite for the default), but this statement is not instant because it still builds an index or scans the table under ACCESS EXCLUSIVE lock, see ${scanCompanions.join(', ')}${notNullNote}`
+            : defaultKind === 'constant'
+              ? `ADD COLUMN "${colDef.colname}" with constant DEFAULT: instant metadata-only on PG11+ (ACCESS EXCLUSIVE lock is brief)${notNullNote}`
+              : `ADD COLUMN "${colDef.colname}" with stable DEFAULT: instant metadata-only on PG11+ (ACCESS EXCLUSIVE lock is brief)${notNullNote}`,
           ruleId: defaultKind === 'constant' ? 'add-column-constant-default' : 'add-column-stable-default',
-          safeRewrite: {
-            description: 'Safe: instant metadata-only on Postgres 11+',
-            steps: [
-              `-- This is safe on Postgres 11+: the DEFAULT is stored metadata-only.`,
-            ],
-          },
+          safeRewrite: scanCompanions.length > 0
+            ? {
+                description: 'The DEFAULT is metadata-only on Postgres 11+; the remaining work is in the other finding(s) on this statement',
+                steps: [
+                  `-- The DEFAULT itself is stored metadata-only on Postgres 11+.`,
+                  `-- Follow the safe rewrite of ${scanCompanions.join(', ')} for the index build or scan that remains.`,
+                ],
+              }
+            : {
+                description: 'Safe: instant metadata-only on Postgres 11+',
+                steps: [
+                  `-- This is safe on Postgres 11+: the DEFAULT is stored metadata-only.`,
+                ],
+              },
         });
       } else if (defaultKind === 'volatile') {
         // Volatile default causes a table rewrite.
@@ -441,8 +473,6 @@ export function checkAddColumn(
     // Type-specific checks on ADD COLUMN
     const typeName = getTypeName(colDef.typeName);
 
-    const typeKeys = typeLookupKeys(colDef.typeName);
-    const isConstrainedDomain = typeKeys.some((key) => config.constrainedDomains?.has(key));
     if (isConstrainedDomain) {
       results.push({
         statement: stmt.sql,
