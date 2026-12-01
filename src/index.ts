@@ -22,7 +22,7 @@ import {
   formatNothingAnalyzed,
   formatPartialNoStatements,
 } from './reporters/coverage.js';
-import { loadConfigFile, mergeConfig, resolveProjectTelemetry } from './config.js';
+import { loadProjectConfig, mergeConfig, resolveProjectTelemetry } from './config.js';
 import { LockMode, RiskLevel } from './types.js';
 import type { AnalysisResult, PgfenceConfig, TableStats, TraceResult } from './types.js';
 import type { FileFixReport } from './fix/index.js';
@@ -275,6 +275,7 @@ program
   .command('analyze')
   .description('Analyze migration files for safety issues')
   .argument('<files...>', 'Migration files to analyze')
+  .option('--config <path>', 'Config file to use instead of discovering .pgfence.toml / .pgfence.json')
   .option('--format <format>', 'Migration format: sql, typeorm, prisma, knex, drizzle, sequelize, kysely, auto', 'auto')
   .option('--output <output>', 'Output format: cli, json, github, sarif, gitlab', 'cli')
   .option('--db-url <url>', 'Database URL for size-aware risk scoring')
@@ -312,8 +313,10 @@ program
     // Loaded above the try so the catch below can still reach finishTelemetry.
     const { beginTelemetry, finishTelemetry } = await loadTelemetry();
     try {
-      // Load config file (.pgfence.toml or .pgfence.json)
-      const fileConfig = await loadConfigFile(process.cwd());
+      // Load config file (.pgfence.toml or .pgfence.json): --config, or the nearest one
+      // from the current directory up to the repository root.
+      const project = await loadProjectConfig(process.cwd(), opts.config);
+      const fileConfig = project?.config ?? null;
       // The timer starts here, not after mergeConfig, so that a failure while loading
       // --stats-file is still recorded as an errored run. The project opt-out is resolved
       // from the whole repository, not just this directory, so a committed
@@ -372,7 +375,7 @@ program
       if (cliStatsFilePath && !cliDbUrl) cliOverrides.dbUrl = undefined;
       if (tableStats) cliOverrides.tableStats = tableStats;
 
-      const config = mergeConfig(fileConfig, cliOverrides);
+      const config = mergeConfig(fileConfig, cliOverrides, project?.dir);
 
       const results = await analyze(files, config);
 
@@ -508,6 +511,7 @@ program
   .command('trace')
   .description('Trace migration files against a disposable Docker Postgres container')
   .argument('<files...>', 'Migration files to trace')
+  .option('--config <path>', 'Config file to use instead of discovering .pgfence.toml / .pgfence.json')
   .option('--format <format>', 'Migration format: sql, typeorm, prisma, knex, drizzle, sequelize, kysely, auto', 'auto')
   .option('--output <output>', 'Output format: cli, json, github, sarif, gitlab', 'cli')
   .option('--min-pg-version <version>', 'Minimum PostgreSQL version to assume for static analysis', '14')
@@ -535,7 +539,8 @@ program
       }
 
       // 2. Load config (same as analyze, minus db-url/stats-file)
-      const fileConfig = await loadConfigFile(process.cwd());
+      const project = await loadProjectConfig(process.cwd(), opts.config);
+      const fileConfig = project?.config ?? null;
       // After the Docker check on purpose: a missing Docker daemon exits before this and
       // is not a pgfence run worth counting.
       beginTelemetry('trace', await resolveProjectTelemetry(process.cwd(), fileConfig));
@@ -543,7 +548,7 @@ program
       const cliOverrides: Partial<PgfenceConfig> = {};
       applyAnalyzeOptionOverrides(command, opts, cliOverrides);
 
-      const config = mergeConfig(fileConfig, cliOverrides);
+      const config = mergeConfig(fileConfig, cliOverrides, project?.dir);
 
       // 3. Run static analysis first (reuse existing analyze())
       const staticResults = await analyze(files, config);
@@ -917,7 +922,8 @@ program
       if (!sql.endsWith(';')) sql = sql + ';';
 
       const { analyzeText } = await import('./lsp/analyze-text.js');
-      const fileConfig = await loadConfigFile(process.cwd());
+      const project = await loadProjectConfig(process.cwd());
+      const fileConfig = project?.config ?? null;
       beginTelemetry('explain', await resolveProjectTelemetry(process.cwd(), fileConfig));
       const cliOverrides: Partial<PgfenceConfig> = {
         requireLockTimeout: false,
@@ -927,7 +933,7 @@ program
       if (optionFromCli(command, 'minPgVersion') && opts.minPgVersion) {
         cliOverrides.minPostgresVersion = parsePositiveIntOption(opts.minPgVersion, '--min-pg-version');
       }
-      const config = mergeConfig(fileConfig, cliOverrides);
+      const config = mergeConfig(fileConfig, cliOverrides, project?.dir);
       const result = await analyzeText({
         content: sql,
         filePath: 'explain.sql',

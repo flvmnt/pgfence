@@ -34,6 +34,11 @@ import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } f
 import { loadSnapshot, loadSnapshotFile } from './schema-snapshot.js';
 import { loadPlugins, runPluginRules, runPluginPolicies } from './plugins.js';
 import type { LoadedPlugins } from './plugins.js';
+import {
+  applyCheckSeverityOverrides,
+  applyPolicySeverityOverrides,
+  validateSeverityOverrides,
+} from './severity.js';
 import type { SchemaLookup } from './schema-snapshot.js';
 import { readTextMigrationFile } from './extractors/file-guards.js';
 import type {
@@ -146,6 +151,7 @@ export async function analyze(
   if (config.plugins && config.plugins.length > 0) {
     plugins = await loadPlugins(config.plugins);
   }
+  validateSeverityOverrides(config.severityOverrides, plugins);
 
   // Fetch DB stats once if needed (--db-url takes precedence, then --stats-file)
   let tableStatsMap: Map<string, TableStats> | null = null;
@@ -254,7 +260,10 @@ export async function analyze(
       if (plugins.rules.length > 0) {
         builtInChecks.push(...runPluginRules(plugins.rules, stmt, config, extraction.warnings, filePath));
       }
-      const rawChecks = filterByRulesConfig(builtInChecks, config.rules);
+      const rawChecks = applyCheckSeverityOverrides(
+        filterByRulesConfig(builtInChecks, config.rules),
+        config.severityOverrides,
+      );
       for (const check of rawChecks) {
         // Filter: inline ignore directives
         // '*' = suppress all (bare -- pgfence-ignore), or match specific ruleId
@@ -289,7 +298,10 @@ export async function analyze(
       if (plugins.policies.length > 0) {
         builtInPolicies.push(...runPluginPolicies(plugins.policies, stmts, config, extraction.warnings, filePath));
       }
-      policyViolations = filterByRulesConfig(builtInPolicies, config.rules);
+      policyViolations = applyPolicySeverityOverrides(
+        filterByRulesConfig(builtInPolicies, config.rules),
+        config.severityOverrides,
+      );
     }
 
     // Adjust risk if DB stats available

@@ -72,6 +72,11 @@ export interface PolicyViolation {
   severity: 'error' | 'warning';
   /** Index of the triggering statement (for statement-level policies) */
   statementIndex?: number;
+  /**
+   * SQL text of the triggering statement, when there is one. Set by the analyzer from
+   * `statementIndex`; used to give baseline fingerprints a stable identity.
+   */
+  statement?: string;
 }
 
 export interface TableStats {
@@ -125,6 +130,67 @@ export interface AnalysisResult {
   tableStats?: TableStats[];
   /** Migration format that produced this result, after `auto` detection. */
   detectedFormat?: Exclude<PgfenceConfig['format'], 'auto'>;
+  /**
+   * Findings that were detected but suppressed (inline ignore, file-level ignore or
+   * baseline). Never silently dropped: reporters surface the count.
+   */
+  suppressed?: SuppressedFinding[];
+  /** Problems with ignore comments: unused, expired, or with an unusable expiry date. */
+  ignoreDiagnostics?: IgnoreDiagnostic[];
+}
+
+export type SuppressionSource = 'inline-ignore' | 'file-ignore' | 'baseline';
+
+export interface SuppressedFinding {
+  ruleId: string;
+  kind: 'check' | 'policy';
+  source: SuppressionSource;
+  /** Short preview of the statement the finding applied to, when there is one. */
+  statementPreview?: string;
+  /** Reason given in the ignore comment, if any. */
+  reason?: string;
+  /** Expiry date (YYYY-MM-DD) of the ignore comment, if any. */
+  expires?: string;
+  /** Baseline fingerprint, for findings suppressed by a baseline. */
+  fingerprint?: string;
+}
+
+export type IgnoreDiagnosticKind = 'unused' | 'expired' | 'invalid-expiry';
+
+export interface IgnoreDiagnostic {
+  kind: IgnoreDiagnosticKind;
+  filePath: string;
+  /** 1-based line of the ignore comment, when it maps onto the source file. */
+  line?: number;
+  /** Rule IDs the ignore named. `*` means every rule. */
+  rules: string[];
+  /** `statement` for an inline ignore, `file` for a pgfence-ignore-file comment. */
+  scope: 'statement' | 'file';
+  reason?: string;
+  expires?: string;
+  message: string;
+}
+
+/** Per-rule severity override from config: a risk level, or `off` to disable the rule. */
+export type RuleSeverityOverride = RiskLevel | 'off';
+
+export interface BaselineEntry {
+  /** Stable identity: hash of rule ID, file path, normalized statement and occurrence. */
+  fingerprint: string;
+  ruleId: string;
+  /** Path of the migration file, relative to the baseline file, with `/` separators. */
+  file: string;
+  kind: 'check' | 'policy';
+  /** Normalized statement text, truncated. For human review of the baseline only. */
+  statement: string;
+}
+
+export interface LoadedBaseline {
+  /** Path the baseline was read from, as given by the user. */
+  path: string;
+  /** Directory file paths in the baseline are relative to. */
+  baseDir: string;
+  entries: BaselineEntry[];
 }
 
 export interface PgfenceConfig {
@@ -166,6 +232,23 @@ export interface PgfenceConfig {
    * same as `true`: an explicit opt-in has to stay distinguishable from the default.
    */
   telemetry?: boolean;
+  /**
+   * Per-rule severity overrides from the `rules` config table. Keyed by exact rule ID,
+   * never by pattern. Kept apart from `rules` (enable/disable) so a `--disable-rules`
+   * flag on the command line cannot silently discard them.
+   */
+  severityOverrides?: Record<string, RuleSeverityOverride>;
+  /** Glob patterns of migration files to skip, relative to `projectRoot`. */
+  exclude?: string[];
+  /** Directory exclude patterns are relative to: the directory of the config file. */
+  projectRoot?: string;
+  /**
+   * Treat every migration as wrapped in a transaction by its runner, unless the file
+   * itself says otherwise (for example TypeORM `transaction = false`).
+   */
+  assumeInTransaction?: boolean;
+  /** Baseline of accepted findings to suppress. */
+  baseline?: LoadedBaseline;
 }
 
 export interface RulesConfig {
