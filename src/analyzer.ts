@@ -28,7 +28,9 @@ import { checkTrigger } from './rules/trigger.js';
 import { checkPartition } from './rules/partition.js';
 import { checkProdFootguns } from './rules/prod-footguns.js';
 import { checkPolicies } from './rules/policy.js';
-import { checkLockHeldAcrossLongOperation, formatRunsInTransaction } from './rules/lock-held-across-long-operation.js';
+import { checkLockHeldAcrossLongOperation } from './rules/lock-held-across-long-operation.js';
+import { resolveImplicitTransaction } from './prisma-version.js';
+import type { PrismaVersion } from './prisma-version.js';
 import { fetchTableStats } from './db-stats.js';
 import { getAnalysisHooks } from './analysis-hooks.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from './table-ref.js';
@@ -193,6 +195,8 @@ export async function analyze(
   // Custom types / constrained domains created by earlier files of the same batch.
   const crossFileKnownTypes = new Set<string>();
   const crossFileConstrainedDomains = new Set<string>();
+  // package.json lookups for Prisma version detection, shared by the files of this run.
+  const prismaVersionCache = new Map<string, PrismaVersion | null>();
 
   for (const filePath of filePaths) {
     // A file that cannot be READ is a hard error (the caller passed a bad path)
@@ -308,7 +312,7 @@ export async function analyze(
       // lock_timeout ordering policy above.
       const lockHeldFindings = checkLockHeldAcrossLongOperation(stmts, {
         autoCommit: extraction.autoCommit,
-        implicitTransaction: formatRunsInTransaction(extraction.format),
+        implicitTransaction: await resolveImplicitTransaction(extraction.format, filePath, config.prismaVersion, prismaVersionCache),
       });
       checks.push(...filterByRulesConfig(lockHeldFindings.map((finding) => finding.check), config.rules));
     }

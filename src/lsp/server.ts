@@ -85,6 +85,7 @@ function applyLspConfig(target: PgfenceConfig, items: Record<string, unknown>): 
     target.unknownHandling = items.unknown;
   }
   if (typeof items.snapshot === 'string') target.snapshotFile = items.snapshot;
+  if (typeof items.prismaVersion === 'string') target.prismaVersion = items.prismaVersion;
   if (Array.isArray(items.plugins) && items.plugins.every((plugin) => typeof plugin === 'string')) {
     if (process.env.PGFENCE_ALLOW_LOCAL_PLUGINS === '1') {
       target.plugins = items.plugins;

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { analyze } from '../src/analyzer.js';
@@ -20,10 +20,22 @@ const baseConfig: PgfenceConfig = {
 
 async function run(
   content: string,
-  options: { fileName?: string; format?: PgfenceConfig['format']; config?: Partial<PgfenceConfig> } = {},
+  options: {
+    fileName?: string;
+    format?: PgfenceConfig['format'];
+    config?: Partial<PgfenceConfig>;
+    /** Extra files to create, relative to the temp directory. */
+    files?: Record<string, string>;
+  } = {},
 ): Promise<Awaited<ReturnType<typeof analyze>>[number]> {
   const dir = await mkdtemp(path.join(tmpdir(), 'pgfence-lock-held-'));
   const file = path.join(dir, options.fileName ?? 'migration.sql');
+  for (const [relative, text] of Object.entries(options.files ?? {})) {
+    const target = path.join(dir, relative);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, text, 'utf8');
+  }
+  await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, content, 'utf8');
   try {
     const [result] = await analyze([file], { ...baseConfig, format: options.format ?? 'sql', ...options.config });
@@ -31,6 +43,10 @@ async function run(
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+function prismaPackage(range: string, field = 'devDependencies', name = 'prisma'): Record<string, string> {
+  return { 'package.json': JSON.stringify({ name: 'app', [field]: { [name]: range } }) };
 }
 
 const findings = (result: Awaited<ReturnType<typeof run>>) => result.checks.filter((c) => c.ruleId === RULE);
@@ -55,7 +71,7 @@ CREATE INDEX "Link_collectionId_collectionOrder_idx" ON "Link"("collectionId", "
 describe('lock-held-across-long-operation', () => {
   describe('fires', () => {
     it('Prisma: fast-default ADD COLUMN followed by a DO-block backfill and CREATE INDEX (linkwarden)', async () => {
-      const result = await run(LINKWARDEN, { format: 'prisma' });
+      const result = await run(LINKWARDEN, { format: 'prisma', files: prismaPackage('^6.19.0') });
       const hits = findings(result);
       expect(hits).toHaveLength(1);
       expect(hits[0].risk).toBe(RiskLevel.HIGH);
@@ -66,6 +82,8 @@ describe('lock-held-across-long-operation', () => {
       expect(hits[0].message).toContain('a DO block that modifies data');
       expect(hits[0].statement).toContain('DO $$');
       expect(hits[0].safeRewrite?.description).toContain('separate migrations');
+      expect(hits[0].message).toContain('Prisma versions before 7.4 run each migration file in one transaction');
+      expect(hits[0].safeRewrite?.steps.join('\n')).toContain('upgrade to Prisma 7.4+');
       // The fast-default ADD COLUMN itself is still reported as LOW.
       expect(result.checks.some((c) => c.ruleId === 'add-column-constant-default')).toBe(true);
       expect(result.maxRisk).toBe(RiskLevel.HIGH);
@@ -165,6 +183,90 @@ COMMIT;
       const range = result.sourceRanges[index];
       expect('BEGIN;\nALTER TABLE users ADD COLUMN a integer DEFAULT 0;\nUPDATE users SET a = 1;\nCOMMIT;\n'.slice(range.startOffset, range.endOffset))
         .toContain('UPDATE users');
+    });
+  });
+
+  describe('Prisma: a transaction only before 7.4 (prisma-engines #5767)', () => {
+    const prismaRun = (files: Record<string, string> | undefined, config?: Partial<PgfenceConfig>, sql = LINKWARDEN) =>
+      run(sql, { format: 'prisma', files, config });
+
+    it('fires for ^7.3.0, which allows a version before 7.4', async () => {
+      expect(findings(await prismaRun(prismaPackage('^7.3.0')))).toHaveLength(1);
+    });
+
+    it('fires for older majors and for a dependency (not only devDependencies)', async () => {
+      expect(findings(await prismaRun(prismaPackage('5.22.0', 'dependencies')))).toHaveLength(1);
+      expect(findings(await prismaRun(prismaPackage('~6.1', 'dependencies', '@prisma/client')))).toHaveLength(1);
+    });
+
+    it('does not fire for ^7.4.0 or 8.x', async () => {
+      expect(findings(await prismaRun(prismaPackage('^7.4.0')))).toHaveLength(0);
+      expect(findings(await prismaRun(prismaPackage('7.4.0')))).toHaveLength(0);
+      expect(findings(await prismaRun(prismaPackage('^8.0.0')))).toHaveLength(0);
+      expect(findings(await prismaRun(prismaPackage('8.x')))).toHaveLength(0);
+    });
+
+    it('does not fire without a package.json, or with an unknown version', async () => {
+      expect(findings(await prismaRun(undefined))).toHaveLength(0);
+      expect(findings(await prismaRun({ 'package.json': JSON.stringify({ name: 'app' }) }))).toHaveLength(0);
+      for (const range of ['latest', 'workspace:*', 'catalog:', '*', '<7.4.0']) {
+        expect(findings(await prismaRun(prismaPackage(range)))).toHaveLength(0);
+      }
+    });
+
+    it('an unparseable package.json is an unknown version, not a crash', async () => {
+      expect(findings(await prismaRun({ 'package.json': '{ not json' }))).toHaveLength(0);
+    });
+
+    it('prefers the installed node_modules version over the declared range', async () => {
+      const installed = (version: string) => ({
+        ...prismaPackage('^7.3.0'),
+        'node_modules/prisma/package.json': JSON.stringify({ name: 'prisma', version }),
+      });
+      expect(findings(await prismaRun(installed('7.4.1')))).toHaveLength(0);
+      expect(findings(await prismaRun(installed('7.3.5')))).toHaveLength(1);
+    });
+
+    it('finds the package.json that lists Prisma above a nested prisma/ directory', async () => {
+      const files = {
+        ...prismaPackage('^7.3.0'),
+        'prisma/package.json': JSON.stringify({ name: 'unrelated' }),
+      };
+      const result = await run(LINKWARDEN, { format: 'prisma', fileName: 'prisma/migrations/1_x/migration.sql', files });
+      expect(findings(result)).toHaveLength(1);
+    });
+
+    it('an explicit BEGIN ... COMMIT fires regardless of the Prisma version', async () => {
+      const sql = 'BEGIN;\nALTER TABLE users ADD COLUMN a integer DEFAULT 0;\nUPDATE users SET a = 1;\nCOMMIT;\n';
+      expect(findings(await prismaRun(prismaPackage('^7.5.0'), undefined, sql))).toHaveLength(1);
+      expect(findings(await prismaRun(undefined, undefined, sql))).toHaveLength(1);
+    });
+
+    it('the prismaVersion config override wins over package.json', async () => {
+      expect(findings(await prismaRun(prismaPackage('^7.5.0'), { prismaVersion: '7.3.0' }))).toHaveLength(1);
+      expect(findings(await prismaRun(prismaPackage('^7.3.0'), { prismaVersion: '7.4.0' }))).toHaveLength(0);
+      expect(findings(await prismaRun(undefined, { prismaVersion: '^6.0.0' }))).toHaveLength(1);
+    });
+
+    it('gives the same answer in the editor (LSP) analysis', async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), 'pgfence-lock-held-lsp-'));
+      try {
+        await writeFile(path.join(dir, 'package.json'), JSON.stringify({ devDependencies: { prisma: '^6.0.0' } }), 'utf8');
+        const lsp = (prismaVersion?: string) => analyzeText({
+          content: LINKWARDEN,
+          filePath: path.join(dir, 'prisma', 'migrations', '1_x', 'migration.sql'),
+          config: { ...baseConfig, format: 'prisma', prismaVersion },
+        });
+        expect((await lsp()).checks.filter((c) => c.ruleId === RULE)).toHaveLength(1);
+        expect((await lsp('7.4.0')).checks.filter((c) => c.ruleId === RULE)).toHaveLength(0);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('Drizzle still runs the whole migration in a transaction', async () => {
+      const sql = 'ALTER TABLE users ADD COLUMN a integer DEFAULT 0;\nUPDATE users SET a = 1;\n';
+      expect(findings(await run(sql, { format: 'drizzle' }))).toHaveLength(1);
     });
   });
 

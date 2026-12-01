@@ -10,7 +10,8 @@ import { parseSQL } from '../parser.js';
 import type { ParsedStatement } from '../parser.js';
 import { applyRules, filterByRulesConfig, adjustRisk, detectFormat, RISK_ORDER } from '../analyzer.js';
 import { checkPolicies } from '../rules/policy.js';
-import { checkLockHeldAcrossLongOperation, formatRunsInTransaction } from '../rules/lock-held-across-long-operation.js';
+import { checkLockHeldAcrossLongOperation } from '../rules/lock-held-across-long-operation.js';
+import { resolveImplicitTransaction } from '../prisma-version.js';
 import { collectCreatedTypes } from '../created-types.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from '../table-ref.js';
 import { loadSnapshot, loadSnapshotFile } from '../schema-snapshot.js';
@@ -319,7 +320,7 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   // which must not be treated as an ACCESS EXCLUSIVE statement by lock_timeout ordering.
   for (const finding of checkLockHeldAcrossLongOperation(stmts, {
     autoCommit,
-    implicitTransaction: formatRunsInTransaction(format),
+    implicitTransaction: await resolveImplicitTransaction(format, filePath, config.prismaVersion),
   })) {
     if (filterByRulesConfig([finding.check], config.rules).length === 0) continue;
     result.checks.push(finding.check);

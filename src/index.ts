@@ -23,6 +23,7 @@ import {
   formatPartialNoStatements,
 } from './reporters/coverage.js';
 import { loadConfigFile, mergeConfig, resolveProjectTelemetry } from './config.js';
+import { parseVersionOrRange } from './prisma-version.js';
 import { LockMode, RiskLevel } from './types.js';
 import type { AnalysisResult, PgfenceConfig, TableStats, TraceResult } from './types.js';
 import type { FileFixReport } from './fix/index.js';
@@ -74,6 +75,7 @@ function applyAnalyzeOptionOverrides(
     maxLockTimeout?: string;
     maxStatementTimeout?: string;
     snapshot?: string;
+    prismaVersion?: string;
     plugin?: string[];
     disableRules?: string[];
     enableRules?: string[];
@@ -98,6 +100,12 @@ function applyAnalyzeOptionOverrides(
     overrides.maxStatementTimeoutMs = parsePositiveIntOption(opts.maxStatementTimeout, '--max-statement-timeout');
   }
   if (optionFromCli(command, 'snapshot')) overrides.snapshotFile = opts.snapshot;
+  if (optionFromCli(command, 'prismaVersion') && opts.prismaVersion) {
+    if (parseVersionOrRange(opts.prismaVersion) === null) {
+      throw new Error(`Invalid --prisma-version value: "${opts.prismaVersion}" (use a version or range such as 7.3.0 or ^7.3.0)`);
+    }
+    overrides.prismaVersion = opts.prismaVersion;
+  }
   if (optionFromCli(command, 'plugin')) overrides.plugins = opts.plugin;
   if (optionFromCli(command, 'disableRules') || optionFromCli(command, 'enableRules')) {
     overrides.rules = {};
@@ -290,6 +298,7 @@ program
   .option('--disable-rules <rules...>', 'Disable specific rules by ID')
   .option('--enable-rules <rules...>', 'Enable only specific rules by ID (whitelist)')
   .option('--snapshot <path>', 'Schema snapshot JSON for definitive type analysis')
+  .option('--prisma-version <version>', 'Prisma version of the project (e.g. 7.3.0 or ^7.3.0); Prisma before 7.4 runs each migration.sql in one transaction')
   .option('--plugin <paths...>', 'Plugin file paths for custom rules')
   .option('--unknown <mode>', 'How CI handles unanalyzable SQL: warn or block', 'warn')
   .option(
@@ -520,6 +529,7 @@ program
   .option('--disable-rules <rules...>', 'Disable specific rules by ID')
   .option('--enable-rules <rules...>', 'Enable only specific rules by ID (whitelist)')
   .option('--snapshot <path>', 'Schema snapshot JSON for definitive type analysis')
+  .option('--prisma-version <version>', 'Prisma version of the project (e.g. 7.3.0 or ^7.3.0); Prisma before 7.4 runs each migration.sql in one transaction')
   .option('--plugin <paths...>', 'Plugin file paths for custom rules')
   .option('--unknown <mode>', 'How CI handles unanalyzable SQL: warn or block', 'warn')
   .option('--pg-version <version>', 'PostgreSQL version for the Docker container', '17')

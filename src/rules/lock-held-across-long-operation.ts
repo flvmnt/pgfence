@@ -24,8 +24,8 @@
  * tracked.
  *
  * "Same transaction" means an explicit BEGIN ... COMMIT, or a migration runner
- * that wraps the whole file in one transaction (autoCommit === false, or an
- * implicit-transaction format such as Prisma, Drizzle and Kysely). A table
+ * that wraps the whole file in one transaction (autoCommit === false, Drizzle,
+ * Kysely, or Prisma before 7.4; see prisma-version.ts). A table
  * created earlier in the same file has no readers or writers yet, so a lock on
  * it is not reported, and UPDATE/DELETE/CREATE INDEX on such a table is not
  * counted as a long operation (it works on an empty table).
@@ -37,27 +37,26 @@ import type { CheckResult } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { createTransactionState, processTransactionStmt } from '../transaction-state.js';
 import { getStatementTableKey } from '../table-ref.js';
+import type { ImplicitTransaction } from '../prisma-version.js';
 
 export const LOCK_HELD_RULE_ID = 'lock-held-across-long-operation';
 
 export interface LockHeldOptions {
   /** true: the migration runs outside a transaction. false: wrapped in one. undefined: unknown. */
   autoCommit?: boolean;
-  /** The migration format implies the whole file runs in one transaction. */
-  implicitTransaction?: boolean;
+  /**
+   * The runner wraps the whole file in one transaction although the file has no
+   * BEGIN: 'prisma-legacy' (Prisma before 7.4) or 'runner' (Drizzle, Kysely).
+   * Resolved by resolveImplicitTransaction() in prisma-version.ts, the single
+   * source for this decision.
+   */
+  implicitTransaction?: ImplicitTransaction;
 }
 
 export interface LockHeldFinding {
   check: CheckResult;
   /** Index (in the statement list) of the long operation the finding attaches to. */
   statementIndex: number;
-}
-
-/** Formats whose runner executes the whole migration (file) in a single transaction. */
-const IMPLICIT_TRANSACTION_FORMATS = new Set(['prisma', 'drizzle', 'kysely']);
-
-export function formatRunsInTransaction(format: string | undefined): boolean {
-  return format !== undefined && IMPLICIT_TRANSACTION_FORMATS.has(format);
 }
 
 interface HeldLock {
@@ -267,13 +266,22 @@ function targetsCreatedTable(stmt: ParsedStatement, createdKeys: Set<string>): b
   return isCreatedHere(getStatementTableKey(stmt), relation.relname, createdKeys);
 }
 
-function buildCheck(held: HeldLock[], longStmt: ParsedStatement, longDescription: string, inExplicitTx: boolean): CheckResult {
+function buildCheck(
+  held: HeldLock[],
+  longStmt: ParsedStatement,
+  longDescription: string,
+  transaction: 'explicit' | ImplicitTransaction,
+): CheckResult {
   const first = held[0];
   const tables = [...new Set(held.map((h) => `"${h.tableName}"`))];
   const lockList = held
     .map((h) => `${h.action} on "${h.tableName}" (${h.lockMode})`)
     .join('; ');
-  const where = inExplicitTx ? 'the same transaction' : 'the same transaction (the migration runs in a single transaction)';
+  const where = transaction === 'explicit'
+    ? 'the same transaction'
+    : transaction === 'prisma-legacy'
+      ? 'the same transaction (Prisma versions before 7.4 run each migration file in one transaction)'
+      : 'the same transaction (the migration runs in a single transaction)';
   const strongest = held.some((h) => h.lockMode === LockMode.ACCESS_EXCLUSIVE)
     ? LockMode.ACCESS_EXCLUSIVE
     : LockMode.SHARE_ROW_EXCLUSIVE;
@@ -300,6 +308,9 @@ function buildCheck(held: HeldLock[], longStmt: ParsedStatement, longDescription
         `-- Migration 1 (short, run with SET lock_timeout = '2s'): the lock-taking statement(s) only`,
         ...lockSteps,
         `-- Migration 2 (separate transaction, or an out-of-band job): ${longDescription}`,
+        ...(transaction === 'prisma-legacy'
+          ? [`-- Or upgrade to Prisma 7.4+, which runs each statement of migration.sql separately (no shared transaction)`]
+          : []),
         `-- Backfills: batch with LIMIT 1000 ... FOR UPDATE SKIP LOCKED instead of one UPDATE over the whole table`,
         `-- Indexes: CREATE INDEX CONCURRENTLY outside a transaction. Constraints: VALIDATE CONSTRAINT in its own migration`,
       ],
@@ -317,7 +328,7 @@ export function checkLockHeldAcrossLongOperation(
   options: LockHeldOptions = {},
 ): LockHeldFinding[] {
   const findings: LockHeldFinding[] = [];
-  const wrapped = options.autoCommit === false || (options.autoCommit === undefined && options.implicitTransaction === true);
+  const wrapped = options.autoCommit === false || (options.autoCommit === undefined && options.implicitTransaction !== undefined);
   const txState = createTransactionState();
   const createdKeys = new Set<string>();
   let held: HeldLock[] = [];
@@ -347,7 +358,7 @@ export function checkLockHeldAcrossLongOperation(
         const active = held.filter((h) => !isIgnored(h.stmt) && !sameTable(h, createdKeys));
         reported = true;
         if (active.length > 0 && !isIgnored(stmt)) {
-          findings.push({ check: buildCheck(active, stmt, longDescription, txState.active), statementIndex: index });
+          findings.push({ check: buildCheck(active, stmt, longDescription, txState.active ? 'explicit' : (options.autoCommit === false ? 'runner' : options.implicitTransaction ?? 'runner')), statementIndex: index });
         }
       }
     }

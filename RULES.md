@@ -130,9 +130,15 @@ for the whole backfill.
   block that modifies data. Fix: commit the lock-taking statement first, by splitting the
   backfill or index build into a separate migration or an out-of-band job.
 - The transaction is an explicit `BEGIN ... COMMIT`, or a runner that wraps the whole file:
-  Prisma, TypeORM, Knex, Drizzle, Kysely, goose, dbmate and sql-migrate (unless
+  TypeORM, Knex, Drizzle, Kysely, goose, dbmate and sql-migrate (unless
   `NO TRANSACTION` / `transaction = false`). Plain `.sql` files without `BEGIN` are not
-  assumed to be transactional. A lock on a table created earlier in the same file is not reported.
+  assumed to be transactional.
+- Prisma runs the whole `migration.sql` in one implicit transaction only before 7.4.0; from
+  7.4.0 each statement autocommits (prisma-engines PR #5767). pgfence reads the Prisma version
+  from the nearest `package.json` that lists `prisma` or `@prisma/client` (preferring the
+  installed `node_modules/prisma` version, and the lowest version the range allows), or from
+  `--prisma-version` / `prisma-version` in the config file for monorepos. An unknown version is
+  not assumed to be transactional. A lock on a table created earlier in the same file is not reported.
 
 ### Enum changes
 

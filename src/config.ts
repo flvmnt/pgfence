@@ -9,6 +9,7 @@ import path from 'node:path';
 import { realpath } from 'node:fs/promises';
 import type { PgfenceConfig } from './types.js';
 import { RiskLevel } from './types.js';
+import { parseVersionOrRange } from './prisma-version.js';
 
 export interface PgfenceConfigFile {
   format?: string;
@@ -26,6 +27,7 @@ export interface PgfenceConfigFile {
   'disable-rules'?: string[];
   'enable-rules'?: string[];
   snapshot?: string;
+  'prisma-version'?: string;
   plugins?: string[];
   telemetry?: boolean;
 }
@@ -85,6 +87,12 @@ function validateConfigFile(configPath: string, parsed: PgfenceConfigFile): Pgfe
   if (parsed['db-url'] != null) expectString(parsed['db-url'], 'db-url', configPath);
   if (parsed['stats-file'] != null) expectString(parsed['stats-file'], 'stats-file', configPath);
   if (parsed.snapshot != null) expectString(parsed.snapshot, 'snapshot', configPath);
+  if (parsed['prisma-version'] != null) {
+    const prismaVersion = expectString(parsed['prisma-version'], 'prisma-version', configPath);
+    if (parseVersionOrRange(prismaVersion) === null) {
+      throw new Error(`Invalid config file ${configPath}: "prisma-version" must be a version or range such as "7.3.0" or "^7.3.0"`);
+    }
+  }
 
   if (parsed['min-pg-version'] != null) {
     const minPgVersion = expectNumber(parsed['min-pg-version'], 'min-pg-version', configPath);
@@ -296,6 +304,7 @@ export function mergeConfig(
       base.rules = { ...base.rules, enable: fileConfig['enable-rules'] };
     }
     if (fileConfig.snapshot != null) base.snapshotFile = fileConfig.snapshot;
+    if (fileConfig['prisma-version'] != null) base.prismaVersion = fileConfig['prisma-version'];
     if (fileConfig.plugins != null) {
       // Security: a `plugins` array in a repo-local .pgfence.json/.pgfence.toml
       // would auto-load and EXECUTE code from the checked-out repo whenever
