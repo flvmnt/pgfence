@@ -310,6 +310,21 @@ describe('Tier 1 --fix: refuses to add CONCURRENTLY inside an explicit transacti
   });
 });
 
+describe('Tier 1 --fix: assume-in-transaction', () => {
+  it('refuses to add CONCURRENTLY when the runner is assumed to wrap the file in a transaction', async () => {
+    const filePath = await tempSqlFile(`${SAFE_HEADER}CREATE INDEX idx_users_email ON users (email);\n`);
+    const config = { ...baseConfig, assumeInTransaction: true };
+
+    const before = await analyze([filePath], config);
+    const report = await applyFixesToFile(filePath, before[0], config, { split: false });
+    expect(report.modified).toBe(false);
+    const finding = report.tier1.find((f) => f.ruleId === 'create-index-not-concurrent');
+    expect(finding?.status).toBe('skipped');
+    expect(finding?.reason).toMatch(/assume-in-transaction/);
+    expect(await readFile(filePath, 'utf8')).not.toMatch(/CONCURRENTLY/);
+  });
+});
+
 describe('Tier 1 --fix: policy SET statements', () => {
   it('round-trips missing-lock-timeout, missing-statement-timeout, and missing-idle-timeout together', async () => {
     const filePath = await tempSqlFile("SET application_name = 'migrate:test';\nSELECT 1;\n");

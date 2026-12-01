@@ -25,6 +25,16 @@ import {
 import { loadProjectConfig, mergeConfig, resolveProjectTelemetry } from './config.js';
 import { LockMode, RiskLevel } from './types.js';
 import type { AnalysisResult, PgfenceConfig, TableStats, TraceResult } from './types.js';
+import { loadBaselineFile, writeBaselineFile } from './baseline.js';
+import { selectFiles } from './file-selection.js';
+import {
+  buildGovernanceSummary,
+  formatGovernanceMarkdown,
+  formatGovernanceText,
+  hasGovernanceNotes,
+} from './governance.js';
+import type { GovernanceSummary } from './governance.js';
+import type { FileSelection } from './file-selection.js';
 import type { FileFixReport } from './fix/index.js';
 import type { TelemetryOutcome } from './telemetry/session.js';
 import type { TelemetryCommand, TelemetryFormat, TelemetryRulesMode } from './telemetry/types.js';
@@ -118,6 +128,28 @@ function shouldFailCI(results: Awaited<ReturnType<typeof analyze>>, config: Pgfe
     if (result.policyViolations.some((v) => v.severity === 'error')) return true;
   }
   return config.unknownHandling === 'block' && hasUnanalyzableStatements(results);
+}
+
+function writeGovernanceToStderr(governance: GovernanceSummary): void {
+  // Machine formats keep stdout byte-clean for their parser; the same notes go to stderr.
+  if (hasGovernanceNotes(governance)) process.stderr.write(formatGovernanceText(governance));
+}
+
+/** Why a run analyzed nothing on purpose (all files excluded, or none changed). Exit code stays 0. */
+function describeEmptySelection(
+  selection: Pick<FileSelection, 'excluded' | 'changedSince'>,
+  requested: number,
+): string {
+  if (selection.changedSince && selection.excluded.length < requested) {
+    return (
+      `pgfence: no migration files changed since ${selection.changedSince.ref} among the ` +
+      `${selection.changedSince.considered} file(s) given. Nothing to analyze.\n`
+    );
+  }
+  return (
+    `pgfence: all ${requested} file(s) given were excluded by the config "exclude" patterns. ` +
+    `Nothing to analyze.\n`
+  );
 }
 
 function cloudHintEnabled(optionEnabled: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
@@ -284,6 +316,10 @@ program
   .option('--max-risk <risk>', 'Maximum allowed risk level for CI mode', 'high')
   .option('--ci', 'CI mode: exit 1 if max risk exceeded', false)
   .option('--no-cloud-hint', 'Do not print the pgfence Cloud hint when CI blocks')
+  .option('--baseline <path>', 'Suppress findings recorded in this baseline file; report new ones and stale entries')
+  .option('--write-baseline <path>', 'Record every current finding to this baseline file and exit 0 (no CI gating)')
+  .option('--changed-since <ref>', 'Analyze only the given files that changed vs this git ref (merge base, working tree and untracked)')
+  .option('--assume-in-transaction', 'Assume the migration runner wraps each migration in a transaction')
   .option('--no-lock-timeout', 'Disable lock_timeout requirement')
   .option('--no-statement-timeout', 'Disable statement_timeout requirement')
   .option('--max-lock-timeout <ms>', 'Maximum allowed lock_timeout in ms (default: 5000)')
@@ -309,7 +345,7 @@ program
     'Never edits the original file. Has no effect without --fix.',
     false,
   )
-  .action(async (files: string[], opts, command: Command) => {
+  .action(async (inputFiles: string[], opts, command: Command) => {
     // Loaded above the try so the catch below can still reach finishTelemetry.
     const { beginTelemetry, finishTelemetry } = await loadTelemetry();
     try {
@@ -375,7 +411,25 @@ program
       if (cliStatsFilePath && !cliDbUrl) cliOverrides.dbUrl = undefined;
       if (tableStats) cliOverrides.tableStats = tableStats;
 
+      if (optionFromCli(command, 'assumeInTransaction')) cliOverrides.assumeInTransaction = true;
+
+      if (opts.baseline && opts.writeBaseline) {
+        throw new Error('--baseline and --write-baseline cannot be used together: writing a baseline records every finding, so it must not read one');
+      }
       const config = mergeConfig(fileConfig, cliOverrides, project?.dir);
+
+      // Baseline: --baseline wins over the config key. When writing one, never read one, so
+      // the file records every finding rather than only the ones a previous baseline missed.
+      const baselinePath = opts.writeBaseline ? undefined : opts.baseline ?? fileConfig?.baseline;
+      if (baselinePath) config.baseline = await loadBaselineFile(baselinePath);
+
+      // Which of the named files to analyze: config `exclude`, then --changed-since.
+      const selection = await selectFiles(inputFiles, config, {
+        changedSince: opts.changedSince,
+        cwd: process.cwd(),
+      });
+      const files = selection.files;
+      const nothingSelected = files.length === 0;
 
       const results = await analyze(files, config);
 
@@ -412,6 +466,10 @@ program
       // this run is about to fail the zero-analysis gate. The gate itself stays where it
       // has to be, after the report is written. See the comment on it below.
       const runCoverage = summarizeCoverage(finalResults);
+      // Nothing to analyze because every file was excluded or none changed is a deliberate,
+      // reported outcome. It is not the "read files, found no SQL" failure the gate below
+      // exists for, which stays exactly as it was for files that were analyzed.
+      const deliberatelyEmpty = nothingSelected && inputFiles.length > 0;
 
       // Telemetry: recorded once, before any reporter output, so that a single call site
       // covers every terminal path out of this handler (natural fall-through, the
@@ -424,27 +482,46 @@ program
       // indistinguishable from a run that checked five files and found them clean.
       await finishTelemetry({
         ...telemetryOutcome(finalResults, config),
-        errored: runCoverage.analyzedNothing,
+        errored: runCoverage.analyzedNothing && !deliberatelyEmpty,
       });
+
+      const governance = buildGovernanceSummary(finalResults, config, selection);
 
       // Output
       switch (config.output) {
         case 'json':
-          process.stdout.write(reportJSON(finalResults) + '\n');
+          process.stdout.write(reportJSON(finalResults, governance) + '\n');
           break;
         case 'github':
           process.stdout.write(reportGitHub(finalResults) + '\n');
+          process.stdout.write(formatGovernanceMarkdown(governance) + '\n');
           break;
         case 'sarif':
           process.stdout.write(reportSARIF(finalResults) + '\n');
+          writeGovernanceToStderr(governance);
           break;
         case 'gitlab':
           process.stdout.write(reportGitLab(finalResults) + '\n');
+          writeGovernanceToStderr(governance);
           break;
         case 'cli':
         default:
           process.stdout.write(reportCLI(finalResults, config) + '\n');
+          process.stdout.write(formatGovernanceText(governance));
           break;
+      }
+
+      if (opts.writeBaseline) {
+        // The point of --write-baseline is to adopt pgfence on code that already has
+        // findings, so recording them is the success case and --ci does not gate it. The
+        // zero-analysis gate below still applies: a baseline of nothing is a mistake.
+        if (!runCoverage.analyzedNothing) {
+          const count = await writeBaselineFile(opts.writeBaseline, finalResults);
+          process.stderr.write(
+            `pgfence: wrote ${count} ${count === 1 ? 'finding' : 'findings'} to ${opts.writeBaseline}. ` +
+            `Commit it, then run with --baseline ${opts.writeBaseline} to report only new findings.\n`,
+          );
+        }
       }
 
       if (fixReports) {
@@ -472,6 +549,10 @@ program
       // that has nothing to do with pgfence. Returning lets the report flush, and the
       // exit code is identical.
       if (runCoverage.analyzedNothing) {
+        if (deliberatelyEmpty) {
+          process.stderr.write(describeEmptySelection(selection, inputFiles.length));
+          return;
+        }
         process.stderr.write(formatNothingAnalyzed(finalResults.map((r) => r.filePath)));
         process.exitCode = 2;
         return;
@@ -490,7 +571,7 @@ program
       // jobs pass --ci, and on macOS a piped stdout is asynchronous, so process.exit()
       // immediately after writing the report truncates it at the 64KB pipe buffer. The
       // success path already terminates by returning, so this changes only the code.
-      if (opts.ci && shouldFailCI(finalResults, config)) {
+      if (opts.ci && !opts.writeBaseline && shouldFailCI(finalResults, config)) {
         if (cloudHintEnabled(opts.cloudHint !== false)) {
           process.stderr.write(
             'pgfence: Enforce this as a required check that cannot be bypassed locally: https://pgfence.com\n',

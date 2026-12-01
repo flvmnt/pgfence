@@ -147,7 +147,7 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   try {
     extraction = await extractSQLFromContent(content, filePath, format);
     sql = extraction.sql;
-    autoCommit = extraction.autoCommit;
+    autoCommit = extraction.autoCommit ?? (config.assumeInTransaction ? false : undefined);
     extractedSourceRanges = extraction.sourceRanges;
     result.extractionWarnings.push(...extraction.warnings);
   } catch (err) {
