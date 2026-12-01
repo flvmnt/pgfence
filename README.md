@@ -89,7 +89,8 @@ Safe Rewrites:
      • ALTER TABLE users VALIDATE CONSTRAINT ...;
 
   2. CREATE INDEX → use CONCURRENTLY:
-     • CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_users_email ON users(email);
+     • CREATE INDEX CONCURRENTLY idx_users_email ON users(email);
+     • -- retrying after a failed build: DROP INDEX CONCURRENTLY IF EXISTS idx_users_email; first
 
 === Coverage ===
 Analyzed 2 SQL statements. 0 dynamic statements not analyzable. Coverage: 100%
@@ -365,11 +366,14 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 4 | `ADD COLUMN ... GENERATED STORED` | ACCESS EXCLUSIVE | HIGH | Add regular column + trigger + backfill (on PG18+, a `VIRTUAL` column needs no rewrite) |
 | | `ADD COLUMN ... GENERATED ... VIRTUAL` (PG18, also the default kind) | ACCESS EXCLUSIVE (instant) | none | Metadata-only, no table rewrite |
 | 5 | `CREATE INDEX` (non-concurrent) | SHARE | MEDIUM | `CREATE INDEX CONCURRENTLY` |
+| | `CREATE INDEX CONCURRENTLY IF NOT EXISTS` | SHARE UPDATE EXCLUSIVE | MEDIUM | `DROP INDEX CONCURRENTLY IF EXISTS` first: a failed build leaves an INVALID index and `IF NOT EXISTS` silently skips it |
+| | `CREATE INDEX` on a known partitioned table (non-`ONLY`, or `CONCURRENTLY`) | SHARE on the parent and every partition | HIGH | `CREATE INDEX ... ON ONLY parent`, `CONCURRENTLY` per partition, then `ALTER INDEX ... ATTACH PARTITION` |
 | 6 | `DROP INDEX` (non-concurrent) | ACCESS EXCLUSIVE | MEDIUM | `DROP INDEX CONCURRENTLY` |
 | 7 | `ALTER COLUMN TYPE` (text/varchar widening, schema verified) | ACCESS EXCLUSIVE | LOW | Metadata-only, no table rewrite |
 | | `ALTER COLUMN TYPE varchar(N)` (schema unknown) | ACCESS EXCLUSIVE | HIGH | Provide a schema snapshot to prove widening |
 | | `ALTER COLUMN TYPE` (cross-family) | ACCESS EXCLUSIVE | HIGH | Expand/contract pattern |
 | 8 | `ALTER COLUMN SET NOT NULL` | ACCESS EXCLUSIVE | MEDIUM | CHECK constraint NOT VALID + validate |
+| | `ALTER COLUMN SET NOT NULL` after a validated `CHECK (col IS NOT NULL)` earlier in the run (PG12+) | ACCESS EXCLUSIVE (brief) | LOW | Scan is skipped: this is the recommended recipe's last step |
 | 9 | `ADD CONSTRAINT ... FOREIGN KEY` | SHARE ROW EXCLUSIVE | HIGH | NOT VALID + VALIDATE CONSTRAINT |
 | 10 | `ADD CONSTRAINT ... CHECK` | ACCESS EXCLUSIVE | MEDIUM | NOT VALID + VALIDATE CONSTRAINT |
 | | `ADD CONSTRAINT ... CHECK / FOREIGN KEY ... NOT ENFORCED` (PG18) | ACCESS EXCLUSIVE (brief) / SHARE ROW EXCLUSIVE | LOW | No scan; rows are not checked until enforced |
@@ -390,6 +394,7 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 19 | `VACUUM FULL` | ACCESS EXCLUSIVE | HIGH | Use pg_repack |
 | 20 | `ALTER TYPE ... ADD VALUE` (PG < 12) | ACCESS EXCLUSIVE | MEDIUM | Upgrade to PG12+ for instant enum adds |
 | | `ALTER TYPE ... ADD VALUE` (PG12+) | EXCLUSIVE (instant) | LOW | Safe; cannot run inside transaction |
+| | `ALTER TYPE ... RENAME VALUE` | EXCLUSIVE on the type object (metadata-only) | MEDIUM | Ship code that accepts both labels, rename, then drop the old label from code |
 | 21 | `ATTACH PARTITION` (PG < 12) | ACCESS EXCLUSIVE | HIGH | Create matching CHECK constraint first |
 | | `ATTACH PARTITION` (PG12+) | SHARE UPDATE EXCLUSIVE on parent, ACCESS EXCLUSIVE on partition | HIGH | CHECK constraint helps skip validation scan |
 | 22 | `DETACH PARTITION` (non-concurrent) | ACCESS EXCLUSIVE | HIGH | `DETACH PARTITION CONCURRENTLY` (PG14+) |
@@ -400,7 +405,7 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 24c | `REINDEX SCHEMA/DATABASE` (non-concurrent) | ACCESS EXCLUSIVE | CRITICAL | `REINDEX CONCURRENTLY` (PG12+) |
 | 25 | `CREATE TRIGGER` | SHARE ROW EXCLUSIVE | MEDIUM | Use `lock_timeout` to bound lock wait |
 | 26 | `DROP TRIGGER` | ACCESS EXCLUSIVE | MEDIUM | Use `lock_timeout` to bound lock wait |
-| 27 | `ENABLE/DISABLE TRIGGER` | SHARE ROW EXCLUSIVE | LOW | Blocks concurrent DDL only |
+| 27 | `ENABLE/DISABLE TRIGGER` (including `ENABLE REPLICA TRIGGER` and `ENABLE ALWAYS TRIGGER`) | SHARE ROW EXCLUSIVE | LOW | Blocks writes and concurrent DDL on the table |
 | 28 | `SET LOGGED/UNLOGGED` | ACCESS EXCLUSIVE | HIGH | Full table rewrite; no non-blocking alternative |
 
 ### Data Type Best Practices
@@ -423,9 +428,9 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 37 | `ALTER DOMAIN ADD CONSTRAINT` | SHARE | HIGH | Validates against all tables using domain |
 | 38 | `CREATE DOMAIN` with constraint | ACCESS SHARE | LOW | Use table-level CHECK constraints instead |
 
-### Production footguns no other linter catches today
+### Production footguns
 
-These ship in v0.6 and are not flagged by Eugene, Squawk, pgrubic, or strong_migrations:
+These ship in v0.6. Some overlap with other linters: `CLUSTER` is also flagged by pgrubic (US025) and Squawk (`prefer-repack`), `CREATE TYPE ... AS ENUM` by Eugene (W13) and pgrubic (GN006), and table inheritance by pgrubic (GN001). To our knowledge the RLS, `CREATE POLICY` and `REPLICA IDENTITY FULL` checks are not on by default in Eugene, Squawk (its `ban-*` equivalents are opt-in), pgrubic or strong_migrations. Check each tool's current rule list before relying on this.
 
 | # | Pattern | Lock Mode | Risk | Safe Alternative |
 |---|---------|-----------|------|------------------|

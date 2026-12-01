@@ -27,6 +27,7 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { concurrentIndexRetryNote } from './create-index.js';
 
 interface ConstraintDef {
   contype: string;
@@ -142,8 +143,9 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
             safeRewrite: {
               description: 'Create a covering index on the FK columns before adding the constraint',
               steps: [
-                `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${quoteIdentifier(safeIndexName)} ON ${safeTableName} (${safeFkCols});`,
+                `CREATE INDEX CONCURRENTLY ${quoteIdentifier(safeIndexName)} ON ${safeTableName} (${safeFkCols});`,
                 `-- Run CONCURRENTLY outside a transaction (cannot be used inside BEGIN/COMMIT).`,
+                concurrentIndexRetryNote(quoteIdentifier(safeIndexName)),
               ],
             },
           } : {

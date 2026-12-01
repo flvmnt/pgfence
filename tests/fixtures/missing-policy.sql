@@ -6,4 +6,5 @@
 -- Missing SET application_name, should trigger warning
 
 ALTER TABLE appointments ADD COLUMN IF NOT EXISTS notes TEXT;
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_notes ON appointments(notes);
+DROP INDEX CONCURRENTLY IF EXISTS idx_notes;
+CREATE INDEX CONCURRENTLY idx_notes ON appointments(notes);

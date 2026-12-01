@@ -2,7 +2,8 @@
  * Rule: Prefer robust DDL statements
  *
  * Warns when statements could be made idempotent/safer with:
- * - CREATE INDEX ... IF NOT EXISTS
+ * - CREATE INDEX CONCURRENTLY: preceded by DROP INDEX CONCURRENTLY IF EXISTS for retries
+ *   (never IF NOT EXISTS: index.c index_create() skips an INVALID leftover silently)
  * - CREATE TABLE ... IF NOT EXISTS
  * - DROP INDEX ... IF EXISTS
  * - DROP TABLE ... IF EXISTS
@@ -14,15 +15,28 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import type { SchemaLookup } from '../schema-snapshot.js';
+import type { AnalysisContext } from '../analysis-context.js';
+import { getTableKind, wasIndexDropped } from '../analysis-context.js';
 
-export function checkPreferRobustStmts(stmt: ParsedStatement): CheckResult[] {
+export function checkPreferRobustStmts(
+  stmt: ParsedStatement,
+  ctx?: AnalysisContext,
+  schemaLookup?: SchemaLookup,
+): CheckResult[] {
   const results: CheckResult[] = [];
 
   if (stmt.nodeType === 'IndexStmt') {
-    const node = stmt.node as { if_not_exists?: boolean; idxname?: string; relation?: { relname: string }; concurrent?: boolean };
+    const node = stmt.node as { if_not_exists?: boolean; idxname?: string; relation?: { schemaname?: string; relname: string }; concurrent?: boolean };
+    // IF NOT EXISTS on a CONCURRENTLY build is its own finding
+    // (create-index-concurrent-if-not-exists), not an idempotency win.
     if (node.if_not_exists === true) return results;
-    // Skip non-concurrent: create-index-not-concurrent already fires with IF NOT EXISTS in its safe rewrite
+    // Skip non-concurrent: a failed plain build rolls back, and create-index-not-concurrent covers it
     if (!node.concurrent) return results;
+    // The build errors on a partitioned parent regardless; create-index-partitioned-parent covers it
+    if (getTableKind(node.relation, ctx, schemaLookup) === 'partitioned') return results;
+    // An earlier DROP INDEX of this name in the file already makes the retry safe
+    if (wasIndexDropped(ctx, node.relation, node.idxname)) return results;
     const indexName = node.idxname ?? '<unnamed>';
     const tableName = node.relation?.relname ?? null;
     results.push({
@@ -32,7 +46,7 @@ export function checkPreferRobustStmts(stmt: ParsedStatement): CheckResult[] {
       lockMode: LockMode.SHARE_UPDATE_EXCLUSIVE,
       blocks: getBlockedOperations(LockMode.SHARE_UPDATE_EXCLUSIVE),
       risk: RiskLevel.LOW,
-      message: `CREATE INDEX CONCURRENTLY "${indexName}": add IF NOT EXISTS for idempotency (a failed concurrent build leaves an invalid index)`,
+      message: `CREATE INDEX CONCURRENTLY "${indexName}": a failed concurrent build leaves an INVALID index with this name that makes a retry fail. Run DROP INDEX CONCURRENTLY IF EXISTS "${indexName}" first (do not add IF NOT EXISTS: Postgres would silently skip the invalid index)`,
       ruleId: 'prefer-robust-create-index',
     });
   }

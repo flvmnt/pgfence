@@ -42,6 +42,8 @@ import { fetchTableStats } from './db-stats.js';
 import { getAnalysisHooks } from './analysis-hooks.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from './table-ref.js';
 import { loadSnapshot, loadSnapshotFile } from './schema-snapshot.js';
+import { createAnalysisContext, recordStatement, startFileContext } from './analysis-context.js';
+import type { AnalysisContext } from './analysis-context.js';
 import { loadPlugins, runPluginRules, runPluginPolicies } from './plugins.js';
 import type { LoadedPlugins } from './plugins.js';
 import type { SchemaLookup } from './schema-snapshot.js';
@@ -197,7 +199,13 @@ export async function analyze(
 
   const results: AnalysisResult[] = [];
 
+  // Facts established by earlier statements (partitioned tables, validated
+  // null-proving CHECKs, dropped indexes). These are facts about the database, not
+  // "this table is new" suppression, so they may persist across files in the batch.
+  const analysisContext = createAnalysisContext();
+
   for (const filePath of filePaths) {
+    startFileContext(analysisContext);
     // A file that cannot be READ is a hard error (the caller passed a bad path)
     // and intentionally rejects. A SOURCE parse error inside an ORM extractor is
     // handled per-file (surfaced as an unanalyzable warning) by the extractor
@@ -273,8 +281,9 @@ export async function analyze(
         if (stmt.nodeType === 'DoStmt') continue;
       }
 
-      const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup, createdObjects);
+      const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup, createdObjects, analysisContext);
       builtInChecks.push(...(fileLevelChecks.get(stmt) ?? []));
+      recordStatement(analysisContext, stmt);
       // Gap 14: Run plugin rules alongside built-in rules
       if (plugins.rules.length > 0 && stmt.nodeType !== 'CreateFunctionStmt') {
         builtInChecks.push(...runPluginRules(plugins.rules, stmt, config, extraction.warnings, filePath));
@@ -444,18 +453,19 @@ export function applyRules(
   config: PgfenceConfig,
   schemaLookup?: SchemaLookup,
   createdObjects?: ReadonlySet<string>,
+  context?: AnalysisContext,
 ): CheckResult[] {
   const results: CheckResult[] = [];
   results.push(...checkAddColumn(stmt, config));
-  results.push(...checkCreateIndex(stmt, schemaLookup));
-  results.push(...checkAlterColumn(stmt, config, schemaLookup));
+  results.push(...checkCreateIndex(stmt, schemaLookup, context));
+  results.push(...checkAlterColumn(stmt, config, schemaLookup, context));
   results.push(...checkAddConstraint(stmt));
   results.push(...checkAlterConstraint(stmt));
   results.push(...checkCreateTableConstraints(stmt));
   results.push(...checkDestructive(stmt));
   results.push(...checkRenameColumn(stmt, config));
   results.push(...checkBestPractices(stmt));
-  results.push(...checkPreferRobustStmts(stmt));
+  results.push(...checkPreferRobustStmts(stmt, context, schemaLookup));
   results.push(...checkAlterEnum(stmt, config));
   results.push(...checkReindex(stmt, config.minPostgresVersion));
   results.push(...checkRefreshMatView(stmt));

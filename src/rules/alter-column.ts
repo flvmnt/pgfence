@@ -3,7 +3,8 @@
  *
  * Detects:
  * - ALTER COLUMN TYPE (table rewrite, ACCESS EXCLUSIVE)
- * - ALTER COLUMN SET NOT NULL (ACCESS EXCLUSIVE, full table scan)
+ * - ALTER COLUMN SET NOT NULL (ACCESS EXCLUSIVE, full table scan; LOW when a
+ *   validated CHECK (col IS NOT NULL) earlier in the analysis proves it, PG12+)
  * - ALTER COLUMN SET EXPRESSION / DROP EXPRESSION (generated columns, PG17+)
  * - ALTER COLUMN SET DEFAULT / DROP DEFAULT (ACCESS EXCLUSIVE, catalog-only)
  * - ALTER COLUMN ADD GENERATED / SET GENERATED / DROP IDENTITY (ACCESS EXCLUSIVE, catalog-only)
@@ -12,6 +13,16 @@
  * (REL_17_STABLE and REL_18_STABLE are identical): AT_SetExpression, AT_DropExpression,
  * AT_ColumnDefault, AT_AddIdentity, AT_SetIdentity and AT_DropIdentity all take
  * AccessExclusiveLock.
+ *
+ * SET NOT NULL citation: PostgreSQL tablecmds.c ATExecSetNotNull() calls
+ * NotNullImpliedByRelConstraints() and only sets verify_new_notnull (the phase-3
+ * table scan) when no existing constraint proves the column non-null. That
+ * proof, ConstraintImpliedByRelConstraint(), skips every CHECK whose ccvalid is
+ * false (NOT VALID, never validated). Present since PG12 (REL_17 and REL_18 are
+ * the same). DROP CONSTRAINT runs in an earlier ALTER TABLE pass (AT_PASS_DROP)
+ * than SET NOT NULL (AT_PASS_COL_ATTRS), and VALIDATE CONSTRAINT in a later one
+ * (AT_PASS_MISC), so a CHECK dropped or validated in the SAME statement does not
+ * count.
  *
  * Safe type changes require schema context:
  * - varchar(N) -> text or varchar without length, only when the current column is already text-family
@@ -28,6 +39,8 @@ import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
 import type { SchemaLookup } from '../schema-snapshot.js';
 import { getRelationKey } from '../table-ref.js';
+import type { AnalysisContext } from '../analysis-context.js';
+import { getProvingChecks } from '../analysis-context.js';
 
 interface TypeNameNode {
   names?: Array<{ String?: { sval: string } }>;
@@ -199,13 +212,14 @@ function classifyTypeChange(target: TargetType | null, sourceColumn?: SourceColu
 
 export function checkAlterColumn(
   stmt: ParsedStatement,
-  _config: PgfenceConfig,
+  config: PgfenceConfig,
   schemaLookup?: SchemaLookup,
+  ctx?: AnalysisContext,
 ): CheckResult[] {
   if (stmt.nodeType !== 'AlterTableStmt') return [];
 
   const node = stmt.node as {
-    relation: { relname: string };
+    relation: { schemaname?: string; relname: string };
     cmds: AlterTableCmd[];
     objtype?: string;
   };
@@ -290,6 +304,32 @@ export function checkAlterColumn(
 
     if (c.subtype === 'AT_SetNotNull') {
       const colName = c.name ?? '<unknown>';
+
+      // A validated CHECK (col IS NOT NULL) established earlier proves the column
+      // non-null, so PG12+ skips the scan. CHECKs dropped in this same statement
+      // are gone by the time SET NOT NULL runs (earlier ALTER TABLE pass).
+      const droppedHere = new Set(
+        (node.cmds ?? [])
+          .filter((other) => other.AlterTableCmd?.subtype === 'AT_DropConstraint' && other.AlterTableCmd.name)
+          .map((other) => (other.AlterTableCmd.name as string).toLowerCase()),
+      );
+      const provingChecks = config.minPostgresVersion >= 12
+        ? getProvingChecks(ctx, node.relation, colName).filter((name) => !droppedHere.has(name))
+        : [];
+      if (provingChecks.length > 0) {
+        results.push({
+          statement: stmt.sql,
+          statementPreview: makePreview(stmt.sql),
+          tableName,
+          lockMode: LockMode.ACCESS_EXCLUSIVE,
+          blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+          risk: RiskLevel.LOW,
+          message: `ALTER COLUMN "${colName}" SET NOT NULL: the table scan is skipped because validated CHECK constraint "${provingChecks[0]}" already proves no NULLs exist (PG12+); ACCESS EXCLUSIVE is held only for the catalog update`,
+          ruleId: 'alter-column-set-not-null',
+        });
+        continue;
+      }
+
       results.push({
         statement: stmt.sql,
         statementPreview: makePreview(stmt.sql),

@@ -72,7 +72,7 @@ describe('Tier 1 --fix: create-index-not-concurrent', () => {
     expect(finding?.status).toBe('fixed');
 
     const newContent = await readFile(filePath, 'utf8');
-    expect(newContent).toMatch(/CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_users_email ON users \(email\);/);
+    expect(newContent).toMatch(/CREATE INDEX CONCURRENTLY idx_users_email ON users \(email\);/);
     expectNoDoubledSemicolons(newContent);
 
     const after = await analyze([filePath], baseConfig);
@@ -96,7 +96,7 @@ describe('Tier 1 --fix: create-index-not-concurrent', () => {
     // Exact line match: no leftover orphaned ";" and the following statement
     // (which the fix must not touch) is still intact right after it.
     expect(newContent).toContain(
-      'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_status ON orders (status);\nALTER TABLE orders ADD COLUMN region text;',
+      'CREATE INDEX CONCURRENTLY idx_orders_status ON orders (status);\nALTER TABLE orders ADD COLUMN region text;',
     );
 
     const after = await analyze([filePath], baseConfig);
@@ -142,7 +142,7 @@ describe('Tier 1 --fix: duplicate statement text', () => {
 
     const newContent = await readFile(filePath, 'utf8');
     expectNoDoubledSemicolons(newContent);
-    const fixedOccurrences = newContent.match(/CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_dup ON t \(a\);/g) ?? [];
+    const fixedOccurrences = newContent.match(/CREATE INDEX CONCURRENTLY idx_dup ON t \(a\);/g) ?? [];
     expect(fixedOccurrences).toHaveLength(2);
 
     const after = await analyze([filePath], baseConfig);
@@ -306,7 +306,7 @@ describe('Tier 1 --fix: refuses to add CONCURRENTLY inside an explicit transacti
     expect(finding?.status).toBe('fixed');
 
     const newContent = await readFile(filePath, 'utf8');
-    expect(newContent).toMatch(/CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_users_email ON users \(email\);/);
+    expect(newContent).toMatch(/CREATE INDEX CONCURRENTLY idx_users_email ON users \(email\);/);
   });
 });
 

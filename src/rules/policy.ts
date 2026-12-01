@@ -486,7 +486,8 @@ function isAccessExclusiveStatement(stmt: ParsedStatement): boolean {
         // ENABLE/DISABLE TRIGGER takes SHARE ROW EXCLUSIVE - skip
         if (sub === 'AT_EnableTrig' || sub === 'AT_DisableTrig' ||
           sub === 'AT_EnableTrigAll' || sub === 'AT_DisableTrigAll' ||
-          sub === 'AT_EnableTrigUser' || sub === 'AT_DisableTrigUser') continue;
+          sub === 'AT_EnableTrigUser' || sub === 'AT_DisableTrigUser' ||
+          sub === 'AT_EnableReplicaTrig' || sub === 'AT_EnableAlwaysTrig') continue;
         // DETACH PARTITION CONCURRENTLY takes SHARE UPDATE EXCLUSIVE - skip
         if (sub === 'AT_DetachPartition' && cmd.AlterTableCmd.def?.PartitionCmd?.concurrent === true) continue;
         // These subtypes hold ACCESS EXCLUSIVE for significant duration

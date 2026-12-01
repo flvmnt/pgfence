@@ -12,8 +12,10 @@ ALTER TABLE appointments ADD COLUMN IF NOT EXISTS notes TEXT;
 -- 2) Add column with constant default (instant, metadata-only)
 ALTER TABLE appointments ADD COLUMN IF NOT EXISTS priority INT DEFAULT 0;
 
--- 3) CREATE INDEX CONCURRENTLY (allows reads + writes)
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_appointments_notes
+-- 3) CREATE INDEX CONCURRENTLY (allows reads + writes). The DROP removes an INVALID
+-- leftover from a failed earlier build; IF NOT EXISTS would silently skip it.
+DROP INDEX CONCURRENTLY IF EXISTS idx_appointments_notes;
+CREATE INDEX CONCURRENTLY idx_appointments_notes
   ON appointments (notes);
 
 -- 4) Foreign key with NOT VALID (brief lock, no validation scan)
