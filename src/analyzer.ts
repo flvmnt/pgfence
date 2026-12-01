@@ -215,7 +215,9 @@ export async function analyze(
     for (const stmt of stmts) {
       const stmtTableKey = getStatementTableKey(stmt);
       const visibilityKeys = getVisibilityTableKeys(stmt);
-      if (stmt.nodeType === 'CreateStmt') {
+      // CREATE TABLE IF NOT EXISTS is a no-op when the table already exists, so it does
+      // not prove the table is new: later statements on it keep their findings.
+      if (stmt.nodeType === 'CreateStmt' && (stmt.node as { if_not_exists?: boolean }).if_not_exists !== true) {
         for (const key of visibilityKeys) {
           createdTables.add(key);
         }

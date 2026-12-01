@@ -1697,6 +1697,21 @@ VACUUM FULL jobs, logs;`;
     });
   });
 
+  it('does not treat CREATE TABLE IF NOT EXISTS as proof that the table is new', async () => {
+    // The table may already exist (and hold data): the later index must still be reported.
+    await withTempSqlFile('ifnotexists', 'CREATE TABLE IF NOT EXISTS big (id bigint, v text);\nCREATE INDEX idx_big_v ON big (v);\n', async (file) => {
+      const results = await analyze([file], defaultConfig);
+      expect(results[0].checks.find((c) => c.ruleId === 'create-index-not-concurrent')).toBeDefined();
+    });
+  });
+
+  it('still suppresses findings after a plain CREATE TABLE in the same file', async () => {
+    await withTempSqlFile('plaincreate', 'CREATE TABLE fresh2 (id bigint, v text);\nALTER TABLE fresh2 ALTER COLUMN v SET NOT NULL;\n', async (file) => {
+      const results = await analyze([file], defaultConfig);
+      expect(results[0].checks.find((c) => c.ruleId === 'alter-column-set-not-null')).toBeUndefined();
+    });
+  });
+
   // --- Gap 9: Per-rule enable/disable config ---
 
   it('should suppress disabled rules via config', async () => {
