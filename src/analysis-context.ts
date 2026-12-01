@@ -215,6 +215,7 @@ export function recordStatement(ctx: AnalysisContext, stmt: ParsedStatement): vo
     case 'CreateStmt': {
       const node = stmt.node as {
         relation?: RelationRef;
+        if_not_exists?: boolean;
         partspec?: unknown;
         tableElts?: Array<{
           ColumnDef?: { constraints?: Array<{ Constraint?: ConstraintNode }> };
@@ -223,6 +224,16 @@ export function recordStatement(ctx: AnalysisContext, stmt: ParsedStatement): vo
       };
       const key = relationContextKey(node.relation);
       if (!key) return;
+      // CREATE TABLE IF NOT EXISTS is a no-op when the table already exists, so it
+      // proves nothing about the table's shape or constraints (the same rule the
+      // created-table visibility logic follows). Only a contradiction is recorded:
+      // an existing, different kind makes the table ambiguous.
+      if (node.if_not_exists === true) {
+        const declared = node.partspec ? 'partitioned' : 'plain';
+        const existing = ctx.tableKinds.get(key);
+        if (existing && existing !== declared) ctx.tableKinds.set(key, 'ambiguous');
+        return;
+      }
       // A fresh table starts with no constraints from an earlier life.
       ctx.notNullChecks.delete(key);
       setKind(ctx, key, node.partspec ? 'partitioned' : 'plain');
