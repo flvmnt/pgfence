@@ -214,6 +214,17 @@ COMMIT;
       }
     });
 
+    it('falls back to @prisma/client when the prisma CLI version is not resolvable (catalog:)', async () => {
+      const both = (cli: string, client: string) => ({
+        'package.json': JSON.stringify({ devDependencies: { prisma: cli }, dependencies: { '@prisma/client': client } }),
+      });
+      expect(findings(await prismaRun(both('catalog:', '^6.0.0')))).toHaveLength(1);
+      expect(findings(await prismaRun(both('catalog:', '^7.5.0')))).toHaveLength(0);
+      // The CLI applies the migrations, so it wins when both resolve.
+      expect(findings(await prismaRun(both('7.5.0', '^6.0.0')))).toHaveLength(0);
+      expect(findings(await prismaRun(both('catalog:', 'workspace:*')))).toHaveLength(0);
+    });
+
     it('an unparseable package.json is an unknown version, not a crash', async () => {
       expect(findings(await prismaRun({ 'package.json': '{ not json' }))).toHaveLength(0);
     });

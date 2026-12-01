@@ -152,18 +152,16 @@ export async function detectPrismaVersion(
         .map((name) => ({ name, range: declaredRange(pkg, name) }))
         .filter((entry): entry is { name: typeof PRISMA_PACKAGES[number]; range: string } => entry.range !== null);
       if (declared.length > 0) {
-        // The nearest package.json that lists Prisma decides. Prefer what is installed.
-        const versions: PrismaVersion[] = [];
-        let unknown = false;
+        // The nearest package.json that lists Prisma decides. The `prisma` CLI is what applies
+        // migrations, so it comes first, with `@prisma/client` (which moves in lockstep) as the
+        // fallback when the CLI version is not resolvable (e.g. `catalog:`). Prefer what is installed.
         for (const entry of declared) {
           const installed = await installedVersion(dir, entry.name);
           const version = installed ?? minimumVersionOfRange(entry.range);
-          if (version) versions.push(version);
-          else unknown = true;
-        }
-        // If any listed Prisma package has an unresolvable version, the answer is unknown.
-        if (!unknown && versions.length > 0) {
-          result = versions.reduce((lowest, v) => (compareVersions(v, lowest) < 0 ? v : lowest));
+          if (version) {
+            result = version;
+            break;
+          }
         }
         break;
       }
