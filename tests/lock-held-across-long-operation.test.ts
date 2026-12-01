@@ -209,7 +209,7 @@ COMMIT;
     it('does not fire without a package.json, or with an unknown version', async () => {
       expect(findings(await prismaRun(undefined))).toHaveLength(0);
       expect(findings(await prismaRun({ 'package.json': JSON.stringify({ name: 'app' }) }))).toHaveLength(0);
-      for (const range of ['latest', 'workspace:*', 'catalog:', '*', '<7.4.0']) {
+      for (const range of ['latest', 'workspace:*', 'catalog:', '*', '<8']) {
         expect(findings(await prismaRun(prismaPackage(range)))).toHaveLength(0);
       }
     });
