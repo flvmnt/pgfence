@@ -57,6 +57,7 @@ Compatibility, durability and operations:
 - goose, sql-migrate and dbmate files: only the Up section is analyzed (Down sections produced false findings), and their transaction markers are honored.
 - `COMMIT AND CHAIN` and `ROLLBACK AND CHAIN` keep the transaction open; `PREPARE TRANSACTION` closes it.
 - A trailing `-- pgfence-ignore` after a semicolon applies to its own line, not to the next statement.
+- The `CREATE INDEX` and `DROP INDEX` safe rewrites, and `--fix`, now work when a comment precedes the statement. Prisma writes `-- CreateIndex` before every statement, so for most Prisma index findings the suggested rewrite was the original blocking SQL, and `--fix` reported those statements as fixed without changing them. The comment is kept.
 - The Sequelize extractor keeps `defaultValue` and `ARRAY` element types, and reports what it cannot resolve.
 
 ### Locations, fingerprints and docs links

@@ -218,3 +218,18 @@ export function normalizeStatementText(sql: string): string {
   }
   return out;
 }
+
+/**
+ * Split a statement into its leading trivia (whitespace and comments, such as the
+ * `-- CreateIndex` line Prisma writes before every statement) and its body, which
+ * starts at the first real token.
+ *
+ * Rewrites that anchor on the statement keyword (`^CREATE INDEX`, `^DROP INDEX`)
+ * must run on the body, and must put the prefix back so `--fix`, which replaces the
+ * statement's whole span, keeps the author's comments.
+ */
+export function splitLeadingTrivia(sql: string): { prefix: string; body: string } {
+  const first = scanSegments(sql).find((segment) => segment.kind === 'code' || segment.kind === 'quoted');
+  if (!first) return { prefix: '', body: sql };
+  return { prefix: sql.slice(0, first.start), body: sql.slice(first.start) };
+}

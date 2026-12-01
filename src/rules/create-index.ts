@@ -32,6 +32,17 @@ import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
 import type { AnalysisContext } from '../analysis-context.js';
 import { getTableKind, wasIndexDropped } from '../analysis-context.js';
+import { splitLeadingTrivia } from '../sql-scan.js';
+
+/**
+ * Rewrite a statement's SQL after its leading comments, keeping those comments.
+ * The rewrites below anchor on the leading keyword, which a `-- CreateIndex` style
+ * comment (Prisma writes one before every statement) would otherwise hide.
+ */
+function rewriteBody(sql: string, rewrite: (body: string) => string): string {
+  const { prefix, body } = splitLeadingTrivia(sql.trim());
+  return prefix + rewrite(body.replace(/;?\s*$/, '')) + ';';
+}
 
 /**
  * Retry note shared by every recipe that recommends CREATE INDEX CONCURRENTLY.
@@ -123,8 +134,8 @@ export function checkCreateIndex(
       // in this file removes the leftover first, which makes the form safe.
       if (node.if_not_exists === true && !wasIndexDropped(ctx, node.relation, node.idxname)) {
         const nameToken = extractIndexNameToken(stmt.sql) ?? indexName;
-        const safeSql = stmt.sql.trim().replace(/;?\s*$/, '')
-          .replace(/^(CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY)\s+IF\s+NOT\s+EXISTS\s+/i, '$1 ') + ';';
+        const safeSql = rewriteBody(stmt.sql, (body) =>
+          body.replace(/^(CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY)\s+IF\s+NOT\s+EXISTS\s+/i, '$1 '));
         const dropTarget = node.relation?.schemaname
           ? `${quoteIfNeeded(node.relation.schemaname)}.${nameToken}`
           : nameToken;
@@ -181,11 +192,11 @@ export function checkCreateIndex(
     // Derive safe SQL from original: insert CONCURRENTLY. IF NOT EXISTS is
     // never carried into the rewrite: with CONCURRENTLY it would silently skip an
     // INVALID index left by a failed build (see create-index-concurrent-if-not-exists).
-    const safeSql = stmt.sql.trim().replace(/;?\s*$/, '')
-      .replace(
+    const safeSql = rewriteBody(stmt.sql, (body) =>
+      body.replace(
         /^CREATE\s+(UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?/i,
-        (_, unique) => `CREATE ${unique ? 'UNIQUE ' : ''}INDEX CONCURRENTLY `,
-      ) + ';';
+        (_, unique: string | undefined) => `CREATE ${unique ? 'UNIQUE ' : ''}INDEX CONCURRENTLY `,
+      ));
 
     results.push({
       statement: stmt.sql,
@@ -238,11 +249,8 @@ export function checkCreateIndex(
     // same reasoning). Instead, insert CONCURRENTLY and IF EXISTS ahead of
     // whatever the author actually wrote for the target, preserving it byte
     // for byte.
-    const safeSql = stmt.sql.trim().replace(/;?\s*$/, '')
-      .replace(
-        /^DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?/i,
-        'DROP INDEX CONCURRENTLY IF EXISTS ',
-      ) + ';';
+    const safeSql = rewriteBody(stmt.sql, (body) =>
+      body.replace(/^DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?/i, 'DROP INDEX CONCURRENTLY IF EXISTS '));
 
     results.push({
       statement: stmt.sql,
