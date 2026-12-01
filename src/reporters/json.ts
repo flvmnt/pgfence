@@ -5,9 +5,11 @@
  */
 
 import type { AnalysisResult } from '../types.js';
+import { hasGovernanceNotes } from '../governance.js';
+import type { GovernanceSummary } from '../governance.js';
 import { summarizeCoverage } from './coverage.js';
 
-export function reportJSON(results: AnalysisResult[]): string {
+export function reportJSON(results: AnalysisResult[], governance?: GovernanceSummary): string {
   const coverage = summarizeCoverage(results);
 
   const report = {
@@ -21,6 +23,8 @@ export function reportJSON(results: AnalysisResult[]): string {
       analyzedNothing: coverage.analyzedNothing,
       filesWithNoStatements: coverage.filesWithNoStatements,
     },
+    // What was suppressed or skipped, and why. Present only when something was.
+    ...(governance && hasGovernanceNotes(governance) ? { governance } : {}),
     results,
   };
 
