@@ -157,7 +157,7 @@ current rule list before relying on this.
 ### Enum changes
 
 - `ALTER TYPE ... ADD VALUE` on PG12+: instant; EXCLUSIVE lock on the type object only (not the table). Safe.
-- `ALTER TYPE ... ADD VALUE` on PG<12: ACCESS EXCLUSIVE on the type object and inside-transaction restrictions. Migrate to PG12+ before using.
+- `ALTER TYPE ... ADD VALUE` on PG<12: EXCLUSIVE lock on the type object only (same as PG12+), but it cannot run inside a transaction block, so put it in its own non-transactional migration.
 - `ALTER TYPE ... RENAME VALUE 'old' TO 'new'`: metadata-only (EXCLUSIVE lock on the type object, no table rewrite, stored values are unaffected). The hazard is compatibility: queries, defaults, constraints, functions and application code that still use the old label break on commit. Ship code that accepts both labels first.
 - `ALTER TYPE ... DROP VALUE`: does not exist in Postgres. Plan accordingly.
 

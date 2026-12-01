@@ -1340,7 +1340,10 @@ ALTER TABLE users ADD COLUMN seq_id bigint GENERATED ALWAYS AS IDENTITY;`;
     const checks = results[0].checks.filter((c) => c.ruleId === 'alter-enum-add-value');
     expect(checks.length).toBeGreaterThanOrEqual(1);
     expect(checks[0].risk).toBe(RiskLevel.MEDIUM);
-    expect(checks[0].lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
+    // pg_enum.c AddEnumLabel takes ExclusiveLock on the type on every version (REL9_6 to REL_18);
+    // the PG < 12 hazard is the transaction-block restriction, not a stronger lock.
+    expect(checks[0].lockMode).toBe(LockMode.EXCLUSIVE);
+    expect(checks[0].message).toContain('transaction block');
     expect(checks[0].safeRewrite).toBeDefined();
   });
 
@@ -2531,7 +2534,7 @@ COMMIT;
     );
     expect(pg11[0].checks.find((c) => c.ruleId === 'alter-enum-no-ordering')).toBeDefined();
     expect(pg14[0].checks.find((c) => c.ruleId === 'alter-enum-no-ordering')).toBeDefined();
-    expect(pg11[0].checks.find((c) => c.ruleId === 'alter-enum-no-ordering')!.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
+    expect(pg11[0].checks.find((c) => c.ruleId === 'alter-enum-no-ordering')!.lockMode).toBe(LockMode.EXCLUSIVE);
     expect(pg14[0].checks.find((c) => c.ruleId === 'alter-enum-no-ordering')!.lockMode).toBe(LockMode.EXCLUSIVE);
   });
 

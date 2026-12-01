@@ -504,7 +504,7 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 17 | `RENAME COLUMN` | ACCESS EXCLUSIVE | LOW | Instant on PG14+ |
 | 18 | `RENAME TABLE` | ACCESS EXCLUSIVE | HIGH | Rename + create view for backwards compat |
 | 19 | `VACUUM FULL` | ACCESS EXCLUSIVE | HIGH | Use pg_repack |
-| 20 | `ALTER TYPE ... ADD VALUE` (PG < 12) | ACCESS EXCLUSIVE | MEDIUM | Upgrade to PG12+ for instant enum adds |
+| 20 | `ALTER TYPE ... ADD VALUE` (PG < 12) | EXCLUSIVE (type object only) | MEDIUM | Cannot run inside a transaction block on PG < 12: run it in its own non-transactional migration |
 | | `ALTER TYPE ... ADD VALUE` (PG12+) | EXCLUSIVE (instant) | LOW | Safe; cannot run inside transaction |
 | | `ALTER TYPE ... RENAME VALUE` | EXCLUSIVE on the type object (metadata-only) | MEDIUM | Ship code that accepts both labels, rename, then drop the old label from code |
 | 21 | `ATTACH PARTITION` (PG < 12) | ACCESS EXCLUSIVE | HIGH | Create matching CHECK constraint first |
