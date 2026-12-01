@@ -465,6 +465,8 @@ From the files you pass, `--changed-since <ref>` keeps only those that differ fr
 
 A file is skipped only when git can vouch for it: it must exist, be tracked, and be identical to the merge base. Gitignored files, files outside the repository and paths that do not exist are always analyzed (a missing path then fails exactly as it does without the flag).
 
+`--write-baseline` cannot be combined with `--changed-since` (exit 2): the baseline would cover only the changed files, so write it from a full run.
+
 It fails loudly instead of analyzing nothing: if git is missing, the directory is not a repository, or the ref does not resolve, pgfence exits 2 with the reason. In CI, check out full history (for example `actions/checkout` with `fetch-depth: 0`), because a shallow clone cannot be diffed against a base branch.
 
 ## What It Catches

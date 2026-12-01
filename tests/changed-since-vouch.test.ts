@@ -99,4 +99,14 @@ describe('--changed-since only trusts git for files it can vouch for', () => {
     expect(run.stdout + run.stderr).not.toContain('Nothing to analyze');
     expect(run.code).toBe(1);
   });
+
+  it('refuses --write-baseline together with --changed-since, which would record a partial baseline', async () => {
+    const run = await runCli(
+      ['analyze', '--changed-since', 'base-ref', '--write-baseline', 'bl.json', 'migrations/001.sql'],
+      repo,
+    );
+    expect(run.code).toBe(2);
+    expect(run.stderr).toContain('--write-baseline cannot be combined with --changed-since');
+    expect(existsSync(path.join(repo, 'bl.json'))).toBe(false);
+  });
 });

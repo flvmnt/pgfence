@@ -425,6 +425,13 @@ program
       if (opts.baseline && opts.writeBaseline) {
         throw new Error('--baseline and --write-baseline cannot be used together: writing a baseline records every finding, so it must not read one');
       }
+      if (opts.writeBaseline && opts.changedSince) {
+        throw new Error(
+          '--write-baseline cannot be combined with --changed-since: the baseline would only record ' +
+          'the changed files, and every finding in the unchanged ones would surface as new on the next full run. ' +
+          'Write the baseline from a full run, without --changed-since',
+        );
+      }
       const config = mergeConfig(fileConfig, cliOverrides, project?.dir);
 
       // Baseline: --baseline wins over the config key. When writing one, never read one, so
