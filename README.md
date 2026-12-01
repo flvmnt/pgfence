@@ -482,6 +482,7 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | | `CREATE INDEX` on a known partitioned table (non-`ONLY`, or `CONCURRENTLY`) | SHARE on the parent and every partition | HIGH | `CREATE INDEX ... ON ONLY parent`, `CONCURRENTLY` per partition, then `ALTER INDEX ... ATTACH PARTITION` |
 | 6 | `DROP INDEX` (non-concurrent) | ACCESS EXCLUSIVE | MEDIUM | `DROP INDEX CONCURRENTLY` |
 | 7 | `ALTER COLUMN TYPE` (text/varchar widening, schema verified) | ACCESS EXCLUSIVE | LOW | Metadata-only, no table rewrite |
+| | `ALTER COLUMN TYPE numeric(P2,S)` from `numeric(P,S)`, P2 >= P (schema verified) | ACCESS EXCLUSIVE | LOW | Metadata-only; a scale change or a precision decrease is HIGH (rewrite) |
 | | `ALTER COLUMN TYPE text/varchar` from `character(n)` | ACCESS EXCLUSIVE | HIGH | The bpchar cast strips padding, so the table is rewritten: expand/contract |
 | | `ALTER COLUMN TYPE varchar(N)` (schema unknown) | ACCESS EXCLUSIVE | HIGH | Provide a schema snapshot to prove widening |
 | | `ALTER COLUMN TYPE` (cross-family) | ACCESS EXCLUSIVE | HIGH | Expand/contract pattern |

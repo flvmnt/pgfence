@@ -28,7 +28,8 @@
  * - varchar(N) -> text or varchar without length, only when the current column is varchar or text
  *   (character(n) is NOT binary coercible to text/varchar: pg_cast.dat uses text(bpchar))
  * - varchar(N) -> varchar(M) where M >= N, only when the current length is known (varchar_support)
- * - numeric(P,S) -> numeric(P2,S) where P2 > P, only when the current precision is known
+ * - numeric(P,S) -> numeric(P2,S) where P2 >= P, only when the current precision is known
+ *   (numeric_support in numeric.c: same scale and precision not decreasing)
  * - any USING clause other than a bare reference to the same column forces a rewrite
  *
  * When source schema is unavailable, we default to HIGH risk rather than
@@ -144,17 +145,10 @@ function usingChangesContents(
 }
 
 /**
- * Determine the risk level for an ALTER COLUMN TYPE based on the target type.
- *
- * Without the source type (which is not available from the AST), we classify
- * based on what we can determine from the target alone:
- *
- * - Target is `text` or `varchar` without length: LOW (metadata-only when source is a
- *   text-family type. Converting from non-text types still requires a rewrite, but
- *   without schema info we report LOW as a reasonable default)
- * - Target is `varchar(N)` or `numeric(P,S)`: MEDIUM (safe if widening, but
- *   we cannot verify without schema info)
- * - Everything else: HIGH (potential table rewrite)
+ * Determine the risk level for an ALTER COLUMN TYPE from the target type, the
+ * USING clause and, when a schema snapshot is available, the current column type.
+ * Without the source type the answer is always HIGH (potential table rewrite);
+ * with it, the rewrite-skipping conversions are LOW and everything else is HIGH.
  */
 interface SourceColumn {
   dataType: string;
@@ -275,9 +269,32 @@ function classifyTypeChange(
         message: `TYPE numeric: rewrites the table when the current type is ${sourceTypeLabel}`,
       };
     }
+    // numeric_support() (numeric.c, REL_17_STABLE) drops the typmod coercion only
+    // when the source typmod is valid, the scale is unchanged and the precision
+    // does not decrease. An unconstrained source numeric always rewrites.
+    const sourcePrecision = sourceColumn.numericPrecision;
+    const sourceScale = sourceColumn.numericScale ?? 0;
+    const targetPrecision = modifier;
+    const targetScale = target.modifier2 ?? 0;
+    const targetLabel = `numeric(${targetPrecision}${target.modifier2 === null ? '' : `,${targetScale}`})`;
+    if (sourcePrecision === null) {
+      return {
+        risk: RiskLevel.HIGH,
+        message: `TYPE ${targetLabel}: rewrites the table because the current column is an unconstrained numeric`,
+      };
+    }
+    if (targetScale === sourceScale && targetPrecision >= sourcePrecision) {
+      return {
+        risk: RiskLevel.LOW,
+        message: `metadata-only type change (numeric(${sourcePrecision},${sourceScale}) to ${targetLabel}: same scale, precision not decreased, no table rewrite)`,
+      };
+    }
+    const why = targetScale !== sourceScale
+      ? `the scale changes from ${sourceScale} to ${targetScale}`
+      : `the precision decreases from ${sourcePrecision} to ${targetPrecision}`;
     return {
-      risk: RiskLevel.MEDIUM,
-      message: `TYPE numeric, safe if widening precision, but requires schema to verify. Narrowing causes a table rewrite.`,
+      risk: RiskLevel.HIGH,
+      message: `TYPE ${targetLabel}: rewrites the table because ${why} (the current type is numeric(${sourcePrecision},${sourceScale}))`,
     };
   }
 
@@ -347,16 +364,7 @@ export function checkAlterColumn(
 
       if (classification) {
         let safeRewrite;
-        if (classification.risk === RiskLevel.MEDIUM) {
-          safeRewrite = {
-            description: 'Verify this is a widening change (increasing length/precision). Narrowing requires expand/contract.',
-            steps: [
-              `-- Confirm the current type of "${colName}" is narrower than the target.`,
-              `-- If widening: this ALTER is metadata-only and safe.`,
-              `-- If narrowing: use the expand/contract pattern instead.`,
-            ],
-          };
-        } else if (classification.risk === RiskLevel.HIGH) {
+        if (classification.risk === RiskLevel.HIGH) {
           safeRewrite = {
             description: 'Use expand/contract pattern: add new column, backfill, swap',
             steps: [

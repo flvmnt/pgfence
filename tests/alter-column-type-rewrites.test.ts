@@ -105,3 +105,44 @@ describe('ALTER COLUMN TYPE binary-coercible pairs (pg_cast.dat)', () => {
     expect((await typeChange('ALTER TABLE t ALTER COLUMN tx TYPE varchar(64);')).risk).toBe(RiskLevel.HIGH);
   });
 });
+
+describe('ALTER COLUMN TYPE numeric with a snapshot', () => {
+  // numeric_support() in numeric.c: the coercion is dropped only when the source
+  // typmod is valid, the scale is unchanged and the precision does not decrease.
+  it('is metadata-only when only the precision widens', async () => {
+    const result = await typeChange('ALTER TABLE t ALTER COLUMN n TYPE numeric(12,2);');
+    expect(result.risk).toBe(RiskLevel.LOW);
+    expect(result.message).not.toContain('requires schema to verify');
+  });
+
+  it('is metadata-only when nothing changes', async () => {
+    expect((await typeChange('ALTER TABLE t ALTER COLUMN n TYPE numeric(10,2);')).risk).toBe(RiskLevel.LOW);
+  });
+
+  it('rewrites when the scale changes', async () => {
+    const result = await typeChange('ALTER TABLE t ALTER COLUMN n TYPE numeric(12,4);');
+    expect(result.risk).toBe(RiskLevel.HIGH);
+    expect(result.message).toContain('scale changes from 2 to 4');
+    expect(result.message).not.toContain('requires schema to verify');
+  });
+
+  it('rewrites when the precision decreases', async () => {
+    const result = await typeChange('ALTER TABLE t ALTER COLUMN n TYPE numeric(8,2);');
+    expect(result.risk).toBe(RiskLevel.HIGH);
+    expect(result.message).toContain('precision decreases from 10 to 8');
+  });
+
+  it('treats numeric(p) as scale 0', async () => {
+    expect((await typeChange('ALTER TABLE t ALTER COLUMN n TYPE numeric(12);')).risk).toBe(RiskLevel.HIGH);
+  });
+
+  it('rewrites when the current column is an unconstrained numeric', async () => {
+    const result = await typeChange('ALTER TABLE t ALTER COLUMN u TYPE numeric(12,2);');
+    expect(result.risk).toBe(RiskLevel.HIGH);
+    expect(result.message).toContain('unconstrained numeric');
+  });
+
+  it('rewrites a non-numeric source', async () => {
+    expect((await typeChange('ALTER TABLE t ALTER COLUMN v TYPE numeric(12,2);')).risk).toBe(RiskLevel.HIGH);
+  });
+});
