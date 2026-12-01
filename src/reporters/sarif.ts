@@ -14,6 +14,8 @@
 import type { AnalysisResult, SourceLocation } from '../types.js';
 import { RiskLevel } from '../types.js';
 import { countUnanalyzable, summarizeCoverage } from './coverage.js';
+import { hasGovernanceNotes } from '../governance.js';
+import type { GovernanceSummary } from '../governance.js';
 import { checksForReport } from './checks.js';
 import { EXTRACTION_WARNING_RULE_ID, FINGERPRINT_KEY, fingerprintFile } from './findings.js';
 import {
@@ -256,7 +258,12 @@ function toSarifResults(
   return sarifResults;
 }
 
-export function reportSARIF(results: AnalysisResult[]): string {
+/**
+ * `governance`, when given and non-empty, is recorded in `runs[0].properties.governance`
+ * (a SARIF property bag) next to `coverageSummary`, so a stored artifact still says what
+ * was suppressed, excluded, baselined or overridden.
+ */
+export function reportSARIF(results: AnalysisResult[], governance?: GovernanceSummary): string {
   const rules = new Map<string, SarifRule>();
   const sarifResults: SarifResult[] = [];
 
@@ -289,6 +296,7 @@ export function reportSARIF(results: AnalysisResult[]): string {
             analyzedNothing: coverage.analyzedNothing,
             filesWithNoStatements: coverage.filesWithNoStatements,
           },
+          ...(governance && hasGovernanceNotes(governance) ? { governance } : {}),
         },
       },
     ],

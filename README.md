@@ -692,11 +692,15 @@ Upload pgfence findings to GitHub Code Scanning for inline PR annotations:
     sarif_file: pgfence.sarif
 ```
 
+The SARIF run carries the coverage summary in `runs[0].properties.coverageSummary`, and, when anything was suppressed, baselined, excluded, skipped by `--changed-since` or overridden by the `rules` severity table, the same summary that `--output json` reports under `governance` in `runs[0].properties.governance`. The key is absent when none of those features is in use.
+
 ### GitLab Code Quality
 
 Upload pgfence findings to GitLab's Code Quality widget:
 
 The GitLab reporter emits finding entries, extraction warnings, and a coverage summary entry so unanalyzable SQL still stays visible in CI.
+
+The GitLab Code Quality format is a bare array with no run-level field, so the governance notes (suppressions, baselines, excludes, severity overrides) are written to stderr, not into the artifact. Capture stderr in the job log, or use `--output json` or `--output sarif` when the artifact itself must record them.
 
 ```yaml
 # .gitlab-ci.yml

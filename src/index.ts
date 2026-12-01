@@ -506,7 +506,7 @@ program
           process.stdout.write(formatGovernanceMarkdown(governance) + '\n');
           break;
         case 'sarif':
-          process.stdout.write(reportSARIF(finalResults) + '\n');
+          process.stdout.write(reportSARIF(finalResults, governance) + '\n');
           writeGovernanceToStderr(governance);
           break;
         case 'gitlab':
@@ -842,7 +842,7 @@ program
             process.stdout.write(formatGovernanceMarkdown(governance) + '\n');
             break;
           case 'sarif':
-            process.stdout.write(reportSARIF(traceResults) + '\n');
+            process.stdout.write(reportSARIF(traceResults, governance) + '\n');
             writeGovernanceToStderr(governance);
             break;
           case 'gitlab':
