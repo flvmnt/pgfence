@@ -60,4 +60,20 @@ describe('parser', () => {
         expect(stmts[0].startOffset).toBe(0);
         expect(stmts[0].endOffset).toBe(sql.length);
     });
+
+  it('does not apply a trailing same-line ignore comment to the next statement', async () => {
+    const stmts = await parseSQL(
+      'CREATE INDEX idx_a ON t (x); -- pgfence-ignore\nDROP TABLE users;\n',
+    );
+    expect(stmts).toHaveLength(2);
+    expect(stmts[1].nodeType).toBe('DropStmt');
+    expect(stmts[1].ignoredRules).toBeUndefined();
+  });
+
+  it('still applies an ignore comment on its own line to the next statement', async () => {
+    const stmts = await parseSQL(
+      'CREATE INDEX idx_a ON t (x); -- unrelated note\n-- pgfence-ignore: drop-table\nDROP TABLE users;\n',
+    );
+    expect(stmts[1].ignoredRules).toEqual(['drop-table']);
+  });
 });

@@ -70,7 +70,20 @@ export async function parseSQL(sql: string): Promise<ParsedStatement[]> {
 
     // Extract inline ignore comments for this statement only.
     // Pass prevEnd so the lookback is bounded to the region after the previous statement.
-    const ignoredRules = extractIgnoredRules(rawSql, sql, start, prevEnd);
+    // A line comment that trails the previous statement on its own line
+    // (`CREATE INDEX ...; -- pgfence-ignore`) belongs to that statement, not to
+    // this one. libpg-query starts this statement right after the previous
+    // semicolon, so drop that first line before scanning for directives;
+    // otherwise the comment would silently suppress the NEXT statement.
+    let directiveStart = start;
+    if (i > 0) {
+      const nl = sql.indexOf('\n', start);
+      if (nl !== -1 && nl < end && sql.slice(start, nl).trim().startsWith('--')) {
+        directiveStart = nl + 1;
+      }
+    }
+    const directiveSql = sql.slice(directiveStart, end).trim();
+    const ignoredRules = extractIgnoredRules(directiveSql, sql, directiveStart, Math.max(prevEnd, directiveStart));
     prevEnd = end;
 
     results.push({ sql: rawSql, nodeType, node, startOffset: start, endOffset: end, ...(ignoredRules.length > 0 ? { ignoredRules } : {}) });
