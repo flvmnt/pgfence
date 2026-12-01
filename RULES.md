@@ -273,6 +273,12 @@ pgfence reports `SET NOT NULL` as LOW (not MEDIUM) when a validated
 still `NOT VALID`, or that is dropped in the same `ALTER TABLE` statement, does not
 count, and `--min-pg-version` below 12 keeps the MEDIUM finding.
 
+The recipe's last step, `DROP CONSTRAINT` on the helper CHECK, is reported as LOW when the
+CHECK was added earlier in the same run: dropping a CHECK is a catalog-only change with no
+scan or rewrite (it still takes ACCESS EXCLUSIVE, briefly). A `DROP CONSTRAINT` whose
+constraint pgfence cannot show to be a CHECK (it could be a foreign key, unique or primary
+key) stays MEDIUM.
+
 ### Add a foreign key
 
 ```sql
