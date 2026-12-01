@@ -145,6 +145,20 @@ export async function extractSequelizeSQLFromSource(
                         });
                     }
                     warnings.push(...result.warnings);
+                } else {
+                    // bulkDelete/bulkUpdate/bulkInsert and other queryInterface methods run SQL
+                    // pgfence does not transpile. Surface them instead of silently skipping.
+                    const method = getUnhandledQueryInterfaceMethod(node, builderObjName);
+                    if (method === null) return;
+                    foundQuery = true;
+                    const loc = node.loc?.start ?? { line: 0, column: 0 };
+                    warnings.push({
+                        filePath,
+                        line: loc.line,
+                        column: loc.column,
+                        message: `queryInterface.${method}() is not analyzed by pgfence, manual review required`,
+                        unanalyzable: true,
+                    });
                 }
             }
         },
@@ -190,6 +204,26 @@ const QUERY_INTERFACE_METHODS = new Set([
     'changeColumn', 'addIndex', 'removeIndex', 'dropTable', 'renameTable',
     'addConstraint', 'removeConstraint',
 ]);
+
+// Introspection methods that only read the catalog; everything else on the
+// queryInterface either writes or runs arbitrary SQL.
+const QUERY_INTERFACE_READ_ONLY_METHODS = new Set([
+    'describeTable', 'showAllTables', 'showAllSchemas', 'tableExists', 'showIndex',
+    'getForeignKeysForTables', 'getForeignKeyReferencesForTable', 'rawSelect', 'select',
+    'quoteIdentifier', 'quoteIdentifiers', 'quoteTable', 'escape',
+]);
+
+function getUnhandledQueryInterfaceMethod(node: TSNode, objName: string): string | null {
+    const callee = node.callee as TSNode;
+    if (callee?.type !== 'MemberExpression') return null;
+    const obj = callee.object as TSNode;
+    if (obj?.type !== 'Identifier' || (obj.name as string) !== objName) return null;
+    const prop = callee.property as TSNode;
+    if (prop?.type !== 'Identifier') return null;
+    const method = prop.name as string;
+    if (QUERY_INTERFACE_METHODS.has(method) || QUERY_INTERFACE_READ_ONLY_METHODS.has(method)) return null;
+    return method;
+}
 
 function getFirstParamName(fn: TSNode): string | null {
     const params = fn.params as TSNode[] | undefined;

@@ -916,3 +916,70 @@ describe('Extractor: Sequelize addConstraint with onDelete/onUpdate', () => {
         expect(result.sql).not.toContain('DROP CONSTRAINT');
     });
 });
+
+describe('Extractors: ORM data APIs are surfaced, not silently skipped', () => {
+    it('TypeORM: warns on queryRunner.manager data calls', async () => {
+        const src = `import { MigrationInterface, QueryRunner } from "typeorm";
+export class M1700000000000 implements MigrationInterface {
+  public async up(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(\`SET lock_timeout = '2s'\`);
+    await queryRunner.manager.delete("users", {});
+    const manager = queryRunner.manager;
+    await manager.createQueryBuilder().update("users").set({ a: 1 }).execute();
+  }
+  public async down(queryRunner: QueryRunner): Promise<void> {}
+}`;
+        await withTempFile('pgfence-typeorm-manager-', '.ts', src, async (filePath) => {
+            const result = await extractTypeORMSQL(filePath);
+            const lines = result.warnings.filter((w) => w.unanalyzable).map((w) => w.line);
+            expect(lines).toEqual([5, 7]);
+            expect(result.warnings[0].message).toContain('manager.delete');
+        });
+    });
+
+    it('Knex: warns on query builder DML like knex("users").del()', async () => {
+        const src = `exports.up = async function (knex) {
+  await knex.raw("SET lock_timeout = '2s'");
+  await knex('users').del();
+  await knex.table('orders').update({ status: 'x' });
+};
+exports.down = async function () {};`;
+        await withTempFile('pgfence-knex-qb-', '.js', src, async (filePath) => {
+            const result = await extractKnexSQL(filePath);
+            const lines = result.warnings.filter((w) => w.unanalyzable).map((w) => w.line);
+            expect(lines).toEqual([3, 4]);
+        });
+    });
+
+    it('Sequelize: warns on queryInterface.bulkDelete and other untranspiled methods', async () => {
+        const src = `module.exports = {
+  async up(queryInterface) {
+    await queryInterface.sequelize.query("SET lock_timeout = '2s'");
+    await queryInterface.bulkDelete('users', null, {});
+    await queryInterface.describeTable('users');
+  },
+  async down() {}
+};`;
+        await withTempFile('pgfence-sequelize-bulk-', '.js', src, async (filePath) => {
+            const result = await extractSequelizeSQL(filePath);
+            const unanalyzable = result.warnings.filter((w) => w.unanalyzable);
+            expect(unanalyzable.map((w) => w.line)).toEqual([4]);
+            expect(unanalyzable[0].message).toContain('bulkDelete');
+        });
+    });
+
+    it('Kysely: warns on db.deleteFrom / db.updateTable', async () => {
+        const src = `import { Kysely, sql } from 'kysely';
+export async function up(db: Kysely<any>): Promise<void> {
+  await sql\`SET lock_timeout = '2s'\`.execute(db);
+  await db.deleteFrom('users').execute();
+  await db.updateTable('orders').set({ a: 1 }).execute();
+}
+export async function down(db: Kysely<any>): Promise<void> {}`;
+        await withTempFile('pgfence-kysely-qb-', '.ts', src, async (filePath) => {
+            const result = await extractKyselySQL(filePath);
+            const lines = result.warnings.filter((w) => w.unanalyzable).map((w) => w.line);
+            expect(lines).toEqual([4, 5]);
+        });
+    });
+});

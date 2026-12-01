@@ -83,6 +83,9 @@ export async function extractKnexSQLFromSource(
   // its own line; claiming below that no raw call exists would contradict that warning
   // and inflate the unanalyzable count the coverage line is computed from.
   let foundQuery = false;
+  const params = upFn.params as TSNode[] | undefined;
+  const knexParam = params?.[0];
+  const knexName = knexParam?.type === 'Identifier' ? (knexParam.name as string) : 'knex';
 
   walkNodeWithContext(upFn, {
     enter(node: TSNode) {
@@ -122,6 +125,17 @@ export async function extractKnexSQLFromSource(
             unanalyzable: true,
           });
         }
+      } else if (isQueryBuilderCall(node, knexName)) {
+        // knex('users').del(), knex.table('t').update(...): DML pgfence cannot see.
+        foundQuery = true;
+        const loc = node.loc?.start ?? { line: 0, column: 0 };
+        warnings.push({
+          filePath,
+          line: loc.line,
+          column: loc.column,
+          message: 'Knex query builder call detected: pgfence can only analyze knex.raw() and knex.schema calls, any INSERT/UPDATE/DELETE it runs was not analyzed',
+          unanalyzable: true,
+        });
       } else if (isSchemaBuilderCall(node, schemaNames)) {
         foundQuery = true;
         // Gap 13: Transpile schema builder calls to SQL
@@ -398,6 +412,22 @@ function isSchemaMember(node: TSNode): boolean {
   if (node.type !== 'MemberExpression') return false;
   const prop = node.property as TSNode;
   return prop?.type === 'Identifier' && prop.name === 'schema';
+}
+
+const KNEX_QUERY_BUILDER_MEMBERS = new Set([
+  'table', 'from', 'into', 'queryBuilder', 'insert', 'update', 'del', 'delete', 'truncate', 'upsert',
+]);
+
+function isQueryBuilderCall(node: TSNode, knexName: string): boolean {
+  const callee = node.callee as TSNode;
+  // knex('users')
+  if (callee?.type === 'Identifier') return (callee.name as string) === knexName;
+  // knex.table('users'), knex.from('users'), ...
+  if (callee?.type !== 'MemberExpression') return false;
+  const obj = callee.object as TSNode;
+  const prop = callee.property as TSNode;
+  return obj?.type === 'Identifier' && (obj.name as string) === knexName &&
+    prop?.type === 'Identifier' && KNEX_QUERY_BUILDER_MEMBERS.has(prop.name as string);
 }
 
 function isSchemaBuilderCall(node: TSNode, schemaNames: Set<string>): boolean {
