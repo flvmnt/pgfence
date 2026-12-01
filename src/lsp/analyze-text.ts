@@ -10,6 +10,7 @@ import { parseSQL } from '../parser.js';
 import type { ParsedStatement } from '../parser.js';
 import { applyRules, filterByRulesConfig, adjustRisk, detectFormat, RISK_ORDER } from '../analyzer.js';
 import { checkPolicies } from '../rules/policy.js';
+import { collectCreatedTypes } from '../created-types.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from '../table-ref.js';
 import { loadSnapshot, loadSnapshotFile } from '../schema-snapshot.js';
 import { loadPlugins, runPluginPolicies, runPluginRules } from '../plugins.js';
@@ -225,8 +226,9 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   // Track tables created in this migration
   const createdTables = new Set<string>();
   const writtenTables = new Set<string>();
-  const constrainedDomains = collectConstrainedDomains(stmts);
-  const knownCustomTypes = new Set<string>();
+  const createdTypes = collectCreatedTypes(stmts);
+  const constrainedDomains = new Set<string>(createdTypes.constrainedDomains);
+  const knownCustomTypes = new Set<string>(createdTypes.knownTypes);
   for (const domain of schemaLookup?.getDomains() ?? []) {
     const exact = `${domain.schemaName}.${domain.domainName}`.toLowerCase();
     const bare = domain.domainName.toLowerCase();
@@ -395,26 +397,6 @@ function lineFromOffset(content: string, offset: number): number {
     if (content.charCodeAt(i) === 10) line++;
   }
   return line;
-}
-
-function collectConstrainedDomains(stmts: ParsedStatement[]): Set<string> {
-  const domains = new Set<string>();
-  for (const stmt of stmts) {
-    if (stmt.nodeType !== 'CreateDomainStmt') continue;
-    const node = stmt.node as {
-      domainname?: Array<{ String?: { sval?: string } }>;
-      constraints?: Array<{ Constraint?: { contype?: string } }>;
-    };
-    const hasConstraint = (node.constraints ?? []).some((constraint) => constraint.Constraint?.contype != null);
-    if (!hasConstraint) continue;
-    const names = (node.domainname ?? [])
-      .map((part) => part.String?.sval)
-      .filter((part): part is string => Boolean(part));
-    if (names.length === 0) continue;
-    domains.add(names.join('.').toLowerCase());
-    domains.add(names[names.length - 1].toLowerCase());
-  }
-  return domains;
 }
 
 function isDataModifyingStatement(stmt: ParsedStatement): boolean {

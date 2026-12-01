@@ -32,6 +32,7 @@ import { fetchTableStats } from './db-stats.js';
 import { getAnalysisHooks } from './analysis-hooks.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from './table-ref.js';
 import { loadSnapshot, loadSnapshotFile } from './schema-snapshot.js';
+import { collectCreatedTypes } from './created-types.js';
 import { loadPlugins, runPluginRules, runPluginPolicies } from './plugins.js';
 import type { LoadedPlugins } from './plugins.js';
 import type { SchemaLookup } from './schema-snapshot.js';
@@ -188,6 +189,9 @@ export async function analyze(
   // so that operations on newly-created tables in later files are suppressed.
   const crossFileCreatedTables = new Set<string>();
   const crossFileWrittenTables = new Set<string>();
+  // Custom types / constrained domains created by earlier files of the same batch.
+  const crossFileKnownTypes = new Set<string>();
+  const crossFileConstrainedDomains = new Set<string>();
 
   for (const filePath of filePaths) {
     // A file that cannot be READ is a hard error (the caller passed a bad path)
@@ -196,11 +200,18 @@ export async function analyze(
     // itself, so one malformed .ts/.js migration cannot abort the whole batch.
     const extraction = await extractSQL(filePath, config);
     const stmts = await parseExtractedStatements(extraction, filePath);
-    const constrainedDomains = collectConstrainedDomains(stmts);
+    // Types and domains created by this migration (or an earlier file of the same
+    // batch) are resolvable: an enum/composite/range is never a constrained domain.
+    const fileTypes = collectCreatedTypes(stmts);
+    for (const domain of fileTypes.constrainedDomains) crossFileConstrainedDomains.add(domain);
+    for (const type of fileTypes.knownTypes) crossFileKnownTypes.add(type);
+    const constrainedDomains = new Set<string>(crossFileConstrainedDomains);
     for (const domain of snapshotDomainInfo?.constrainedDomains ?? []) {
       constrainedDomains.add(domain);
     }
-    const knownCustomTypes = snapshotDomainInfo?.knownCustomTypes;
+    const knownCustomTypes = (snapshotDomainInfo || crossFileKnownTypes.size > 0)
+      ? new Set<string>([...(snapshotDomainInfo?.knownCustomTypes ?? []), ...crossFileKnownTypes])
+      : undefined;
     const ruleConfig: PgfenceConfig = (constrainedDomains.size > 0 || knownCustomTypes)
       ? { ...config, constrainedDomains, knownCustomTypes }
       : config;
@@ -340,26 +351,6 @@ export async function analyze(
   }
 
   return results;
-}
-
-function collectConstrainedDomains(stmts: ParsedStatement[]): Set<string> {
-  const domains = new Set<string>();
-  for (const stmt of stmts) {
-    if (stmt.nodeType !== 'CreateDomainStmt') continue;
-    const node = stmt.node as {
-      domainname?: Array<{ String?: { sval?: string } }>;
-      constraints?: Array<{ Constraint?: { contype?: string } }>;
-    };
-    const hasConstraint = (node.constraints ?? []).some((constraint) => constraint.Constraint?.contype != null);
-    if (!hasConstraint) continue;
-    const names = (node.domainname ?? [])
-      .map((part) => part.String?.sval)
-      .filter((part): part is string => Boolean(part));
-    if (names.length === 0) continue;
-    domains.add(names.join('.').toLowerCase());
-    domains.add(names[names.length - 1].toLowerCase());
-  }
-  return domains;
 }
 
 function collectSnapshotDomainInfo(schemaLookup: SchemaLookup): {
