@@ -28,6 +28,81 @@ interface LibPgStmt {
   stmt_len?: number;
 }
 
+const SEMICOLON = 0x3b;
+const DASH = 0x2d;
+const SLASH = 0x2f;
+const STAR = 0x2a;
+const NEWLINE = 0x0a;
+
+/**
+ * Find the end (exclusive) of the first top-level semicolon in `buf[from, to)`.
+ * The region between two parsed statements only contains whitespace, comments
+ * and semicolons, so a small comment-aware scan is enough. Returns -1 when no
+ * semicolon is present.
+ */
+function findStatementTerminator(buf: Buffer, from: number, to: number): number {
+  let i = from;
+  while (i < to) {
+    const b = buf[i];
+    if (b === SEMICOLON) return i + 1;
+    if (b === DASH && buf[i + 1] === DASH) {
+      while (i < to && buf[i] !== NEWLINE) i++;
+      continue;
+    }
+    if (b === SLASH && buf[i + 1] === STAR) {
+      let depth = 1;
+      i += 2;
+      while (i < to && depth > 0) {
+        if (buf[i] === SLASH && buf[i + 1] === STAR) {
+          depth++;
+          i += 2;
+        } else if (buf[i] === STAR && buf[i + 1] === SLASH) {
+          depth--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+  return -1;
+}
+
+/**
+ * Convert libpg-query's statement locations into the ranges pgfence works with.
+ *
+ * libpg-query 17 started each statement right after the previous statement's
+ * semicolon, so leading whitespace and comments (including `-- pgfence-ignore`
+ * directives) belonged to the statement that follows them. libpg-query 18
+ * (PostgreSQL 18's raw parser) starts a statement at its first token instead.
+ * Rebuild the 17-style start from the gap between statements so ignore
+ * directives, fix offsets, and editor ranges keep their meaning. The end is
+ * unchanged: both versions stop before the statement's own semicolon, and an
+ * absent stmt_len on the last statement means "rest of the input".
+ */
+function normalizeStatementRanges(
+  buf: Buffer,
+  stmts: LibPgStmt[],
+): Array<{ startByte: number; endByte: number }> {
+  const ranges: Array<{ startByte: number; endByte: number }> = [];
+  let prevEnd = 0;
+  for (let i = 0; i < stmts.length; i++) {
+    const loc = stmts[i].stmt_location ?? 0;
+    const len = stmts[i].stmt_len ?? 0;
+    const endByte = len > 0 ? loc + len : buf.length;
+    let startByte = 0;
+    if (i > 0) {
+      const terminated = findStatementTerminator(buf, prevEnd, loc);
+      startByte = terminated === -1 ? loc : terminated;
+    }
+    ranges.push({ startByte, endByte });
+    prevEnd = endByte;
+  }
+  return ranges;
+}
+
 /**
  * Parse SQL text into individual statements with AST nodes.
  */
@@ -46,19 +121,14 @@ export async function parseSQL(sql: string): Promise<ParsedStatement[]> {
   const buf = Buffer.from(sql, 'utf8');
   let prevEnd = 0;
 
+  const byteRanges = normalizeStatementRanges(buf, stmts);
+
   for (let i = 0; i < stmts.length; i++) {
     const entry = stmts[i];
     const nodeType = Object.keys(entry.stmt)[0];
     const node = entry.stmt[nodeType] as Record<string, unknown>;
 
-    const startByte = entry.stmt_location ?? 0;
-    let endByte: number;
-    if (entry.stmt_len && entry.stmt_len > 0) {
-      endByte = startByte + entry.stmt_len;
-    } else {
-      // Last statement: take rest of input
-      endByte = buf.length;
-    }
+    const { startByte, endByte } = byteRanges[i];
     const start = buf.subarray(0, startByte).toString('utf8').length;
     const end = buf.subarray(0, endByte).toString('utf8').length;
 
