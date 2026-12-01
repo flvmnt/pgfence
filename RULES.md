@@ -161,6 +161,11 @@ Most Postgres migration linters miss these, but pgfence flags them:
 - `SECURITY DEFINER` functions without `SET search_path`: privilege escalation through objects that shadow the ones the function uses (`sql-createfunction`, "Writing SECURITY DEFINER Functions Safely"). MEDIUM; LOW advisory when `search_path` does not end in `pg_temp`. A security finding, not a lock finding.
 - Identifiers longer than 63 bytes are silently truncated (`NAMEDATALEN - 1`, bytes not characters). LOW. Two long names sharing a 63-byte prefix collide.
 
+### Statement shape
+
+- `MERGE ... WHEN MATCHED THEN DELETE` with an always-true `ON` condition: same as `DELETE` without `WHERE` (`delete-without-where`); the unconditional `UPDATE` form is `update-in-migration`.
+- Repeated `ALTER TABLE` on one table (`merge-alter-table`): actions in one statement share a single scan or rewrite (`SET NOT NULL`, `CHECK`, column type changes), so combine consecutive ones. Keep `NOT VALID` adds and `VALIDATE CONSTRAINT` separate on purpose.
+
 ## Safe rewrite patterns (memorize these)
 
 ### Add a NOT NULL column with a default

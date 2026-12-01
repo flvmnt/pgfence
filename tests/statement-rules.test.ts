@@ -450,3 +450,97 @@ SELECT $q$ ${name64} $q$, $$ ${name64} $$;`;
     expect(found.map((f) => f.text)).toEqual([name64, `${name64}x`]);
   });
 });
+
+describe('MERGE coverage', () => {
+  it('flags MERGE ... WHEN MATCHED THEN DELETE with an always-true ON as delete-without-where', async () => {
+    const result = await run('MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE;');
+    const [check] = checks(result, 'delete-without-where');
+    expect(check).toBeDefined();
+    expect(check.risk).toBe(RiskLevel.HIGH);
+    expect(check.lockMode).toBe(LockMode.ROW_EXCLUSIVE);
+    expect(check.tableName).toBe('t');
+
+    const one = await run('MERGE INTO t USING s ON 1 = 1 WHEN MATCHED THEN DELETE;');
+    expect(checks(one, 'delete-without-where')).toHaveLength(1);
+  });
+
+  it.each([
+    'MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE;',
+    'MERGE INTO t USING s ON true WHEN MATCHED AND s.gone THEN DELETE;',
+    'MERGE INTO t USING s ON true WHEN MATCHED AND s.keep THEN UPDATE SET a = 1 WHEN MATCHED THEN DELETE;',
+    'MERGE INTO t USING s ON true WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id);',
+    'MERGE INTO t USING s ON true WHEN MATCHED THEN DO NOTHING;',
+  ])('does not flag %s', async (sql) => {
+    const result = await run(sql);
+    expect(checks(result, 'delete-without-where')).toHaveLength(0);
+    expect(violations(result, 'update-in-migration')).toHaveLength(0);
+  });
+
+  it('flags an unconditional MERGE UPDATE with an always-true ON as update-in-migration', async () => {
+    const result = await run('MERGE INTO t USING s ON true WHEN MATCHED THEN UPDATE SET a = 1;');
+    expect(violations(result, 'update-in-migration')).toHaveLength(1);
+  });
+
+  it('keeps a joined MERGE UPDATE quiet, like UPDATE ... FROM', async () => {
+    const result = await run('MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = s.a;');
+    expect(violations(result, 'update-in-migration')).toHaveLength(0);
+  });
+
+  it('honors disabling the delete-without-where rule', async () => {
+    const result = await run('MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE;', { rules: { disable: ['delete-without-where'] } });
+    expect(checks(result, 'delete-without-where')).toHaveLength(0);
+  });
+});
+
+describe('merge-alter-table', () => {
+  it('fires on two consecutive SET NOT NULL statements for one table', async () => {
+    const result = await run(`ALTER TABLE users ALTER COLUMN a SET NOT NULL;
+ALTER TABLE users ALTER COLUMN b SET NOT NULL;`);
+    const found = checks(result, 'merge-alter-table');
+    expect(found).toHaveLength(1);
+    expect(found[0].risk).toBe(RiskLevel.LOW);
+    expect(found[0].message).toContain('ALTER COLUMN a SET NOT NULL');
+  });
+
+  it('fires on repeated type changes and validated CHECK adds, and across schema-less case differences only once', async () => {
+    const types = await run(`ALTER TABLE users ALTER COLUMN a TYPE bigint;
+ALTER TABLE users ALTER COLUMN b TYPE bigint;`);
+    expect(checks(types, 'merge-alter-table')).toHaveLength(1);
+    const mixed = await run(`ALTER TABLE users ADD CONSTRAINT c1 CHECK (a > 0);
+ALTER TABLE users ALTER COLUMN b SET NOT NULL;`);
+    expect(checks(mixed, 'merge-alter-table')).toHaveLength(1);
+  });
+
+  it('reports the third statement of a run too', async () => {
+    const result = await run(`ALTER TABLE users ALTER COLUMN a SET NOT NULL;
+ALTER TABLE users ALTER COLUMN b SET NOT NULL;
+ALTER TABLE users ALTER COLUMN c SET NOT NULL;`);
+    expect(checks(result, 'merge-alter-table')).toHaveLength(2);
+  });
+
+  it.each([
+    ['already merged', 'ALTER TABLE users ALTER COLUMN a SET NOT NULL, ALTER COLUMN b SET NOT NULL;'],
+    ['metadata-only adds', 'ALTER TABLE users ADD COLUMN a text;\nALTER TABLE users ADD COLUMN b text;'],
+    ['different tables', 'ALTER TABLE users ALTER COLUMN a SET NOT NULL;\nALTER TABLE orders ALTER COLUMN a SET NOT NULL;'],
+    ['one scanning statement', 'ALTER TABLE users ADD COLUMN a text;\nALTER TABLE users ALTER COLUMN b SET NOT NULL;'],
+    ['NOT VALID then VALIDATE', 'ALTER TABLE users ADD CONSTRAINT c CHECK (a > 0) NOT VALID;\nALTER TABLE users VALIDATE CONSTRAINT c;'],
+    ['two foreign keys (separate validations)', 'ALTER TABLE users ADD CONSTRAINT f1 FOREIGN KEY (a) REFERENCES t1 (id);\nALTER TABLE users ADD CONSTRAINT f2 FOREIGN KEY (b) REFERENCES t2 (id);'],
+    ['two unique constraints (separate index builds)', 'ALTER TABLE users ADD CONSTRAINT u1 UNIQUE (a);\nALTER TABLE users ADD CONSTRAINT u2 UNIQUE (b);'],
+  ])('does not fire for %s', async (_label, sql) => {
+    expect(checks(await run(sql), 'merge-alter-table')).toHaveLength(0);
+  });
+
+  it('does not fire across an intervening statement such as a backfill', async () => {
+    const result = await run(`ALTER TABLE users ALTER COLUMN a SET NOT NULL;
+UPDATE users SET b = 1 WHERE b IS NULL;
+ALTER TABLE users ALTER COLUMN b SET NOT NULL;`);
+    expect(checks(result, 'merge-alter-table')).toHaveLength(0);
+  });
+
+  it('does not fire for a table created in the same migration', async () => {
+    const result = await run(`CREATE TABLE fresh (a int, b int);
+ALTER TABLE fresh ALTER COLUMN a SET NOT NULL;
+ALTER TABLE fresh ALTER COLUMN b SET NOT NULL;`);
+    expect(checks(result, 'merge-alter-table')).toHaveLength(0);
+  });
+});

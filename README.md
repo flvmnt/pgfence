@@ -440,6 +440,9 @@ Added in 0.9. Several of these are not table-lock hazards (server settings, dura
 | `autovacuum-disabled` | `SET (autovacuum_enabled = false)`, `toast.autovacuum_enabled`, `CREATE TABLE ... WITH (autovacuum_enabled = false)` | SHARE UPDATE EXCLUSIVE (ALTER) | MEDIUM | Tune scale factors and thresholds instead of disabling |
 | `security-definer-search-path` | `CREATE FUNCTION / PROCEDURE ... SECURITY DEFINER` without `SET search_path` (MEDIUM), or a `search_path` that does not end in `pg_temp` (LOW) | none | MEDIUM / LOW | `SET search_path = pg_catalog, public, pg_temp`, schema-qualify, revoke `PUBLIC` execute |
 | `identifier-too-long` | Identifiers longer than 63 bytes (UTF-8 bytes, not characters), which PostgreSQL silently truncates | none | LOW | Shorten the name |
+| `merge-alter-table` | Repeated ALTER TABLE on one table: consecutive `ALTER TABLE` statements that each scan or rewrite (`SET NOT NULL`, type change, validated `CHECK`, rewriting `ADD COLUMN`, `SET LOGGED`) | ACCESS EXCLUSIVE | LOW | One `ALTER TABLE t action1, action2;` |
+
+`MERGE ... WHEN MATCHED THEN DELETE` with an always-true `ON` condition and no `AND` condition is reported as `delete-without-where`, and the matching unconditional `UPDATE` as `update-in-migration`, the same as `DELETE` and `UPDATE` without `WHERE`. A `MERGE` that joins on real columns is not flagged.
 
 ### Transaction & Policy Checks
 

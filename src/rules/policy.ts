@@ -21,6 +21,8 @@ import type { LockMode } from '../types.js';
 import { createTransactionState, processTransactionStmt, recordLock } from '../transaction-state.js';
 import { isAlwaysTrueWhereClause } from './destructive.js';
 import { getLockStmtMode, getNonTransactionalOperation } from './session-and-server.js';
+import { mergeJoinIsTautology, unconditionalMatchedCommand } from './merge-statements.js';
+import type { MergeNode } from './merge-statements.js';
 
 /**
  * Parse a Postgres timeout string to milliseconds.
@@ -314,6 +316,23 @@ export function checkPolicies(
       }
     }
 
+    // MERGE with an always-true ON condition and an unconditional WHEN MATCHED THEN UPDATE touches
+    // every matched row, like UPDATE without WHERE.
+    if (stmt.nodeType === 'MergeStmt') {
+      const mergeNode = stmt.node as MergeNode;
+      if (unconditionalMatchedCommand(mergeNode) === 'CMD_UPDATE' && mergeJoinIsTautology(mergeNode)) {
+        if (!isIgnored(stmt, 'update-in-migration')) {
+          violations.push({
+            ruleId: 'update-in-migration',
+            message: 'MERGE with an always-true ON condition and an unconditional WHEN MATCHED THEN UPDATE in migration: this still updates every matched row and should run out-of-band in batches',
+            suggestion: 'Move data backfill to an out-of-band job using batched UPDATE with FOR UPDATE SKIP LOCKED',
+            severity: 'warning',
+            statementIndex: i,
+          });
+        }
+      }
+    }
+
     // UPDATE inside migration → warning (flag bulk updates without an effective WHERE clause)
     if (stmt.nodeType === 'UpdateStmt') {
       const updateNode = stmt.node as { whereClause?: unknown };
@@ -522,7 +541,7 @@ function isIgnored(stmt: ParsedStatement, ruleId: string): boolean {
   return stmt.ignoredRules?.includes('*') === true || stmt.ignoredRules?.includes(ruleId) === true;
 }
 
-function isAddColumnRewriteRisk(cmd: {
+export function isAddColumnRewriteRisk(cmd: {
   subtype: string;
   def?: {
     ColumnDef?: {

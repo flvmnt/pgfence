@@ -32,6 +32,8 @@ import { checkSessionAndServer } from './rules/session-and-server.js';
 import { checkTableStorage } from './rules/table-storage.js';
 import { checkFunctionSecurity } from './rules/function-security.js';
 import { checkIdentifierLength } from './rules/identifier-length.js';
+import { checkMerge } from './rules/merge-statements.js';
+import { checkMergeAlterTable } from './rules/merge-alter-table.js';
 import { fetchTableStats } from './db-stats.js';
 import { getAnalysisHooks } from './analysis-hooks.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from './table-ref.js';
@@ -217,6 +219,9 @@ export async function analyze(
     const createdTables = new Set<string>(crossFileCreatedTables);
     const writtenTables = new Set<string>(crossFileWrittenTables);
 
+    // Cross-statement rules (a finding is attached to one statement of the run)
+    const fileLevelChecks = checkMergeAlterTable(stmts);
+
     // Apply statement-level rules (respecting inline ignore directives + visibility logic)
     const checks: CheckResult[] = [];
     for (const stmt of stmts) {
@@ -256,6 +261,7 @@ export async function analyze(
       }
 
       const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup);
+      builtInChecks.push(...(fileLevelChecks.get(stmt) ?? []));
       // Gap 14: Run plugin rules alongside built-in rules
       if (plugins.rules.length > 0 && stmt.nodeType !== 'CreateFunctionStmt') {
         builtInChecks.push(...runPluginRules(plugins.rules, stmt, config, extraction.warnings, filePath));
@@ -437,6 +443,7 @@ export function applyRules(
   results.push(...checkTableStorage(stmt));
   results.push(...checkFunctionSecurity(stmt));
   results.push(...checkIdentifierLength(stmt));
+  results.push(...checkMerge(stmt));
   return results;
 }
 

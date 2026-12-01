@@ -72,6 +72,14 @@ This tracked reference keeps the shipped open-source rule families easy to audit
 
 `Identifiers longer than 63 bytes` covers names that PostgreSQL silently truncates, measured in UTF-8 bytes.
 
+### MERGE statements
+
+`MERGE statements` cover `MERGE ... WHEN MATCHED THEN DELETE` with an always-true `ON` condition, treated like `DELETE` without `WHERE`.
+
+### Repeated ALTER TABLE on one table
+
+`Repeated ALTER TABLE on one table` covers consecutive `ALTER TABLE` statements whose table scans or rewrites PostgreSQL would share if they were one statement.
+
 ## Policy Checks
 
 Policy checks live alongside the rule families above and enforce migration guardrails that are easy to forget in review:
