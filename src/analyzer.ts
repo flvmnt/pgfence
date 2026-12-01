@@ -27,6 +27,9 @@ import { checkRefreshMatView } from './rules/refresh-matview.js';
 import { checkTrigger } from './rules/trigger.js';
 import { checkPartition } from './rules/partition.js';
 import { checkProdFootguns } from './rules/prod-footguns.js';
+import { checkDropObject } from './rules/drop-object.js';
+import { checkRenameObject } from './rules/rename-object.js';
+import { createdObjectKeys, keyAddedLater, lastKeyAddedAt } from './object-ref.js';
 import { checkPolicies } from './rules/policy.js';
 import { fetchTableStats } from './db-stats.js';
 import { getAnalysisHooks } from './analysis-hooks.js';
@@ -212,8 +215,13 @@ export async function analyze(
 
     // Apply statement-level rules (respecting inline ignore directives + visibility logic)
     const checks: CheckResult[] = [];
-    for (const stmt of stmts) {
+    // Non-table objects (views, sequences, types, functions, ...) created earlier in THIS file,
+    // so dropping them again is recognised as migration-local.
+    const createdObjects = new Set<string>();
+    const keyAddedAt = lastKeyAddedAt(stmts);
+    for (const [stmtIndex, stmt] of stmts.entries()) {
       const stmtTableKey = getStatementTableKey(stmt);
+      for (const key of createdObjectKeys(stmt)) createdObjects.add(key);
       const visibilityKeys = getVisibilityTableKeys(stmt);
       // CREATE TABLE IF NOT EXISTS is a no-op when the table already exists, so it does
       // not prove the table is new: later statements on it keep their findings.
@@ -246,7 +254,7 @@ export async function analyze(
         continue;
       }
 
-      const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup);
+      const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup, createdObjects);
       // Gap 14: Run plugin rules alongside built-in rules
       if (plugins.rules.length > 0) {
         builtInChecks.push(...runPluginRules(plugins.rules, stmt, config, extraction.warnings, filePath));
@@ -256,6 +264,8 @@ export async function analyze(
         // Filter: inline ignore directives
         // '*' = suppress all (bare -- pgfence-ignore), or match specific ruleId
         if (stmt.ignoredRules?.includes('*') || stmt.ignoredRules?.includes(check.ruleId)) continue;
+        // A keyless CREATE TABLE is fine when the same file adds a primary key (or replica identity) afterwards.
+        if (check.ruleId === 'create-table-no-primary-key' && keyAddedLater(keyAddedAt, check.tableName, stmtIndex)) continue;
         // Filter: visibility logic - skip warnings for tables created in this migration
         // (but best-practice checks with appliesToNewTables still fire)
         const visibilityKey = getCheckVisibilityKey(stmt, check.tableName);
@@ -406,6 +416,7 @@ export function applyRules(
   stmt: ParsedStatement,
   config: PgfenceConfig,
   schemaLookup?: SchemaLookup,
+  createdObjects?: ReadonlySet<string>,
 ): CheckResult[] {
   const results: CheckResult[] = [];
   results.push(...checkAddColumn(stmt, config));
@@ -423,6 +434,8 @@ export function applyRules(
   results.push(...checkTrigger(stmt));
   results.push(...checkPartition(stmt, config));
   results.push(...checkProdFootguns(stmt));
+  results.push(...checkDropObject(stmt, createdObjects));
+  results.push(...checkRenameObject(stmt));
   results.push(...checkDomainConstraint(stmt));
   return results;
 }

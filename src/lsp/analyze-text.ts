@@ -11,6 +11,7 @@ import type { ParsedStatement } from '../parser.js';
 import { applyRules, filterByRulesConfig, adjustRisk, detectFormat, RISK_ORDER } from '../analyzer.js';
 import { checkPolicies } from '../rules/policy.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from '../table-ref.js';
+import { createdObjectKeys, keyAddedLater, lastKeyAddedAt } from '../object-ref.js';
 import { loadSnapshot, loadSnapshotFile } from '../schema-snapshot.js';
 import { loadPlugins, runPluginPolicies, runPluginRules } from '../plugins.js';
 import { RiskLevel } from '../types.js';
@@ -224,6 +225,8 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   // Track tables created in this migration
   const createdTables = new Set<string>();
   const writtenTables = new Set<string>();
+  const createdObjects = new Set<string>();
+  const keyAddedAt = lastKeyAddedAt(stmts);
   const constrainedDomains = collectConstrainedDomains(stmts);
   const knownCustomTypes = new Set<string>();
   for (const domain of schemaLookup?.getDomains() ?? []) {
@@ -245,6 +248,7 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   for (const [stmtIndex, stmt] of stmts.entries()) {
     const stmtTableKey = getStatementTableKey(stmt);
     const visibilityKeys = getVisibilityTableKeys(stmt);
+    for (const key of createdObjectKeys(stmt)) createdObjects.add(key);
     // CREATE TABLE IF NOT EXISTS is a no-op when the table already exists, so it does
     // not prove the table is new: later statements on it keep their findings.
     if (stmt.nodeType === 'CreateStmt' && (stmt.node as { if_not_exists?: boolean }).if_not_exists !== true) {
@@ -276,7 +280,7 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
       continue;
     }
 
-    const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup);
+    const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup, createdObjects);
     if (plugins.rules.length > 0) {
       builtInChecks.push(...runPluginRules(plugins.rules, stmt, ruleConfig, result.extractionWarnings, filePath));
     }
@@ -284,6 +288,8 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
     for (const check of rawChecks) {
       // Inline ignore directives
       if (stmt.ignoredRules?.includes('*') || stmt.ignoredRules?.includes(check.ruleId)) continue;
+      // A keyless CREATE TABLE is fine when the same file adds a primary key (or replica identity) afterwards.
+      if (check.ruleId === 'create-table-no-primary-key' && keyAddedLater(keyAddedAt, check.tableName, stmtIndex)) continue;
       // Visibility: skip for newly-created tables
       const visibilityKey = getCheckVisibilityKey(stmt, check.tableName);
       if (visibilityKey && createdTables.has(visibilityKey) && !writtenTables.has(visibilityKey) && !check.appliesToNewTables) continue;

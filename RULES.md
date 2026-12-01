@@ -111,6 +111,14 @@ Most Postgres migration linters miss these, but pgfence flags them:
 - **`ALTER TABLE t DISABLE ROW LEVEL SECURITY`**: silently exposes every row that was previously gated by policies.
 - **`ALTER TABLE t FORCE ROW LEVEL SECURITY`** / `NO FORCE`: changes whether table owners are subject to policies.
 - **`DROP SCHEMA s CASCADE`**: silently drops every table, view, function, type, and sequence in the schema. CRITICAL, irreversible.
+- **`ALTER TABLE t ALTER COLUMN c SET EXPRESSION AS (...)`** (PG17+): rewrites the whole table and rebuilds its indexes under ACCESS EXCLUSIVE when `c` is a STORED generated column. A PG18 VIRTUAL column does not rewrite, but pgfence cannot tell the kind from the SQL and reports the worst case. `DROP EXPRESSION` is metadata-only (LOW).
+- **`ALTER COLUMN ... SET DEFAULT` / `DROP DEFAULT`**: catalog-only but ACCESS EXCLUSIVE (LOW). `DROP DEFAULT` on a NOT NULL column breaks inserts that omit it (MEDIUM when a schema snapshot proves NOT NULL).
+- **`ALTER COLUMN ... ADD GENERATED` / `SET GENERATED` / `DROP IDENTITY`**: catalog-only ACCESS EXCLUSIVE. `ADD GENERATED` requires an existing NOT NULL column, does not rewrite, and starts the new sequence at 1 regardless of existing values.
+- **`DROP ... CASCADE`** (types, domains, extensions, functions, views, indexes, ...): silently drops dependents, including table columns and their data, and locks every affected table ACCESS EXCLUSIVE. Never CASCADE in a migration.
+- **`DROP VIEW` / `MATERIALIZED VIEW` / `SEQUENCE` / `TYPE` / `DOMAIN` / `EXTENSION` / `FUNCTION`**: breaks running clients. Objects created earlier in the same file are not reported.
+- **`ALTER ... SET SCHEMA`** and **`ALTER INDEX` / `VIEW` / `SEQUENCE` / `TYPE` / `FUNCTION` / `TRIGGER` / `POLICY ... RENAME`, `RENAME CONSTRAINT`**: compatibility hazards. Every client that uses the old name or schema breaks when the statement commits. `ALTER INDEX ... RENAME` takes only SHARE UPDATE EXCLUSIVE; renames of functions and types lock the object, not any table.
+- **`ALTER TABLE t REPLICA IDENTITY NOTHING`**: UPDATE and DELETE fail on a table that a publication publishes updates or deletes for. Use the primary key or a unique non-null index.
+- **`CREATE TABLE` without a primary key** (LOW): no replica identity for logical replication, CDC and online repack tools. Not reported for temp, unlogged, partition and `LIKE` tables, or when the same file adds a key afterwards.
 - **`DROP DATABASE`**: irreversible. Move this to a separate ops procedure, never put it in a migration file.
 - **`ALTER TABLE child INHERIT parent`**: catalog-bound inheritance change under ACCESS EXCLUSIVE on child and parent.
 - **`ALTER TABLE child NO INHERIT parent`**: brief ACCESS EXCLUSIVE on child and parent.
