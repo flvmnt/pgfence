@@ -189,7 +189,7 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'drop-cascade': L('DROP ... CASCADE', 'CASCADE silently drops every dependent object, each under an ACCESS EXCLUSIVE lock. Drop dependents explicitly so the migration shows what it removes.'),
   'drop-object': L('DROP VIEW, SEQUENCE, TYPE, FUNCTION or similar', 'Dropping a view, sequence, type, domain, extension or function breaks any application code still using it. Remove all uses first and drop in a later release.'),
   'set-schema': L('ALTER ... SET SCHEMA', 'Moving an object to another schema breaks every query that names it with the old schema. Keep the old path working until callers have moved.'),
-  'rename-object': L('RENAME of an index, view, sequence, type, function, constraint, trigger or policy', 'Renaming breaks code that uses the old name. Index renames take SHARE UPDATE EXCLUSIVE; constraint, trigger and policy renames take ACCESS EXCLUSIVE on the table.'),
+  'rename-object': L('RENAME of an index, view, sequence, type, function, constraint, trigger or policy', 'Renaming breaks code that uses the old name. Index renames take SHARE UPDATE EXCLUSIVE on PG12 and later (ACCESS EXCLUSIVE on the index before that); constraint, trigger and policy renames take ACCESS EXCLUSIVE on the table.'),
 
   // Added in 0.9: replication and table shape
   'replica-identity-nothing': L('REPLICA IDENTITY NOTHING', 'With no replica identity, UPDATE and DELETE fail on a table that is part of a publication. Use the primary key (DEFAULT) or a unique NOT NULL index.'),
