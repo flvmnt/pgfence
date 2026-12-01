@@ -48,8 +48,27 @@ function splitNul(output: string): string[] {
   return output.split('\0').filter((entry) => entry.length > 0);
 }
 
+/** What git knows about the working tree relative to a ref. */
+export interface GitFileState {
+  /** Absolute, symlink-resolved paths that differ from the merge base (or are untracked and not ignored). */
+  changed: Set<string>;
+  /** Absolute, symlink-resolved paths git tracks (index membership). */
+  tracked: Set<string>;
+}
+
 /** Absolute, symlink-resolved paths of files that changed since `ref`. */
 export async function changedFilesSince(ref: string, cwd: string): Promise<Set<string>> {
+  return (await gitFileStateSince(ref, cwd)).changed;
+}
+
+/**
+ * Changed and tracked file sets for `--changed-since`.
+ *
+ * A file is only provably unchanged when it is tracked AND absent from the changed set.
+ * "Not in the changed set" alone also describes ignored files, files outside the
+ * repository and paths that do not exist, none of which git can vouch for.
+ */
+export async function gitFileStateSince(ref: string, cwd: string): Promise<GitFileState> {
   if (ref.trim().length === 0 || ref.startsWith('-')) {
     throw new ChangedSinceError(`--changed-since needs a git ref such as origin/main, got "${ref}"`);
   }
@@ -79,16 +98,25 @@ export async function changedFilesSince(ref: string, cwd: string): Promise<Set<s
 
   const tracked = splitNul(await runGit(['diff', '--name-only', '-z', '--diff-filter=d', base], top));
   const untracked = splitNul(await runGit(['ls-files', '--others', '--exclude-standard', '-z'], top));
+  const trackedNow = splitNul(await runGit(['ls-files', '-z'], top));
 
   const realTop = await realpath(top);
   const changed = new Set<string>();
   for (const relative of [...tracked, ...untracked]) {
     changed.add(path.resolve(realTop, relative));
   }
-  return changed;
+  const trackedSet = new Set<string>();
+  for (const relative of trackedNow) {
+    trackedSet.add(path.resolve(realTop, relative));
+  }
+  return { changed, tracked: trackedSet };
 }
 
 /** Symlink-resolved absolute form of a user-supplied path, for comparing against git's output. */
+export function pathExists(filePath: string, cwd: string): boolean {
+  return existsSync(path.resolve(cwd, filePath));
+}
+
 export async function canonicalPath(filePath: string, cwd: string): Promise<string> {
   const resolved = path.resolve(cwd, filePath);
   return existsSync(resolved) ? realpath(resolved) : resolved;
