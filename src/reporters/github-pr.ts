@@ -75,8 +75,8 @@ export function reportGitHub(results: AnalysisResult[]): string {
 
     // Statement checks
     if (checks.length > 0) {
-      lines.push('| # | Statement | Lock Mode | Blocks | Risk | Message |');
-      lines.push('|---|-----------|-----------|--------|------|---------|');
+      lines.push('| # | Line | Statement | Lock Mode | Blocks | Risk | Message |');
+      lines.push('|---|------|-----------|-----------|--------|------|---------|');
       for (let i = 0; i < checks.length; i++) {
         const c = checks[i];
         const effectiveRisk = c.adjustedRisk ?? c.risk;
@@ -85,7 +85,8 @@ export function reportGitHub(results: AnalysisResult[]): string {
           : `${riskEmoji(effectiveRisk)} ${effectiveRisk}`;
         const preview = renderTableCell(c.statementPreview);
         const msg = renderTableCell(c.message);
-        lines.push(`| ${i + 1} | ${preview} | ${renderTableCell(c.lockMode)} | ${renderTableCell(blocksStr(c))} | ${riskStr} | ${msg} |`);
+        const lineCell = c.location ? String(c.location.startLine) : '-';
+        lines.push(`| ${i + 1} | ${lineCell} | ${preview} | ${renderTableCell(c.lockMode)} | ${renderTableCell(blocksStr(c))} | ${riskStr} | ${msg} |`);
       }
       lines.push('');
 
@@ -139,13 +140,14 @@ export function reportGitHub(results: AnalysisResult[]): string {
     if (result.policyViolations.length > 0) {
       lines.push('**Policy Violations:**');
       lines.push('');
-      lines.push('| Severity | Rule | Message | Suggestion |');
-      lines.push('|----------|------|---------|------------|');
+      lines.push('| Severity | Line | Rule | Message | Suggestion |');
+      lines.push('|----------|------|------|---------|------------|');
       for (const v of result.policyViolations) {
         const sev = v.severity === 'error' ? ':red_circle: error' : ':warning: warning';
         const msg = renderTableCell(v.message);
         const sug = renderTableCell(v.suggestion);
-        lines.push(`| ${sev} | ${renderTableCell(v.ruleId)} | ${msg} | ${sug} |`);
+        const lineCell = v.location ? String(v.location.startLine) : '-';
+        lines.push(`| ${sev} | ${lineCell} | ${renderTableCell(v.ruleId)} | ${msg} | ${sug} |`);
       }
       lines.push('');
     }

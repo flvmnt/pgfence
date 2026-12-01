@@ -20,6 +20,13 @@ export interface ParsedStatement {
   startOffset: number;
   /** Character offset of this statement's end in the original SQL string */
   endOffset: number;
+  /**
+   * Set only when this statement was parsed from one extracted query in isolation
+   * (the per-piece fallback after the joined batch failed to parse). The offsets above
+   * are then relative to that piece, and this is the piece's index in
+   * ExtractionResult.statements.
+   */
+  sourcePieceIndex?: number;
 }
 
 interface LibPgStmt {

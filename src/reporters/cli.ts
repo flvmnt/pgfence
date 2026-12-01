@@ -105,7 +105,10 @@ export function reportCLI(results: AnalysisResult[], config: PgfenceConfig): str
       const notes: string[] = [];
 
       for (const checkGroup of grouped) {
-        const preview = checkGroup[0].statementPreview;
+        const location = checkGroup[0].location;
+        const preview = location
+          ? `${chalk.dim(`L${location.startLine}`)} ${checkGroup[0].statementPreview}`
+          : checkGroup[0].statementPreview;
 
         let lockMode = checkGroup[0].lockMode;
         let effectiveRisk = checkGroup[0].adjustedRisk ?? checkGroup[0].risk;
@@ -203,7 +206,8 @@ export function reportCLI(results: AnalysisResult[], config: PgfenceConfig): str
       lines.push(chalk.bold('  Policy Violations:'));
       for (const v of result.policyViolations) {
         const sc = severityColor(v.severity);
-        lines.push(`  ${sc(v.severity.toUpperCase())} ${v.message}`);
+        const where = v.location ? chalk.dim(` (line ${v.location.startLine})`) : '';
+        lines.push(`  ${sc(v.severity.toUpperCase())} ${v.message}${where}`);
         lines.push(chalk.dim(`    → ${v.suggestion}`));
       }
     }
