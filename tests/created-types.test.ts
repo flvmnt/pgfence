@@ -115,3 +115,54 @@ ALTER TABLE t ADD COLUMN d positive_int;
     expect(unresolved(result.checks.map((c) => c.ruleId))).toBe(false);
   });
 });
+
+describe('created types are schema-aware', () => {
+  it('a type created in one schema does not resolve the same bare name in another', async () => {
+    const [result] = await analyzeFiles([`
+CREATE TYPE app.status AS ENUM ('a', 'b');
+ALTER TABLE billing.invoices ADD COLUMN s billing.status;
+ALTER TABLE t ADD COLUMN s2 status;
+`]);
+    const unresolvedCount = result.checks.filter((c) => c.ruleId === 'add-column-unresolved-custom-type').length;
+    expect(unresolvedCount).toBe(2);
+  });
+
+  it('a qualified creation resolves the same qualified name', async () => {
+    const [result] = await analyzeFiles([`
+CREATE TYPE app.status AS ENUM ('a', 'b');
+ALTER TABLE t ADD COLUMN s app.status;
+`]);
+    expect(unresolved(result.checks.map((c) => c.ruleId))).toBe(false);
+  });
+
+  it('an unqualified creation resolves unqualified and public-qualified references', async () => {
+    const [result] = await analyzeFiles([`
+CREATE TYPE status AS ENUM ('a', 'b');
+ALTER TABLE t ADD COLUMN s status;
+ALTER TABLE t ADD COLUMN s2 public.status;
+`]);
+    expect(unresolved(result.checks.map((c) => c.ruleId))).toBe(false);
+  });
+
+  it('a public-qualified creation resolves an unqualified reference', async () => {
+    const [result] = await analyzeFiles([`
+CREATE TYPE public.status AS ENUM ('a', 'b');
+ALTER TABLE t ADD COLUMN s status;
+`]);
+    expect(unresolved(result.checks.map((c) => c.ruleId))).toBe(false);
+  });
+
+  it('applies across files and in the editor', async () => {
+    const results = await analyzeFiles([
+      "CREATE TYPE app.status AS ENUM ('a', 'b');\n",
+      'ALTER TABLE t ADD COLUMN s billing.status;\n',
+    ]);
+    expect(unresolved(results[1].checks.map((c) => c.ruleId))).toBe(true);
+    const lsp = await analyzeText({
+      content: "CREATE TYPE app.status AS ENUM ('a');\nALTER TABLE t ADD COLUMN s status;\n",
+      filePath: 'migrations/001.sql',
+      config,
+    });
+    expect(unresolved(lsp.checks.map((c) => c.ruleId))).toBe(true);
+  });
+});
