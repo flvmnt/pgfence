@@ -86,16 +86,32 @@ interface DomainConstraintNode {
  * CREATE DOMAIN statements. Domains with constraints are additionally reported
  * as constrained, because adding such a column validates existing rows.
  *
+ * `prior` is what earlier files of the run (and a schema snapshot) already
+ * established; it is only used to resolve the base type of a domain.
+ *
  * Domain rules (fail closed):
+ * - A domain is known-unconstrained only over a builtin base, or over a base
+ *   that is itself known and not constrained, with no constraints of its own.
+ * - A domain over a constrained domain is constrained.
+ * - A domain over an unresolvable non-builtin base is NOT registered as known,
+ *   so a column of that type stays unresolved.
  * - ALTER DOMAIN ... ADD CONSTRAINT / SET NOT NULL constrains the domain
  *   (even one this run did not create). Dropping a constraint never clears it:
  *   another constraint may remain, so the domain stays constrained.
  */
-export function collectCreatedTypes(stmts: ParsedStatement[]): CreatedTypeState {
+export function collectCreatedTypes(
+  stmts: ParsedStatement[],
+  prior?: Partial<CreatedTypeState>,
+): CreatedTypeState {
   const constrainedDomains = new Set<string>();
   const knownTypes = new Set<string>();
+  const isKnown = (parts: string[]): boolean =>
+    knownTypeLookupKeys(parts).some((key) => knownTypes.has(key) || prior?.knownTypes?.has(key));
+  const isConstrained = (parts: string[]): boolean =>
+    constrainedDomainKeys(parts).some((key) => constrainedDomains.has(key) || prior?.constrainedDomains?.has(key));
   for (const stmt of stmts) {
     let parts: string[] = [];
+    let register = true;
     switch (stmt.nodeType) {
       case 'CreateEnumStmt':
       case 'CreateRangeStmt':
@@ -111,13 +127,20 @@ export function collectCreatedTypes(stmts: ParsedStatement[]): CreatedTypeState 
       case 'CreateDomainStmt': {
         const node = stmt.node as {
           domainname?: unknown;
+          typeName?: TypeNameLike;
           constraints?: DomainConstraintNode[];
         };
         parts = stringParts(node.domainname);
+        const base = typeNameParts(node.typeName);
         const ownConstraint = (node.constraints ?? []).some((constraint) => constraint.Constraint?.contype != null);
-        if (ownConstraint) {
+        const baseBuiltin = isBuiltinTypeParts(base);
+        const baseConstrained = !baseBuiltin && isConstrained(base);
+        if (ownConstraint || baseConstrained) {
           for (const key of constrainedDomainKeys(parts)) constrainedDomains.add(key);
         }
+        // Over an unresolvable non-builtin base nothing proves the domain is
+        // unconstrained, so it must not count as a resolved type.
+        if (!baseBuiltin && !baseConstrained && !isKnown(base)) register = ownConstraint;
         break;
       }
       case 'AlterDomainStmt': {
@@ -130,7 +153,7 @@ export function collectCreatedTypes(stmts: ParsedStatement[]): CreatedTypeState 
       default:
         break;
     }
-    for (const key of createdTypeKeys(parts)) knownTypes.add(key);
+    if (register) for (const key of createdTypeKeys(parts)) knownTypes.add(key);
   }
   return { constrainedDomains, knownTypes };
 }

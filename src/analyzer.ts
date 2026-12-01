@@ -238,7 +238,13 @@ export async function analyze(
     );
     // Types and domains created by this migration (or an earlier file of the same
     // batch) are resolvable: an enum/composite/range is never a constrained domain.
-    const fileTypes = collectCreatedTypes(stmts);
+    const fileTypes = collectCreatedTypes(stmts, {
+      knownTypes: new Set<string>([...crossFileKnownTypes, ...(snapshotDomainInfo?.knownCustomTypes ?? [])]),
+      constrainedDomains: new Set<string>([
+        ...crossFileConstrainedDomains,
+        ...(snapshotDomainInfo?.constrainedDomains ?? []),
+      ]),
+    });
     for (const domain of fileTypes.constrainedDomains) crossFileConstrainedDomains.add(domain);
     for (const type of fileTypes.knownTypes) crossFileKnownTypes.add(type);
     const constrainedDomains = new Set<string>(crossFileConstrainedDomains);

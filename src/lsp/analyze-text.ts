@@ -234,19 +234,24 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   const writtenTables = new Set<string>();
   const createdObjects = new Set<string>();
   const keyAddedAt = lastKeyAddedAt(stmts);
-  const createdTypes = collectCreatedTypes(stmts);
-  const constrainedDomains = new Set<string>(createdTypes.constrainedDomains);
-  const knownCustomTypes = new Set<string>(createdTypes.knownTypes);
+  const snapshotConstrained = new Set<string>();
+  const snapshotKnown = new Set<string>();
   for (const domain of schemaLookup?.getDomains() ?? []) {
     const exact = `${domain.schemaName}.${domain.domainName}`.toLowerCase();
     const bare = domain.domainName.toLowerCase();
-    knownCustomTypes.add(exact);
-    knownCustomTypes.add(bare);
+    snapshotKnown.add(exact);
+    snapshotKnown.add(bare);
     if (domain.hasConstraint) {
-      constrainedDomains.add(exact);
-      constrainedDomains.add(bare);
+      snapshotConstrained.add(exact);
+      snapshotConstrained.add(bare);
     }
   }
+  const createdTypes = collectCreatedTypes(stmts, {
+    knownTypes: snapshotKnown,
+    constrainedDomains: snapshotConstrained,
+  });
+  const constrainedDomains = new Set<string>([...createdTypes.constrainedDomains, ...snapshotConstrained]);
+  const knownCustomTypes = new Set<string>([...createdTypes.knownTypes, ...snapshotKnown]);
   const ruleConfig: PgfenceConfig = (constrainedDomains.size > 0 || knownCustomTypes.size > 0)
     ? { ...config, constrainedDomains, knownCustomTypes }
     : config;

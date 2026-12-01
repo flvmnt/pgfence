@@ -222,4 +222,42 @@ ALTER TABLE t ADD COLUMN c d2;
     });
     expect(rulesOf(lsp)).toContain('add-column-constrained-domain');
   });
+
+  it('a domain over a constrained domain is constrained', async () => {
+    const [result] = await analyzeFiles([`
+CREATE DOMAIN base_dom AS integer CHECK (VALUE > 0);
+CREATE DOMAIN child_dom AS base_dom;
+ALTER TABLE t ADD COLUMN c child_dom;
+`]);
+    expect(rulesOf(result)).toContain('add-column-constrained-domain');
+  });
+
+  it('a domain over an unknown non-builtin base stays unresolved', async () => {
+    const [result] = await analyzeFiles([`
+CREATE DOMAIN child_dom AS some_other_domain;
+ALTER TABLE t ADD COLUMN c child_dom;
+`]);
+    expect(unresolved(rulesOf(result))).toBe(true);
+  });
+
+  it('a domain over a known unconstrained domain or enum resolves', async () => {
+    const [result] = await analyzeFiles([`
+CREATE DOMAIN base_dom AS integer;
+CREATE TYPE mood AS ENUM ('a');
+CREATE DOMAIN child_dom AS base_dom;
+CREATE DOMAIN mood_dom AS mood;
+ALTER TABLE t ADD COLUMN c child_dom;
+ALTER TABLE t ADD COLUMN m mood_dom;
+`]);
+    expect(unresolved(rulesOf(result))).toBe(false);
+    expect(rulesOf(result)).not.toContain('add-column-constrained-domain');
+  });
+
+  it('a domain over a constrained domain from an earlier file is constrained', async () => {
+    const results = await analyzeFiles([
+      'CREATE DOMAIN base_dom AS integer CHECK (VALUE > 0);\n',
+      'CREATE DOMAIN child_dom AS base_dom;\nALTER TABLE t ADD COLUMN c child_dom;\n',
+    ]);
+    expect(rulesOf(results[1])).toContain('add-column-constrained-domain');
+  });
 });
