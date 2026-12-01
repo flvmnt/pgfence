@@ -19,6 +19,7 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult, PgfenceConfig } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { concurrentIndexRetryNote } from './create-index.js';
 
 interface TypeName {
   names: Array<{ String: { sval: string } }>;
@@ -176,9 +177,10 @@ export function checkAddColumn(
           description: 'Add the column first, then add the foreign key as NOT VALID and validate separately',
           steps: [
             `ALTER TABLE ${safeTableName} ADD COLUMN IF NOT EXISTS ${safeColumnName} ${safeTypeName};`,
-            `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${quoteIdentifier(`idx_${sanitizeIdentifierFragment(tableName ?? 'tbl')}_${sanitizeIdentifierFragment(columnList)}`)} ON ${safeTableName} (${safeColumnList});`,
+            `CREATE INDEX CONCURRENTLY ${quoteIdentifier(`idx_${sanitizeIdentifierFragment(tableName ?? 'tbl')}_${sanitizeIdentifierFragment(columnList)}`)} ON ${safeTableName} (${safeColumnList});`,
             `ALTER TABLE ${safeTableName} ADD CONSTRAINT ${safeConstraintName} FOREIGN KEY (${safeColumnList}) REFERENCES ${refTable}(${safeReferencedList}) NOT VALID;`,
             `ALTER TABLE ${safeTableName} VALIDATE CONSTRAINT ${safeConstraintName};`,
+            concurrentIndexRetryNote(quoteIdentifier(`idx_${sanitizeIdentifierFragment(tableName ?? 'tbl')}_${sanitizeIdentifierFragment(columnList)}`)),
           ],
         },
       });
@@ -235,8 +237,9 @@ export function checkAddColumn(
           steps: [
             `ALTER TABLE ${safeTableName} ADD COLUMN IF NOT EXISTS ${safeColumnName} ${getTypeName(colDef.typeName) || '<type>'};`,
             ...(isPrimary ? [`-- Backfill unique non-null values out-of-band in batches, then enforce NOT NULL via CHECK ... NOT VALID + VALIDATE.`] : []),
-            `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ${indexName} ON ${safeTableName} (${safeColumnName});`,
+            `CREATE UNIQUE INDEX CONCURRENTLY ${indexName} ON ${safeTableName} (${safeColumnName});`,
             `ALTER TABLE ${safeTableName} ADD CONSTRAINT ${constraintName} ${kind} USING INDEX ${indexName};`,
+            concurrentIndexRetryNote(indexName),
           ],
         },
       });

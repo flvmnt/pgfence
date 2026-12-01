@@ -14,11 +14,15 @@
  *
  * Statement-level:
  * - create-index-not-concurrent: safeRewrite.steps[0] is produced by a textual
- *   regex substitution on the ORIGINAL statement text (insert CONCURRENTLY, and
- *   IF NOT EXISTS when safe to do so) - every other clause (columns, USING
- *   method, WHERE, INCLUDE, ...) is preserved verbatim, so there is nothing to
- *   reconstruct and nothing to lose. See the guard below for the one edge case
- *   (unnamed index) that needed a matching fix in the rule itself.
+ *   regex substitution on the ORIGINAL statement text (insert CONCURRENTLY) -
+ *   every other clause (columns, USING method, WHERE, INCLUDE, ...) is
+ *   preserved verbatim, so there is nothing to reconstruct and nothing to lose.
+ *   The fix NEVER adds IF NOT EXISTS (and strips one the author wrote): with
+ *   CONCURRENTLY it would silently skip an INVALID index left by a failed
+ *   build (index.c index_create checks the name only), see
+ *   create-index-concurrent-if-not-exists. The rule does not emit this finding
+ *   for a table known to be partitioned (CONCURRENTLY is rejected there, see
+ *   create-index-partitioned-parent), so the fix cannot be produced for one.
  * - drop-index-not-concurrent: same shape as create-index-not-concurrent - a
  *   textual regex substitution on the ORIGINAL statement text, preserving the
  *   target's exact quoting and schema qualification instead of reconstructing
@@ -112,7 +116,16 @@ function buildCreateIndexFix(stmt: ParsedStatement, check: CheckResult): Tier1Ou
   if (stmt.nodeType !== 'IndexStmt' || !check.safeRewrite) {
     return { status: 'skipped', reason: 'internal: expected an IndexStmt with a safe rewrite' };
   }
-  return { status: 'fixed', replacement: check.safeRewrite.steps[0] };
+  const node = stmt.node as { if_not_exists?: boolean };
+  return {
+    status: 'fixed',
+    replacement: check.safeRewrite.steps[0],
+    caveat: node.if_not_exists === true
+      ? 'IF NOT EXISTS was removed: combined with CONCURRENTLY it silently skips an INVALID index left by a failed ' +
+        'earlier build. To make a retry safe, run DROP INDEX CONCURRENTLY IF EXISTS <index> before this statement.'
+      : 'If this table is partitioned, CONCURRENTLY is not supported on the parent: Postgres will reject the ' +
+        'statement. Build the index ON ONLY the parent, then CONCURRENTLY per partition and ATTACH PARTITION.',
+  };
 }
 
 function buildDropIndexFix(stmt: ParsedStatement, check: CheckResult): Tier1Outcome {

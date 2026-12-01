@@ -12,6 +12,7 @@ import { applyRules, filterByRulesConfig, adjustRisk, detectFormat, RISK_ORDER }
 import { checkPolicies } from '../rules/policy.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from '../table-ref.js';
 import { loadSnapshot, loadSnapshotFile } from '../schema-snapshot.js';
+import { createAnalysisContext, recordStatement } from '../analysis-context.js';
 import { loadPlugins, runPluginPolicies, runPluginRules } from '../plugins.js';
 import { RiskLevel } from '../types.js';
 import type {
@@ -221,6 +222,8 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
     ? await loadPlugins(config.plugins)
     : { rules: [], policies: [] };
 
+  const analysisContext = createAnalysisContext();
+
   // Track tables created in this migration
   const createdTables = new Set<string>();
   const writtenTables = new Set<string>();
@@ -274,7 +277,8 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
       continue;
     }
 
-    const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup);
+    const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup, analysisContext);
+    recordStatement(analysisContext, stmt);
     if (plugins.rules.length > 0) {
       builtInChecks.push(...runPluginRules(plugins.rules, stmt, ruleConfig, result.extractionWarnings, filePath));
     }
