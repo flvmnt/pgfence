@@ -130,6 +130,12 @@ Version-sensitive behavior:
 - `REINDEX CONCURRENTLY` available on PG 12+
 - `RENAME COLUMN` is instant on PG 14+
 - `DETACH PARTITION CONCURRENTLY` available on PG 14+
+- `ADD COLUMN ... GENERATED ALWAYS AS (...) VIRTUAL` (PG 18, and the default generated-column kind there) never rewrites the table; `STORED` always does
+- `ADD CONSTRAINT ... NOT NULL ... NOT VALID`, `NOT ENFORCED` constraints and `ALTER CONSTRAINT ... [NOT] ENFORCED` are PG 18 syntax
+
+### SQL parser
+
+pgfence parses SQL with [libpg-query](https://github.com/pganalyze/libpg-query-node) 18, which embeds the PostgreSQL 18 grammar. Migrations written for older servers parse as before. Syntax that is newer than PostgreSQL 18 (for example the PG19 `REPACK` command) is reported as unanalyzable rather than skipped silently, and `--min-pg-version` controls which lock and rewrite behaviors are assumed, not which syntax is accepted.
 
 ## Known Limitations
 
@@ -356,7 +362,8 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 1 | `ADD COLUMN ... NOT NULL` (no DEFAULT) | ACCESS EXCLUSIVE | HIGH | Add nullable, backfill, SET NOT NULL |
 | 2 | `ADD COLUMN ... DEFAULT <volatile>` | ACCESS EXCLUSIVE | HIGH | Add without default, backfill in batches |
 | 3 | `ADD COLUMN ... DEFAULT <constant or stable expression>` | ACCESS EXCLUSIVE (instant) | LOW | Safe on PG11+ (metadata-only) |
-| 4 | `ADD COLUMN ... GENERATED STORED` | ACCESS EXCLUSIVE | HIGH | Add regular column + trigger + backfill |
+| 4 | `ADD COLUMN ... GENERATED STORED` | ACCESS EXCLUSIVE | HIGH | Add regular column + trigger + backfill (on PG18+, a `VIRTUAL` column needs no rewrite) |
+| | `ADD COLUMN ... GENERATED ... VIRTUAL` (PG18, also the default kind) | ACCESS EXCLUSIVE (instant) | none | Metadata-only, no table rewrite |
 | 5 | `CREATE INDEX` (non-concurrent) | SHARE | MEDIUM | `CREATE INDEX CONCURRENTLY` |
 | 6 | `DROP INDEX` (non-concurrent) | ACCESS EXCLUSIVE | MEDIUM | `DROP INDEX CONCURRENTLY` |
 | 7 | `ALTER COLUMN TYPE` (text/varchar widening, schema verified) | ACCESS EXCLUSIVE | LOW | Metadata-only, no table rewrite |
@@ -365,6 +372,11 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 8 | `ALTER COLUMN SET NOT NULL` | ACCESS EXCLUSIVE | MEDIUM | CHECK constraint NOT VALID + validate |
 | 9 | `ADD CONSTRAINT ... FOREIGN KEY` | SHARE ROW EXCLUSIVE | HIGH | NOT VALID + VALIDATE CONSTRAINT |
 | 10 | `ADD CONSTRAINT ... CHECK` | ACCESS EXCLUSIVE | MEDIUM | NOT VALID + VALIDATE CONSTRAINT |
+| | `ADD CONSTRAINT ... CHECK / FOREIGN KEY ... NOT ENFORCED` (PG18) | ACCESS EXCLUSIVE (brief) / SHARE ROW EXCLUSIVE | LOW | No scan; rows are not checked until enforced |
+| | `ADD CONSTRAINT ... NOT NULL col` (PG18) | ACCESS EXCLUSIVE | MEDIUM | `NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
+| | `ADD CONSTRAINT ... NOT NULL col NOT VALID` (PG18) | ACCESS EXCLUSIVE (brief) | LOW | Validate later with `VALIDATE CONSTRAINT` |
+| | `ALTER CONSTRAINT ... ENFORCED` (PG18) | ACCESS EXCLUSIVE (+ SHARE ROW EXCLUSIVE on the referenced table), scans every row | HIGH | Drop and re-add as `NOT VALID`, then `VALIDATE CONSTRAINT` |
+| | `ALTER CONSTRAINT ... NOT ENFORCED / [NOT] DEFERRABLE / [NO] INHERIT` | ACCESS EXCLUSIVE (brief) | LOW | Metadata-only; use `lock_timeout` |
 | 11 | `ADD CONSTRAINT ... UNIQUE` | ACCESS EXCLUSIVE | HIGH | CONCURRENTLY unique index + USING INDEX |
 | | `ADD CONSTRAINT ... UNIQUE USING INDEX` | ACCESS EXCLUSIVE | LOW | Brief metadata operation, attaches pre-built index |
 | 12 | `ADD CONSTRAINT ... EXCLUDE` | ACCESS EXCLUSIVE | HIGH | No concurrent alternative; use lock_timeout |
