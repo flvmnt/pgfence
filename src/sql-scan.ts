@@ -193,8 +193,9 @@ export function findStatementExtent(
 /**
  * Canonical form of a statement for fingerprinting: comments removed, every run of
  * whitespace collapsed to a single space, no leading or trailing whitespace, no
- * terminating semicolon. String literals and quoted identifiers are preserved verbatim,
- * so reformatting or re-commenting a statement does not change it but editing it does.
+ * terminating semicolon, keywords and unquoted identifiers lower-cased. String literals and
+ * quoted identifiers are preserved verbatim, so reformatting, re-casing or re-commenting a
+ * statement does not change it but editing it does.
  */
 export function normalizeStatementText(sql: string): string {
   const extent = findStatementExtent(sql);
@@ -210,7 +211,10 @@ export function normalizeStatementText(sql: string): string {
       out += ' ';
       pendingSpace = false;
     }
-    out += sql.slice(segment.start, segment.end);
+    const text = sql.slice(segment.start, segment.end);
+    // Keywords and unquoted identifiers are case-insensitive in Postgres, so recasing them
+    // must not change a finding's identity. Quoted text is kept exactly as written.
+    out += segment.kind === 'code' ? text.toLowerCase() : text;
   }
   return out;
 }

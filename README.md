@@ -448,6 +448,7 @@ pgfence analyze --ci --baseline pgfence-baseline.json migrations/*.sql
 You can also set `baseline = "pgfence-baseline.json"` in the config file.
 
 - A finding is identified by its rule ID, the file path, the normalized statement text (comments and whitespace removed, case-insensitive outside quotes) and its occurrence number within the file. Inserting lines above a statement, reformatting it or editing comments does not change its identity, so the baseline does not churn. Editing the statement itself, moving it to another file, or adding a second identical copy makes it a new finding.
+- Each baseline entry's `fingerprint` is the same value that `--output json`, SARIF and GitLab report as the finding's `fingerprint`, so an entry can be matched to a report line directly. (The path is hashed relative to the directory the baseline file sits in, which is the directory you run pgfence from in the usual setup.) The baseline file format is versioned: a file written by an older pre-release build is rejected with a message telling you to regenerate it.
 - File paths in the baseline are relative to the baseline file, so it works from any working directory and on any OS. The file has no timestamps and is sorted, so diffs are clean.
 - Findings in the baseline are suppressed and counted. Findings that are not in it are reported as usual.
 - Baseline entries that no longer match anything (the statement was fixed or changed) are listed so you can regenerate the file. Only entries for files analyzed in this run are considered, so a partial run does not call the rest stale.
@@ -717,7 +718,7 @@ pgfence:
 JSON, SARIF, and GitLab output share the same finding identity:
 
 - **Location**: each statement finding carries the 1-based line and column of the statement in the original migration file. For TypeORM, Knex, Kysely, and Sequelize migrations that is the position inside the query string (exact for plain string and template literals, otherwise the query call). JSON exposes it as `location`, SARIF as `region`, GitLab as `lines.begin` and `lines.end`.
-- **Fingerprint**: a SHA-256 hash of the rule id, the file path, the normalized statement text (comments and whitespace removed), and an occurrence index. It does not include the line number, so adding lines above a finding does not turn it into a "new" finding. JSON `fingerprint`, SARIF `partialFingerprints["pgfence/v1"]`, and GitLab `fingerprint` carry the same value.
+- **Fingerprint**: a SHA-256 hash of the rule id, the file path, the normalized statement text (comments and whitespace removed, keywords and unquoted identifiers lower-cased), and an occurrence index. It does not include the line number, so adding lines above a finding does not turn it into a "new" finding. JSON `fingerprint`, SARIF `partialFingerprints["pgfence/v1"]`, and GitLab `fingerprint` carry the same value, and so do baseline entries.
 - **Rule links**: JSON findings carry `docsUrl`, and SARIF rules carry `helpUri`, a title, a full description, a default level, and tags.
 
 The JSON `version` field is `1.2`. Changes since `1.1` are additive: `fingerprint`, `docsUrl`, `location`, and, on policy violations, `statement`.
