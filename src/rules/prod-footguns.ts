@@ -1,5 +1,5 @@
 /**
- * Rule: Production footguns no other linter catches today.
+ * Rule: Production footguns (several are also flagged by other linters; see README).
  *
  * - CLUSTER: rewrites entire table holding ACCESS EXCLUSIVE; same blast radius as VACUUM FULL.
  * - ALTER TABLE ... REPLICA IDENTITY FULL: 10-100x amplifies logical-replication WAL volume.

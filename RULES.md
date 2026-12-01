@@ -95,15 +95,40 @@ scan happens with SHARE UPDATE EXCLUSIVE (does not block writes).
 Always:
 
 ```sql
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_name ON t (col);
+CREATE INDEX CONCURRENTLY idx_name ON t (col);
 ```
+
+Do not add `IF NOT EXISTS` to a `CONCURRENTLY` build. A failed concurrent build
+leaves an INVALID index behind under the same name, and Postgres only checks that
+the name exists (`index_create` in `index.c`), so `CREATE INDEX CONCURRENTLY IF
+NOT EXISTS` is skipped with a NOTICE and the migration "succeeds" with no usable
+index (`create-index-concurrent-if-not-exists`). To make a migration safe to
+retry, drop the leftover first:
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS idx_name;   -- no-op unless a failed build left it
+CREATE INDEX CONCURRENTLY idx_name ON t (col);
+```
+
+(The drop also removes a valid index of that name, which the create rebuilds. To
+inspect first: `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;`.)
+
+On a partitioned table `CREATE INDEX CONCURRENTLY` on the parent is rejected, and a
+plain `CREATE INDEX` on the parent builds on every partition under SHARE
+(`create-index-partitioned-parent`). Use `CREATE INDEX ... ON ONLY parent`
+(catalog-only), `CREATE INDEX CONCURRENTLY` on each partition, then
+`ALTER INDEX parent_idx ATTACH PARTITION part_idx`.
 
 Note: `CREATE INDEX CONCURRENTLY` cannot run inside a transaction. Migration tools
 that wrap every migration in `BEGIN/COMMIT` need an opt-out for these statements.
 
-### Production footguns no other linter catches
+### Production footguns
 
-Most Postgres migration linters miss these, but pgfence flags them:
+pgfence flags these. Some are also flagged by other linters (`CLUSTER`: pgrubic US025 and
+Squawk `prefer-repack`; `CREATE TYPE AS ENUM`: Eugene W13 and pgrubic GN006; table inheritance:
+pgrubic GN001). To our knowledge the RLS, `CREATE POLICY` and `REPLICA IDENTITY FULL` checks are
+not on by default elsewhere (Squawk ships its equivalents as opt-in rules). Check each tool's
+current rule list before relying on this.
 
 - **`CLUSTER table USING idx`**: full table rewrite under ACCESS EXCLUSIVE. Use `pg_repack` instead.
 - **`ALTER TABLE t REPLICA IDENTITY FULL`**: every UPDATE/DELETE now writes the full old row image to WAL. 10x to 100x amplification. Saturates Debezium / pglogical. Use the primary key (default) or a unique non-null index instead.
@@ -120,6 +145,7 @@ Most Postgres migration linters miss these, but pgfence flags them:
 
 - `ALTER TYPE ... ADD VALUE` on PG12+: instant; EXCLUSIVE lock on the type object only (not the table). Safe.
 - `ALTER TYPE ... ADD VALUE` on PG<12: ACCESS EXCLUSIVE on the type object and inside-transaction restrictions. Migrate to PG12+ before using.
+- `ALTER TYPE ... RENAME VALUE 'old' TO 'new'`: metadata-only (EXCLUSIVE lock on the type object, no table rewrite, stored values are unaffected). The hazard is compatibility: queries, defaults, constraints, functions and application code that still use the old label break on commit. Ship code that accepts both labels first.
 - `ALTER TYPE ... DROP VALUE`: does not exist in Postgres. Plan accordingly.
 
 ### Partitioning
@@ -168,9 +194,14 @@ END $$;
 -- Migration 3: validated NOT NULL
 ALTER TABLE t ADD CONSTRAINT t_col_nn CHECK (col IS NOT NULL) NOT VALID;
 ALTER TABLE t VALIDATE CONSTRAINT t_col_nn;
-ALTER TABLE t ALTER COLUMN col SET NOT NULL;
+ALTER TABLE t ALTER COLUMN col SET NOT NULL;   -- PG12+: scan skipped because the CHECK is validated
 ALTER TABLE t DROP CONSTRAINT t_col_nn;
 ```
+
+pgfence reports `SET NOT NULL` as LOW (not MEDIUM) when a validated
+`CHECK (col IS NOT NULL)` added earlier in the same run proves it. A CHECK that is
+still `NOT VALID`, or that is dropped in the same `ALTER TABLE` statement, does not
+count, and `--min-pg-version` below 12 keeps the MEDIUM finding.
 
 ### Add a foreign key
 
@@ -183,7 +214,7 @@ ALTER TABLE child VALIDATE CONSTRAINT fk_child_parent;
 ### Add a unique constraint
 
 ```sql
-CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS uq_t_col ON t (col);
+CREATE UNIQUE INDEX CONCURRENTLY uq_t_col ON t (col);   -- retry after a failed build: DROP INDEX CONCURRENTLY IF EXISTS uq_t_col; first
 ALTER TABLE t ADD CONSTRAINT uq_t_col UNIQUE USING INDEX uq_t_col;
 ```
 
@@ -202,10 +233,12 @@ ALTER TABLE t ADD CONSTRAINT uq_t_col UNIQUE USING INDEX uq_t_col;
 ### Create an index
 
 ```sql
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_t_col ON t (col);
+CREATE INDEX CONCURRENTLY idx_t_col ON t (col);
 ```
 
-Run outside any transaction wrapper.
+Run outside any transaction wrapper. To make it retry-safe, precede it with
+`DROP INDEX CONCURRENTLY IF EXISTS idx_t_col;` (never use `IF NOT EXISTS` with
+`CONCURRENTLY`, see Indexes above).
 
 ## Tools
 

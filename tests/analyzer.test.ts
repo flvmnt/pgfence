@@ -2520,7 +2520,7 @@ COMMIT;
   });
 });
 
-describe('production footguns no other linter catches', () => {
+describe('production footguns', () => {
   it('should flag CLUSTER as HIGH with ACCESS EXCLUSIVE', async () => {
     const results = await analyze([fixture('prod-footguns.sql')], defaultConfig);
     const check = results[0].checks.find((c) => c.ruleId === 'cluster');
