@@ -1665,27 +1665,36 @@ VACUUM FULL jobs, logs;`;
     expect(tooLong).toBeDefined();
   });
 
-  // --- Gap 8: Cross-file migration state ---
+  // --- Cross-file migration state ---
+  // New-table suppression is per file: each migration is applied at a different time to a
+  // database where earlier migrations already ran, so a table created in an earlier file is
+  // not "new" for a later file. Suppressing across files hid real index/constraint hazards.
 
-  it('should suppress warnings for tables created in earlier migration files', async () => {
+  it('does NOT suppress warnings for tables created in earlier migration files of the batch', async () => {
     const results = await analyze([
       fixture('cross-file-001-create.sql'),
       fixture('cross-file-002-alter.sql'),
     ], defaultConfig);
     expect(results).toHaveLength(2);
-    // Second file operates on new_users which was created in file 1
-    const file2Checks = results[1].checks.filter(
-      (c) => c.tableName === 'new_users' && !c.appliesToNewTables,
-    );
-    expect(file2Checks).toHaveLength(0);
+    const idx = results[1].checks.find((c) => c.ruleId === 'create-index-not-concurrent');
+    expect(idx).toBeDefined();
+    expect(idx?.tableName).toBe('new_users');
   });
 
-  it('should NOT suppress warnings when files are analyzed individually', async () => {
-    const results = await analyze([fixture('cross-file-002-alter.sql')], defaultConfig);
-    const checks = results[0].checks.filter(
-      (c) => c.tableName === 'new_users' && !c.appliesToNewTables,
-    );
-    expect(checks.length).toBeGreaterThan(0);
+  it('reports the same findings for a file whether analyzed alone or after the file that created the table', async () => {
+    const alone = await analyze([fixture('cross-file-002-alter.sql')], defaultConfig);
+    const batch = await analyze([
+      fixture('cross-file-001-create.sql'),
+      fixture('cross-file-002-alter.sql'),
+    ], defaultConfig);
+    expect(batch[1].checks.map((c) => c.ruleId)).toEqual(alone[0].checks.map((c) => c.ruleId));
+  });
+
+  it('still suppresses warnings for a table created earlier in the SAME file', async () => {
+    await withTempSqlFile('samefile', 'CREATE TABLE fresh (id bigint, v text);\nCREATE INDEX idx_fresh_v ON fresh (v);\n', async (file) => {
+      const results = await analyze([file], defaultConfig);
+      expect(results[0].checks.find((c) => c.ruleId === 'create-index-not-concurrent')).toBeUndefined();
+    });
   });
 
   // --- Gap 9: Per-rule enable/disable config ---

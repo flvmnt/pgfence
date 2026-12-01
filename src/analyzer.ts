@@ -184,11 +184,6 @@ export async function analyze(
 
   const results: AnalysisResult[] = [];
 
-  // Gap 8: Cross-file migration state - track tables created across files
-  // so that operations on newly-created tables in later files are suppressed.
-  const crossFileCreatedTables = new Set<string>();
-  const crossFileWrittenTables = new Set<string>();
-
   for (const filePath of filePaths) {
     // A file that cannot be READ is a hard error (the caller passed a bad path)
     // and intentionally rejects. A SOURCE parse error inside an ORM extractor is
@@ -209,9 +204,11 @@ export async function analyze(
     // Track tables created in this migration for visibility logic (Eugene's pattern).
     // Operations on newly-created tables don't need safety warnings since
     // the table has no existing data or concurrent readers.
-    // Gap 8: merge cross-file created tables from earlier files in the batch.
-    const createdTables = new Set<string>(crossFileCreatedTables);
-    const writtenTables = new Set<string>(crossFileWrittenTables);
+    // Deliberately per-file: in CI each migration file is applied at a different time to
+    // a database where earlier migrations have already run and the table holds data, so a
+    // table created in an EARLIER file of the batch is NOT new when a later file touches it.
+    const createdTables = new Set<string>();
+    const writtenTables = new Set<string>();
 
     // Apply statement-level rules (respecting inline ignore directives + visibility logic)
     const checks: CheckResult[] = [];
@@ -221,13 +218,11 @@ export async function analyze(
       if (stmt.nodeType === 'CreateStmt') {
         for (const key of visibilityKeys) {
           createdTables.add(key);
-          crossFileCreatedTables.add(key);
         }
       }
       if (isDataModifyingStatement(stmt)) {
         for (const key of visibilityKeys) {
           writtenTables.add(key);
-          crossFileWrittenTables.add(key);
         }
       }
 
