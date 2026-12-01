@@ -387,7 +387,7 @@ Valid values are `off`, `safe`, `low`, `medium`, `high` and `critical`.
 exclude = ["migrations/legacy/", "**/generated/**", "seed.sql"]
 ```
 
-`*` matches within one path segment, `**` across directories, `?` one character, `[abc]` a class, `{a,b}` alternation. A pattern with no `/` matches at any depth, and a trailing `/` (or naming a directory) excludes everything below it. Excluded files are listed in the report. If every file you passed is excluded, pgfence says so and exits 0: that is a deliberate, visible outcome, unlike a run that reads files and finds no SQL, which still fails.
+`*` matches within one path segment, `**` across directories, `?` one character, `[abc]` a class, `{a,b}` alternation. A pattern with no `/` matches at any depth, and a trailing `/` (or naming a directory) excludes everything below it. Patterns are matched in linear time (no pattern can stall a run), and a pattern longer than 512 characters or with braces that expand to more than 64 alternatives is rejected as a config error. Excluded files are listed in the report. If every file you passed is excluded, pgfence says so and exits 0: that is a deliberate, visible outcome, unlike a run that reads files and finds no SQL, which still fails.
 
 ### Suppressing warnings
 
