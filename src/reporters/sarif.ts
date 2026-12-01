@@ -4,9 +4,11 @@
  * Upload the output with actions/upload-sarif in your CI workflow to get
  * pgfence findings as inline annotations on pull requests.
  *
- * Every result carries a region (line and column in the original migration file,
- * when known), a `pgfence/v1` partial fingerprint that survives unrelated line moves,
- * and a rule entry with a title, full description, default level, tags and help URI.
+ * Statement results carry a region (line and column in the original migration file,
+ * when known). File-level results, such as policy violations about the whole file, have
+ * an artifact location but no region. Every result carries a `pgfence/v1` partial
+ * fingerprint that survives unrelated line moves, and a rule entry with a title, full
+ * description, default level, tags and help URI.
  *
  * See: https://docs.github.com/en/code-security/code-scanning/integrating-with-code-scanning/sarif-support-for-code-scanning
  */

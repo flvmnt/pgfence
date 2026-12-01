@@ -723,7 +723,7 @@ JSON, SARIF, and GitLab output share the same finding identity:
 - **Fingerprint**: a SHA-256 hash of the rule id, the file path, the normalized statement text (comments and whitespace removed, keywords and unquoted identifiers lower-cased), and an occurrence index. It does not include the line number, so adding lines above a finding does not turn it into a "new" finding. JSON `fingerprint`, SARIF `partialFingerprints["pgfence/v1"]`, and GitLab `fingerprint` carry the same value, and so do baseline entries.
 - **Rule links**: JSON findings carry `docsUrl`, and SARIF rules carry `helpUri`, a title, a full description, a default level, and tags.
 
-The JSON `version` field is `1.2`. Changes since `1.1` are additive: `fingerprint`, `docsUrl`, `location`, and, on policy violations, `statement`.
+The JSON `version` field is `1.2`. Changes since `1.1` are additive: `fingerprint`, `docsUrl`, `location`, and, on policy violations, `statement`; the top-level `governance` object (present only when something was suppressed, excluded, skipped by `--changed-since` or overridden by the `rules` table; `trace` adds `notApplied` for config keys it does not apply); and `results[].suppressed`, the findings hidden by an inline ignore, a file-level ignore or a baseline.
 
 ## Trace Mode (Verified Analysis)
 
