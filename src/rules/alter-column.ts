@@ -28,6 +28,7 @@
  * - varchar(N) -> text or varchar without length, only when the current column is already text-family
  * - varchar(N) -> varchar(M) where M > N, only when the current length is known
  * - numeric(P,S) -> numeric(P2,S) where P2 > P, only when the current precision is known
+ * - any USING clause other than a bare reference to the same column forces a rewrite
  *
  * When source schema is unavailable, we default to HIGH risk rather than
  * understating the chance of a table rewrite.
@@ -47,6 +48,11 @@ interface TypeNameNode {
   typmods?: Array<{ A_Const?: { ival?: { ival: number } } }>;
 }
 
+interface UsingExprNode {
+  ColumnRef?: { fields?: Array<{ String?: { sval: string } }> };
+  TypeCast?: { arg?: UsingExprNode; typeName?: TypeNameNode };
+}
+
 interface AlterTableCmd {
   AlterTableCmd: {
     subtype: string;
@@ -56,6 +62,8 @@ interface AlterTableCmd {
     def?: {
       ColumnDef?: {
         typeName?: TypeNameNode;
+        /** The USING expression of ALTER COLUMN ... TYPE ... USING expr. */
+        raw_default?: UsingExprNode;
       };
     };
   };
@@ -64,6 +72,8 @@ interface AlterTableCmd {
 interface TargetType {
   name: string;
   modifier: number | null;
+  /** Second type modifier (numeric scale); null when absent. */
+  modifier2: number | null;
 }
 
 /**
@@ -85,8 +95,51 @@ function extractTargetType(def: AlterTableCmd['AlterTableCmd']['def']): TargetTy
 
   const typmods = typeName.typmods ?? [];
   const firstMod = typmods[0]?.A_Const?.ival?.ival ?? null;
+  const secondMod = typmods[1]?.A_Const?.ival?.ival ?? null;
 
-  return { name, modifier: firstMod };
+  return { name, modifier: firstMod, modifier2: secondMod };
+}
+
+/**
+ * Does the USING clause of ALTER COLUMN TYPE change the column contents?
+ *
+ * ALTER TABLE docs: a rewrite is skipped only "if the USING clause does not
+ * change the column contents and the old type is either binary coercible to
+ * the new type or an unconstrained domain over the new type". tablecmds.c
+ * ATColumnChangeRequiresRewrite() walks the transformed USING expression and
+ * only accepts a bare Var of the column being altered (looking through
+ * RelabelType and the typmod-only coercion functions); any other expression,
+ * for example lower(v) or v || 'x', forces a rewrite.
+ *
+ * Only a bare reference to the same column, optionally cast to the target
+ * type itself, is treated as content-preserving. Anything else fails closed.
+ */
+function usingChangesContents(
+  def: AlterTableCmd['AlterTableCmd']['def'],
+  colName: string,
+  target: TargetType | null,
+): boolean {
+  const using = def?.ColumnDef?.raw_default;
+  if (using === undefined || using === null) return false;
+
+  let expr: UsingExprNode | undefined = using;
+  if (expr.TypeCast) {
+    const castTarget = extractTargetType({ ColumnDef: { typeName: expr.TypeCast.typeName } });
+    if (
+      !target ||
+      !castTarget ||
+      castTarget.name !== target.name ||
+      castTarget.modifier !== target.modifier ||
+      castTarget.modifier2 !== target.modifier2
+    ) {
+      return true;
+    }
+    expr = expr.TypeCast.arg;
+  }
+
+  const fields = expr?.ColumnRef?.fields;
+  if (!fields || fields.length === 0) return true;
+  return fields[fields.length - 1]?.String?.sval !== colName;
 }
 
 /**
@@ -117,13 +170,24 @@ interface TypeClassification {
 
 const TEXT_FAMILY_TYPES = new Set(['text', 'varchar', 'bpchar']);
 
-function classifyTypeChange(target: TargetType | null, sourceColumn?: SourceColumn | null): TypeClassification | null {
+function classifyTypeChange(
+  target: TargetType | null,
+  sourceColumn?: SourceColumn | null,
+  usingChanges = false,
+): TypeClassification | null {
   if (!target) return null;
 
   const { name, modifier } = target;
   const sourceType = sourceColumn?.udtName.toLowerCase() ?? null;
   const sourceIsTextFamily = sourceType ? TEXT_FAMILY_TYPES.has(sourceType) : false;
   const sourceTypeLabel = sourceColumn?.dataType ?? 'unknown';
+
+  if (usingChanges) {
+    return {
+      risk: RiskLevel.HIGH,
+      message: `TYPE ${formatTargetType(target)} USING <expression>: the USING clause changes the column contents, so the entire table is rewritten (a rewrite is skipped only when USING leaves the contents unchanged)`,
+    };
+  }
 
   if (name === 'text') {
     if (!sourceColumn) {
@@ -269,7 +333,7 @@ export function checkAlterColumn(
         characterMaximumLength: sourceColumn.characterMaximumLength,
         numericPrecision: sourceColumn.numericPrecision,
         numericScale: sourceColumn.numericScale,
-      } : null);
+      } : null, usingChangesContents(c.def, colName, target));
 
       if (classification) {
         let safeRewrite;

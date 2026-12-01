@@ -484,6 +484,7 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 7 | `ALTER COLUMN TYPE` (text/varchar widening, schema verified) | ACCESS EXCLUSIVE | LOW | Metadata-only, no table rewrite |
 | | `ALTER COLUMN TYPE varchar(N)` (schema unknown) | ACCESS EXCLUSIVE | HIGH | Provide a schema snapshot to prove widening |
 | | `ALTER COLUMN TYPE` (cross-family) | ACCESS EXCLUSIVE | HIGH | Expand/contract pattern |
+| | `ALTER COLUMN TYPE ... USING <expr>` (anything but the bare column) | ACCESS EXCLUSIVE | HIGH | USING changes the contents, so the table is always rewritten: expand/contract |
 | 8 | `ALTER COLUMN SET NOT NULL` | ACCESS EXCLUSIVE | MEDIUM | CHECK constraint NOT VALID + validate |
 | | `ALTER COLUMN SET NOT NULL` after a validated `CHECK (col IS NOT NULL)` earlier in the run (PG12+) | ACCESS EXCLUSIVE (brief) | LOW | Scan is skipped: this is the recommended recipe's last step |
 | 9 | `ADD CONSTRAINT ... FOREIGN KEY` | SHARE ROW EXCLUSIVE | HIGH | NOT VALID + VALIDATE CONSTRAINT |
