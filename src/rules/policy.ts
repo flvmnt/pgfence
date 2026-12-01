@@ -549,6 +549,7 @@ export function isAddColumnRewriteRisk(cmd: {
         Constraint?: {
           contype?: string;
           raw_expr?: Record<string, unknown>;
+          generated_kind?: string;
         };
       }>;
     };
@@ -556,7 +557,9 @@ export function isAddColumnRewriteRisk(cmd: {
 }): boolean {
   if (cmd.subtype !== 'AT_AddColumn') return false;
   const constraints = cmd.def?.ColumnDef?.constraints ?? [];
-  if (constraints.some((con) => con.Constraint?.contype === 'CONSTR_GENERATED')) return true;
+  // STORED generated columns rewrite the table; PG18 VIRTUAL ones do not
+  // (generated_kind 'v'). An absent kind (older parse trees) can only be STORED.
+  if (constraints.some((con) => con.Constraint?.contype === 'CONSTR_GENERATED' && con.Constraint.generated_kind !== 'v')) return true;
   if (constraints.some((con) => con.Constraint?.contype === 'CONSTR_IDENTITY')) return true;
   const hasNotNull = constraints.some((con) => con.Constraint?.contype === 'CONSTR_NOTNULL');
   const defaultConstraint = constraints.find((con) => con.Constraint?.contype === 'CONSTR_DEFAULT');

@@ -46,6 +46,7 @@ SET application_name = 'migrate:<short-name>';    -- pg_stat_activity visibility
 - `ADD COLUMN ... NOT NULL` without a `DEFAULT` (on a non-empty table)
 - `VACUUM FULL`, `CLUSTER` (full rewrite to compact)
 - `ALTER TABLE ... SET LOGGED` or `SET UNLOGGED`
+- `ADD COLUMN ... GENERATED ALWAYS AS (...) STORED`. On PG18, `VIRTUAL` generated columns (the default kind there) are computed on read and need no rewrite, so pgfence does not flag them
 
 Safe rewrite for column rewrites: split into expand + backfill + contract migrations.
 Add the column nullable, backfill in batches with `FOR UPDATE SKIP LOCKED`, then
@@ -80,6 +81,10 @@ exception is `FOREIGN KEY`, which takes SHARE ROW EXCLUSIVE on both tables.
 - `ADD CONSTRAINT ... UNIQUE` without `USING INDEX` (ACCESS EXCLUSIVE during full scan)
 - `ADD CONSTRAINT ... EXCLUDE` (ACCESS EXCLUSIVE)
 - `ADD CONSTRAINT ... UNIQUE/PRIMARY KEY USING INDEX` (brief ACCESS EXCLUSIVE metadata change)
+- `ADD CONSTRAINT ... NOT NULL col` (PG18) without `NOT VALID` (ACCESS EXCLUSIVE during the validation scan)
+- `ALTER CONSTRAINT ... ENFORCED` (PG18): ACCESS EXCLUSIVE on the table (plus SHARE ROW EXCLUSIVE on the referenced table), and when the constraint was `NOT ENFORCED` every existing row is validated while the lock is held. `VALIDATE CONSTRAINT` is rejected on a `NOT ENFORCED` constraint, so the safe route is to drop it and add it back as `NOT VALID`, then validate. pgfence cannot see the current state of the constraint, so it always reports the worst case. PostgreSQL 18 only supports this for foreign keys; `CHECK` support arrives in PG19
+- `ALTER CONSTRAINT ... NOT ENFORCED`, `[NOT] DEFERRABLE` and `[NO] INHERIT`: brief ACCESS EXCLUSIVE metadata changes (`NOT ENFORCED` on a foreign key also locks the referenced table, and `INHERIT` on a not-null constraint can scan child tables)
+- `ADD CONSTRAINT ... CHECK/FOREIGN KEY ... NOT ENFORCED` (PG18): no scan, but the constraint is not checked on writes until it is enforced
 
 Safe rewrite: add the constraint with `NOT VALID`, then `VALIDATE CONSTRAINT` in a
 separate transaction. The `NOT VALID` step takes the brief lock; the validation

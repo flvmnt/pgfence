@@ -38,6 +38,8 @@ interface AlterTableCmd {
             contype: string;
             raw_expr?: Record<string, unknown>;
             generated_when?: string;
+            /** PG18+: 's' = STORED, 'v' = VIRTUAL. Absent on PG17 and older parse trees (STORED only). */
+            generated_kind?: string;
           };
         }>;
       };
@@ -129,9 +131,24 @@ export function checkAddColumn(
     );
     const hasDefault = !!defaultConstraint;
     const defaultExpr = defaultConstraint?.Constraint.raw_expr;
-    const foreignKeyConstraint = constraints.find(
+    const foreignKeyIndex = constraints.findIndex(
       (con) => con.Constraint.contype === 'CONSTR_FOREIGN',
-    )?.Constraint as ForeignKeyConstraint | undefined;
+    );
+    const foreignKeyConstraint = foreignKeyIndex >= 0
+      ? constraints[foreignKeyIndex].Constraint as ForeignKeyConstraint
+      : undefined;
+    // PG18 column-level `REFERENCES ... NOT ENFORCED` arrives as a separate
+    // CONSTR_ATTR_NOT_ENFORCED entry right after the foreign key (attribute
+    // entries apply to the constraint they follow). A NOT ENFORCED foreign key
+    // never validates existing rows, same as NOT VALID for scan purposes.
+    let foreignKeyNotEnforced = false;
+    if (foreignKeyIndex >= 0) {
+      for (let i = foreignKeyIndex + 1; i < constraints.length; i++) {
+        const attr = constraints[i].Constraint.contype;
+        if (!attr.startsWith('CONSTR_ATTR_')) break;
+        if (attr === 'CONSTR_ATTR_NOT_ENFORCED') foreignKeyNotEnforced = true;
+      }
+    }
     const hasIdentity = constraints.some(
       (con) => con.Constraint.contype === 'CONSTR_IDENTITY',
     );
@@ -158,6 +175,8 @@ export function checkAddColumn(
       const safeConstraintName = quoteIdentifier(constraintName);
       const safeTypeName = getTypeName(colDef.typeName) || '<type>';
 
+      const skipsValidation = foreignKeyConstraint.skip_validation === true || foreignKeyNotEnforced;
+
       results.push({
         statement: stmt.sql,
         statementPreview: makePreview(stmt.sql),
@@ -165,11 +184,11 @@ export function checkAddColumn(
         affectedTableNames: refStatsKey ? [refStatsKey] : undefined,
         lockMode: LockMode.ACCESS_EXCLUSIVE,
         blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
-        risk: foreignKeyConstraint.skip_validation === true ? RiskLevel.LOW : RiskLevel.HIGH,
-        message: foreignKeyConstraint.skip_validation === true
-          ? `ADD COLUMN "${colDef.colname}" with REFERENCES ${refTable}(${referencedList}) NOT VALID: acquires ACCESS EXCLUSIVE lock on "${tableName}" and defers referenced-table validation`
+        risk: skipsValidation ? RiskLevel.LOW : RiskLevel.HIGH,
+        message: skipsValidation
+          ? `ADD COLUMN "${colDef.colname}" with REFERENCES ${refTable}(${referencedList}) ${foreignKeyNotEnforced ? 'NOT ENFORCED' : 'NOT VALID'}: acquires ACCESS EXCLUSIVE lock on "${tableName}" and defers referenced-table validation`
           : `ADD COLUMN "${colDef.colname}" with REFERENCES ${refTable}(${referencedList}) without NOT VALID: acquires ACCESS EXCLUSIVE lock on "${tableName}" and also takes SHARE ROW EXCLUSIVE lock on ${refTable}`,
-        ruleId: foreignKeyConstraint.skip_validation === true
+        ruleId: skipsValidation
           ? 'add-column-inline-foreign-key-not-valid'
           : 'add-column-inline-foreign-key',
         safeRewrite: {
@@ -446,11 +465,22 @@ export function checkAddColumn(
       });
     }
 
-    // ADD COLUMN with GENERATED ALWAYS AS ... STORED - table rewrite
-    const hasStoredGenerated = constraints.some(
+    // ADD COLUMN with GENERATED ALWAYS AS (expr): the kind decides the cost.
+    //
+    // STORED rewrites the table to compute and store the value. VIRTUAL
+    // (PostgreSQL 18, and the default kind when the keyword is omitted) stores
+    // nothing: ATExecAddColumn only sets AT_REWRITE_DEFAULT_VAL when
+    // `colDef->generated != ATTRIBUTE_GENERATED_VIRTUAL` (REL_18_STABLE
+    // src/backend/commands/tablecmds.c). VIRTUAL is PG18-only syntax, so
+    // a VIRTUAL statement can only ever run on a server that does not rewrite.
+    // A parse tree without generated_kind (libpg-query 17 and older) can only be
+    // STORED, so an absent kind is treated as STORED: never silently pass a
+    // potential rewrite.
+    const generated = constraints.find(
       (con) => con.Constraint.contype === 'CONSTR_GENERATED',
     );
-    if (hasStoredGenerated) {
+    if (generated && generated.Constraint.generated_kind !== 'v') {
+      const virtualAvailable = config.minPostgresVersion >= 18;
       results.push({
         statement: stmt.sql,
         statementPreview: makePreview(stmt.sql),
@@ -460,15 +490,26 @@ export function checkAddColumn(
         risk: RiskLevel.HIGH,
         message: `ADD COLUMN "${colDef.colname}" with GENERATED ALWAYS AS ... STORED: causes a full table rewrite under ACCESS EXCLUSIVE lock`,
         ruleId: 'add-column-stored-generated',
-        safeRewrite: {
-          description: 'Add a regular column, create a trigger to compute the value, backfill in batches',
-          steps: [
-            `-- 1. Add a regular column:`,
-            `ALTER TABLE ${tableName} ADD COLUMN ${colDef.colname} <type>;`,
-            `-- 2. Create a trigger to compute the value for new rows`,
-            `-- 3. Backfill existing rows out-of-band in batches`,
-          ],
-        },
+        safeRewrite: virtualAvailable
+          ? {
+              description: 'On PostgreSQL 18+, use a VIRTUAL generated column (no rewrite, computed on read), or add a regular column, compute it with a trigger, and backfill in batches',
+              steps: [
+                `-- Option A (PG18+, computed at read time, cannot be indexed directly):`,
+                `ALTER TABLE ${tableName} ADD COLUMN ${colDef.colname} <type> GENERATED ALWAYS AS (<expression>) VIRTUAL;`,
+                `-- Option B (value must be stored):`,
+                `ALTER TABLE ${tableName} ADD COLUMN ${colDef.colname} <type>;`,
+                `-- Create a trigger to compute the value for new rows, then backfill existing rows out-of-band in batches`,
+              ],
+            }
+          : {
+              description: 'Add a regular column, create a trigger to compute the value, backfill in batches',
+              steps: [
+                `-- 1. Add a regular column:`,
+                `ALTER TABLE ${tableName} ADD COLUMN ${colDef.colname} <type>;`,
+                `-- 2. Create a trigger to compute the value for new rows`,
+                `-- 3. Backfill existing rows out-of-band in batches`,
+              ],
+            },
       });
     }
   }

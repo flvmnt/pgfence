@@ -6,11 +6,15 @@ This tracked reference keeps the shipped open-source rule families easy to audit
 
 ### ADD COLUMN checks
 
-`ADD COLUMN checks` cover the common footguns around `NOT NULL`, generated columns, volatile defaults, and metadata-only cases that are safe on modern PostgreSQL versions.
+`ADD COLUMN checks` cover the common footguns around `NOT NULL`, generated columns (`STORED` rewrites the table, PostgreSQL 18 `VIRTUAL` does not), volatile defaults, and metadata-only cases that are safe on modern PostgreSQL versions.
 
 ### ADD CONSTRAINT checks
 
-`ADD CONSTRAINT checks` cover foreign keys, unique constraints, check constraints, exclusion constraints, primary key rewrites, `NOT VALID`, and `VALIDATE CONSTRAINT` rollouts.
+`ADD CONSTRAINT checks` cover foreign keys, unique constraints, check constraints, exclusion constraints, primary key rewrites, `NOT VALID`, PostgreSQL 18 `NOT NULL ... NOT VALID` and `NOT ENFORCED` constraints, and `VALIDATE CONSTRAINT` rollouts.
+
+### ALTER CONSTRAINT checks
+
+`ALTER CONSTRAINT checks` cover PostgreSQL 18 `ALTER CONSTRAINT ... ENFORCED` (ACCESS EXCLUSIVE plus a full validation scan), `NOT ENFORCED`, deferrability changes, and not-null `INHERIT` changes.
 
 ### ALTER COLUMN checks
 
