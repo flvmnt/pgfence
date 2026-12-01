@@ -382,7 +382,8 @@ export async function analyze(
       // lock_timeout ordering policy above. It gets the same severity overrides, inline
       // ignores and source location as every other check.
       const lockHeldFindings = checkLockHeldAcrossLongOperation(stmts, {
-        autoCommit: extraction.autoCommit,
+        // Same transaction assumption as the policy pass above, including assume-in-transaction.
+        autoCommit: extraction.autoCommit ?? (config.assumeInTransaction ? false : undefined),
         implicitTransaction: await resolveImplicitTransaction(extraction.format, filePath, config.prismaVersion, prismaVersionCache),
       });
       for (const finding of lockHeldFindings) {

@@ -414,3 +414,19 @@ COMMIT;
     });
   });
 });
+
+describe('assume-in-transaction (CLI and editor agree)', () => {
+  const SQL = `ALTER TABLE orders ADD COLUMN flag boolean DEFAULT false;
+UPDATE orders SET flag = true WHERE created_at < now();
+`;
+
+  it('treats a plain .sql file as one transaction when assume-in-transaction is set', async () => {
+    const result = await run(SQL, { config: { assumeInTransaction: true } });
+    expect(findings(result)).toHaveLength(1);
+  });
+
+  it('does not assume a transaction for a plain .sql file by default', async () => {
+    const result = await run(SQL);
+    expect(findings(result)).toHaveLength(0);
+  });
+});
