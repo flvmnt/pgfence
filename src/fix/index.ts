@@ -118,8 +118,8 @@ export async function applyFixesToFile(
     const txState = createTransactionState();
     for (const stmt of fileStmts) {
       if (stmt.nodeType === 'TransactionStmt') {
-        const node = stmt.node as { kind: string; savepoint_name?: string };
-        processTransactionStmt(txState, node.kind, node.savepoint_name);
+        const node = stmt.node as { kind: string; chain?: boolean; savepoint_name?: string };
+        processTransactionStmt(txState, node.kind, node.savepoint_name, node.chain === true);
         continue;
       }
       inTransactionBlock.set(stmt, txState.active);

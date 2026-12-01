@@ -265,6 +265,20 @@ describe('Tier 1 --fix: refuses to add CONCURRENTLY inside an explicit transacti
     expect(unchanged).not.toMatch(/CONCURRENTLY/);
   });
 
+  it('skips create-index-not-concurrent after COMMIT AND CHAIN (still inside a transaction)', async () => {
+    const filePath = await tempSqlFile(
+      `${SAFE_HEADER}BEGIN;\nCOMMIT AND CHAIN;\nCREATE INDEX idx_users_email ON users (email);\nCOMMIT;\n`,
+    );
+
+    const before = await analyze([filePath], baseConfig);
+    const report = await applyFixesToFile(filePath, before[0], baseConfig, { split: false });
+    const finding = report.tier1.find((f) => f.ruleId === 'create-index-not-concurrent');
+    expect(finding?.status).toBe('skipped');
+
+    const unchanged = await readFile(filePath, 'utf8');
+    expect(unchanged).not.toMatch(/CONCURRENTLY/);
+  });
+
   it('skips drop-index-not-concurrent when the statement is wrapped in BEGIN/COMMIT', async () => {
     const filePath = await tempSqlFile(
       `${SAFE_HEADER}BEGIN;\nDROP INDEX idx_users_email;\nCOMMIT;\n`,

@@ -1829,6 +1829,36 @@ describe('parseTimeoutString', () => {
 // --- Gap 12: Transaction State Machine ---
 
 describe('TransactionState', () => {
+  it('COMMIT AND CHAIN keeps a transaction open', () => {
+    const state = createTransactionState();
+    processTransactionStmt(state, 'TRANS_STMT_BEGIN');
+    processTransactionStmt(state, 'TRANS_STMT_COMMIT', undefined, true);
+    expect(state.active).toBe(true);
+    processTransactionStmt(state, 'TRANS_STMT_COMMIT');
+    expect(state.active).toBe(false);
+  });
+
+  it('PREPARE TRANSACTION ends the current transaction', () => {
+    const state = createTransactionState();
+    processTransactionStmt(state, 'TRANS_STMT_BEGIN');
+    processTransactionStmt(state, 'TRANS_STMT_PREPARE');
+    expect(state.active).toBe(false);
+  });
+
+  it('flags CREATE INDEX CONCURRENTLY after COMMIT AND CHAIN', async () => {
+    const sql = `SET lock_timeout = '2s';
+SET statement_timeout = '5min';
+BEGIN;
+COMMIT AND CHAIN;
+CREATE INDEX CONCURRENTLY idx_a ON t (x);
+COMMIT;
+`;
+    await withTempSqlFile('pgfence-commit-and-chain', sql, async (tmpFile) => {
+      const results = await analyze([tmpFile], defaultConfig);
+      expect(results[0].policyViolations.find((v) => v.ruleId === 'concurrent-in-transaction')).toBeDefined();
+    });
+  });
+
   it('should track basic transaction lifecycle', () => {
     const state = createTransactionState();
     expect(state.active).toBe(false);

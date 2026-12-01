@@ -167,7 +167,7 @@ export function checkPolicies(
 
     // Gap 12: Transaction state machine (replaces simple txDepth counter)
     if (stmt.nodeType === 'TransactionStmt') {
-      const node = stmt.node as { kind: string; savepoint_name?: string; options?: Array<{ DefElem?: { defname: string; arg?: { String?: { sval: string } } } }> };
+      const node = stmt.node as { kind: string; chain?: boolean; savepoint_name?: string; options?: Array<{ DefElem?: { defname: string; arg?: { String?: { sval: string } } } }> };
       const savepointName = node.savepoint_name ??
         node.options?.find((o) => o.DefElem?.defname === 'savepoint_name')?.DefElem?.arg?.String?.sval;
 
@@ -176,10 +176,13 @@ export function checkPolicies(
       }
 
       const wasActive = txState.active;
-      processTransactionStmt(txState, node.kind, savepointName);
+      processTransactionStmt(txState, node.kind, savepointName, node.chain === true);
 
-      // Reset per-transaction state on commit/rollback
-      if (wasActive && !txState.active) {
+      // Reset per-transaction state on commit/rollback (including AND CHAIN,
+      // which ends the transaction before opening a fresh one)
+      const endedTransaction = node.kind === 'TRANS_STMT_COMMIT' || node.kind === 'TRANS_STMT_ROLLBACK' ||
+        node.kind === 'TRANS_STMT_PREPARE';
+      if (wasActive && (!txState.active || endedTransaction)) {
         hasAccessExclusive = false;
         accessExclusiveStmt = null;
         notValidConstraintsInTx.clear();
