@@ -23,6 +23,20 @@ import { isAlwaysTrueWhereClause } from './destructive.js';
 import { getLockStmtMode, getNonTransactionalOperation } from './session-and-server.js';
 import { mergeJoinIsTautology, unconditionalMatchedCommand } from './merge-statements.js';
 import type { MergeNode } from './merge-statements.js';
+import { findActiveDirective } from '../ignores.js';
+import type { IgnoreDirective } from '../ignores.js';
+
+/** A violation that an inline ignore comment suppressed, reported through `onSuppressed`. */
+export interface PolicySuppression {
+  ruleId: string;
+  /** Statement carrying the ignore comment. */
+  stmt?: ParsedStatement;
+  statementIndex?: number;
+  /** True for a file-level policy (missing lock_timeout and the like), which has no statement of its own. */
+  fileLevel: boolean;
+  /** The directive that suppressed it, when it can be identified. */
+  directive?: IgnoreDirective;
+}
 
 /**
  * Parse a Postgres timeout string to milliseconds.
@@ -80,10 +94,27 @@ function isSetToValue(kind?: string): boolean {
 export function checkPolicies(
   stmts: ParsedStatement[],
   config: PgfenceConfig,
-  options?: { autoCommit?: boolean; accessExclusiveStatements?: Set<string> },
+  options?: {
+    autoCommit?: boolean;
+    accessExclusiveStatements?: Set<string>;
+    /** Called for each violation an ignore comment suppresses, so it is counted, not dropped. */
+    onSuppressed?: (suppression: PolicySuppression) => void;
+  },
 ): PolicyViolation[] {
   const violations: PolicyViolation[] = [];
   const migrationWrappedInTransaction = options?.autoCommit === false;
+
+  const stmtIgnored = (stmt: ParsedStatement, ruleId: string, statementIndex: number): boolean => {
+    if (!isIgnored(stmt, ruleId)) return false;
+    options?.onSuppressed?.({
+      ruleId,
+      stmt,
+      statementIndex,
+      fileLevel: false,
+      directive: findActiveDirective(stmt.ignoreDirectives, ruleId),
+    });
+    return true;
+  };
 
   // Index-based tracking for ordering validation (Gap 2)
   const lockTimeoutState = { active: false, index: -1 };
@@ -212,7 +243,7 @@ export function checkPolicies(
       // each statement auto-commits and locks don't compound across statements.
       if (!options?.autoCommit) {
         if (hasAccessExclusive) {
-          if (!isIgnored(stmt, 'statement-after-access-exclusive')) {
+          if (!stmtIgnored(stmt, 'statement-after-access-exclusive', i)) {
             violations.push({
               ruleId: 'statement-after-access-exclusive',
               message: `Multiple statements holding ACCESS EXCLUSIVE lock in same transaction: "${makePreview(stmt.sql, 60)}" runs while ACCESS EXCLUSIVE is already held from "${accessExclusiveStmt}". This compounds the lock duration, blocking all reads and writes for the entire transaction.`,
@@ -235,7 +266,7 @@ export function checkPolicies(
       if (tableName && lockMode) {
         const result = recordLock(txState, tableName, lockMode);
         if (result.wideLockWindow) {
-          if (!isIgnored(stmt, 'wide-lock-window')) {
+          if (!stmtIgnored(stmt, 'wide-lock-window', i)) {
             violations.push({
               ruleId: 'wide-lock-window',
               message: `Wide lock window: ACCESS EXCLUSIVE locks held on multiple tables ("${result.previousTable}" and "${tableName}") in the same transaction. This multiplies the blast radius of lock contention.`,
@@ -272,7 +303,7 @@ export function checkPolicies(
         if (c.subtype === 'AT_ValidateConstraint' && c.name) {
           const key = `${tbl}.${c.name}`;
           if (notValidConstraintsInTx.has(key)) {
-            if (!isIgnored(stmt, 'not-valid-validate-same-tx')) {
+            if (!stmtIgnored(stmt, 'not-valid-validate-same-tx', i)) {
               violations.push({
                 ruleId: 'not-valid-validate-same-tx',
                 message: `NOT VALID + VALIDATE CONSTRAINT "${c.name}" in same transaction: this defeats the purpose of NOT VALID because the table scan runs while the ADD CONSTRAINT lock is still held`,
@@ -289,7 +320,7 @@ export function checkPolicies(
     // Operations that require autocommit must not run inside explicit transactions.
     if (statementRunsInTransaction) {
       const autocommitOnlyOp = getAutocommitOnlyOperation(stmt, config.minPostgresVersion);
-      if (autocommitOnlyOp && !isIgnored(stmt, 'concurrent-in-transaction')) {
+      if (autocommitOnlyOp && !stmtIgnored(stmt, 'concurrent-in-transaction', i)) {
         violations.push({
           ruleId: 'concurrent-in-transaction',
           message: `${autocommitOnlyOp} inside a transaction: this will fail at runtime`,
@@ -341,7 +372,7 @@ export function checkPolicies(
         ? isAlwaysTrueWhereClause(updateNode.whereClause)
         : false;
       if (!hasWhere || hasTautologicalWhere) {
-        if (!isIgnored(stmt, 'update-in-migration')) {
+        if (!stmtIgnored(stmt, 'update-in-migration', i)) {
           violations.push({
             ruleId: 'update-in-migration',
             message: hasTautologicalWhere
@@ -363,10 +394,23 @@ export function checkPolicies(
       fileIgnoredRules.add(rule);
     }
   }
+  // Only called once the violation would otherwise be emitted, so a suppression is
+  // reported exactly when it hid something.
+  const fileIgnored = (ruleId: string): boolean => {
+    if (!fileIgnoredRules.has(ruleId) && !fileIgnoredRules.has('*')) return false;
+    options?.onSuppressed?.({
+      ruleId,
+      stmt: stmts[0],
+      statementIndex: 0,
+      fileLevel: true,
+      directive: findActiveDirective(stmts[0]?.ignoreDirectives, ruleId),
+    });
+    return true;
+  };
 
   // Unclosed transaction: BEGIN without matching COMMIT or ROLLBACK
   if (hadExplicitBegin && txState.active && !options?.autoCommit &&
-    !fileIgnoredRules.has('unclosed-transaction') && !fileIgnoredRules.has('*')) {
+    !fileIgnored('unclosed-transaction')) {
     violations.push({
       ruleId: 'unclosed-transaction',
       message: 'BEGIN without matching COMMIT or ROLLBACK: the transaction is left open at the end of the migration file',
@@ -377,7 +421,7 @@ export function checkPolicies(
 
   // Gap 2: lock_timeout ordering validation
   if (lockTimeoutState.active && lockTimeoutState.index >= 0 && firstDangerousIndex >= 0 && firstDangerousIndex < lockTimeoutState.index
-    && !fileIgnoredRules.has('lock-timeout-after-dangerous-statement') && !fileIgnoredRules.has('*')) {
+    && !fileIgnored('lock-timeout-after-dangerous-statement')) {
     violations.push({
       ruleId: 'lock-timeout-after-dangerous-statement',
       message: `SET lock_timeout appears AFTER the first ACCESS EXCLUSIVE statement ("${firstDangerousSql}"): the dangerous DDL runs without timeout protection`,
@@ -387,7 +431,7 @@ export function checkPolicies(
   }
 
   // Check required policies
-  if (config.requireLockTimeout && !lockTimeoutState.active && !fileIgnoredRules.has('missing-lock-timeout') && !fileIgnoredRules.has('*')) {
+  if (config.requireLockTimeout && !lockTimeoutState.active && !fileIgnored('missing-lock-timeout')) {
     violations.push({
       ruleId: 'missing-lock-timeout',
       message: 'Missing SET lock_timeout: without this, an ACCESS EXCLUSIVE lock will queue behind running queries and every new query queues behind it, causing a lock queue death spiral',
@@ -396,7 +440,7 @@ export function checkPolicies(
     });
   }
 
-  if (config.requireStatementTimeout && !statementTimeoutState.active && !fileIgnoredRules.has('missing-statement-timeout') && !fileIgnoredRules.has('*')) {
+  if (config.requireStatementTimeout && !statementTimeoutState.active && !fileIgnored('missing-statement-timeout')) {
     violations.push({
       ruleId: 'missing-statement-timeout',
       message: 'Missing SET statement_timeout: long-running operations can block other queries indefinitely',
@@ -405,7 +449,7 @@ export function checkPolicies(
     });
   }
 
-  if (!hasApplicationName && !fileIgnoredRules.has('missing-application-name') && !fileIgnoredRules.has('*')) {
+  if (!hasApplicationName && !fileIgnored('missing-application-name')) {
     violations.push({
       ruleId: 'missing-application-name',
       message: 'Missing SET application_name: makes it harder to identify migration locks in pg_stat_activity',
@@ -414,7 +458,7 @@ export function checkPolicies(
     });
   }
 
-  if (!hasIdleTimeout && !fileIgnoredRules.has('missing-idle-timeout') && !fileIgnoredRules.has('*')) {
+  if (!hasIdleTimeout && !fileIgnored('missing-idle-timeout')) {
     violations.push({
       ruleId: 'missing-idle-timeout',
       message: 'Missing SET idle_in_transaction_session_timeout: orphaned connections with open transactions can hold locks indefinitely',

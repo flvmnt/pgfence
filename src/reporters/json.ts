@@ -12,6 +12,8 @@
  */
 
 import type { AnalysisResult, CheckResult, ExtractionWarning, PolicyViolation } from '../types.js';
+import { hasGovernanceNotes } from '../governance.js';
+import type { GovernanceSummary } from '../governance.js';
 import { summarizeCoverage } from './coverage.js';
 import { docsUrlForRule, EXTRACTION_WARNING_DOCS_URL } from '../rule-catalog.js';
 import { fingerprintChecks, fingerprintFile, traceChecksOf } from './findings.js';
@@ -61,7 +63,7 @@ function enrichResult(result: AnalysisResult): AnalysisResult {
   };
 }
 
-export function reportJSON(results: AnalysisResult[]): string {
+export function reportJSON(results: AnalysisResult[], governance?: GovernanceSummary): string {
   const coverage = summarizeCoverage(results);
 
   const report = {
@@ -75,6 +77,8 @@ export function reportJSON(results: AnalysisResult[]): string {
       analyzedNothing: coverage.analyzedNothing,
       filesWithNoStatements: coverage.filesWithNoStatements,
     },
+    // What was suppressed or skipped, and why. Present only when something was.
+    ...(governance && hasGovernanceNotes(governance) ? { governance } : {}),
     results: results.map(enrichResult),
   };
 

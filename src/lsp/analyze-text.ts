@@ -11,6 +11,7 @@ import type { ParsedStatement } from '../parser.js';
 import { applyRules, filterByRulesConfig, adjustRisk, detectFormat, RISK_ORDER } from '../analyzer.js';
 import { checkPolicies } from '../rules/policy.js';
 import { checkMergeAlterTable } from '../rules/merge-alter-table.js';
+import { applyCheckSeverityOverrides, applyPolicySeverityOverrides } from '../severity.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from '../table-ref.js';
 import { createdObjectKeys, keyAddedLater, lastKeyAddedAt } from '../object-ref.js';
 import { loadSnapshot, loadSnapshotFile } from '../schema-snapshot.js';
@@ -146,7 +147,7 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   try {
     extraction = await extractSQLFromContent(content, filePath, format);
     sql = extraction.sql;
-    autoCommit = extraction.autoCommit;
+    autoCommit = extraction.autoCommit ?? (config.assumeInTransaction ? false : undefined);
     extractedSourceRanges = extraction.sourceRanges;
     result.extractionWarnings.push(...extraction.warnings);
   } catch (err) {
@@ -288,7 +289,10 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
     if (plugins.rules.length > 0 && stmt.nodeType !== 'CreateFunctionStmt') {
       builtInChecks.push(...runPluginRules(plugins.rules, stmt, ruleConfig, result.extractionWarnings, filePath));
     }
-    const rawChecks = filterByRulesConfig(builtInChecks, config.rules);
+    const rawChecks = applyCheckSeverityOverrides(
+      filterByRulesConfig(builtInChecks, config.rules),
+      config.severityOverrides,
+    );
     for (const check of rawChecks) {
       // Inline ignore directives
       if (stmt.ignoredRules?.includes('*') || stmt.ignoredRules?.includes(check.ruleId)) continue;
@@ -321,7 +325,10 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   if (plugins.policies.length > 0) {
     builtInPolicies.push(...runPluginPolicies(plugins.policies, stmts, config, result.extractionWarnings, filePath));
   }
-  const policies = filterByRulesConfig(builtInPolicies, config.rules);
+  const policies = applyPolicySeverityOverrides(
+    filterByRulesConfig(builtInPolicies, config.rules),
+    config.severityOverrides,
+  );
   result.policyViolations = policies;
   // Map statement-level policies to their actual statement byte offsets;
   // file-level policies (no statementIndex) get null.

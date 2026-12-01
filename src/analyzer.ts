@@ -46,9 +46,16 @@ import { createAnalysisContext, recordStatement, startFileContext } from './anal
 import type { AnalysisContext } from './analysis-context.js';
 import { loadPlugins, runPluginRules, runPluginPolicies } from './plugins.js';
 import type { LoadedPlugins } from './plugins.js';
+import {
+  applyCheckSeverityOverrides,
+  applyPolicySeverityOverrides,
+  validateSeverityOverrides,
+} from './severity.js';
 import type { SchemaLookup } from './schema-snapshot.js';
 import { readTextMigrationFile } from './extractors/file-guards.js';
 import { createLineIndex, locateStatements, toSourceLocation } from './source-location.js';
+import { scanFileIgnores } from './ignores.js';
+import { FileSuppressions } from './suppressions.js';
 import type {
   AnalysisResult,
   CheckResult,
@@ -161,6 +168,7 @@ export async function analyze(
   if (config.plugins && config.plugins.length > 0) {
     plugins = await loadPlugins(config.plugins);
   }
+  validateSeverityOverrides(config.severityOverrides, plugins);
 
   // Fetch DB stats once if needed (--db-url takes precedence, then --stats-file)
   let tableStatsMap: Map<string, TableStats> | null = null;
@@ -228,6 +236,11 @@ export async function analyze(
       : config;
     let unanalyzableParsedStatementCount = 0;
 
+    // Ignore comments and baseline suppression are recorded, never silent: every suppressed
+    // finding ends up on this file's result, and so does every ignore that is not working.
+    const suppressions = new FileSuppressions(filePath, extraction.sourceRanges === undefined, config);
+    const fileIgnores = scanFileIgnores(extraction.sourceText ?? extraction.sql);
+
     // Track tables created in this migration for visibility logic (Eugene's pattern).
     // Operations on newly-created tables don't need safety warnings since
     // the table has no existing data or concurrent readers.
@@ -241,7 +254,7 @@ export async function analyze(
     const fileLevelChecks = checkMergeAlterTable(stmts);
 
     // Apply statement-level rules (respecting inline ignore directives + visibility logic)
-    const checks: CheckResult[] = [];
+    let checks: CheckResult[] = [];
     // Non-table objects (views, sequences, types, functions, ...) created earlier in THIS file,
     // so dropping them again is recognised as migration-local.
     const createdObjects = new Set<string>();
@@ -288,17 +301,22 @@ export async function analyze(
       if (plugins.rules.length > 0 && stmt.nodeType !== 'CreateFunctionStmt') {
         builtInChecks.push(...runPluginRules(plugins.rules, stmt, config, extraction.warnings, filePath));
       }
-      const rawChecks = filterByRulesConfig(builtInChecks, config.rules);
+      const rawChecks = applyCheckSeverityOverrides(
+        filterByRulesConfig(builtInChecks, config.rules),
+        config.severityOverrides,
+      );
       for (const check of rawChecks) {
-        // Filter: inline ignore directives
-        // '*' = suppress all (bare -- pgfence-ignore), or match specific ruleId
-        if (stmt.ignoredRules?.includes('*') || stmt.ignoredRules?.includes(check.ruleId)) continue;
         // A keyless CREATE TABLE is fine when the same file adds a primary key (or replica identity) afterwards.
         if (check.ruleId === 'create-table-no-primary-key' && keyAddedLater(keyAddedAt, check.tableName, stmtIndex)) continue;
         // Filter: visibility logic - skip warnings for tables created in this migration
-        // (but best-practice checks with appliesToNewTables still fire)
+        // (but best-practice checks with appliesToNewTables still fire). Done before the
+        // ignore check so an ignore only counts as "used" when it hid a finding that
+        // would otherwise have been reported.
         const visibilityKey = getCheckVisibilityKey(stmt, check.tableName);
         if (visibilityKey && createdTables.has(visibilityKey) && !writtenTables.has(visibilityKey) && !check.appliesToNewTables) continue;
+        // Filter: inline ignore directives
+        // '*' = suppress all (bare -- pgfence-ignore), or match specific ruleId
+        if (suppressions.suppressCheckInline(stmt, check)) continue;
         if (stmtTableKey && check.tableName) {
           const checkTable = check.tableName.toLowerCase();
           if (stmtTableKey === checkTable || stmtTableKey.endsWith(`.${checkTable}`)) {
@@ -319,14 +337,22 @@ export async function analyze(
           .map((check) => check.statement),
       );
       const builtInPolicies = checkPolicies(stmts, config, {
-        autoCommit: extraction.autoCommit,
+        // `assume-in-transaction`: the migration runner wraps each file in a transaction.
+        // A file that says otherwise itself (TypeORM `transaction = false`) wins.
+        autoCommit: extraction.autoCommit ?? (config.assumeInTransaction ? false : undefined),
         accessExclusiveStatements,
+        onSuppressed: suppressions.policySuppressed,
       });
       // Gap 14: Run plugin policies alongside built-in policies
       if (plugins.policies.length > 0) {
         builtInPolicies.push(...runPluginPolicies(plugins.policies, stmts, config, extraction.warnings, filePath));
       }
-      policyViolations = filterByRulesConfig(builtInPolicies, config.rules);
+      policyViolations = applyPolicySeverityOverrides(
+        filterByRulesConfig(builtInPolicies, config.rules),
+        config.severityOverrides,
+      );
+      // Carry the triggering statement's text and location so fingerprints and baselines
+      // identify the violation by what it is about, not by its position in the file.
       for (const violation of policyViolations) {
         const stmtIndex = violation.statementIndex;
         if (stmtIndex == null || stmtIndex < 0 || stmtIndex >= stmts.length) continue;
@@ -334,6 +360,20 @@ export async function analyze(
         violation.location ??= locations[stmtIndex];
       }
     }
+
+    // File-level ignore comments, then the baseline. Both only ever remove checks and
+    // policy violations; extraction warnings (UNKNOWN statements) are never suppressed.
+    checks = suppressions.applyFileIgnores(checks, 'check', fileIgnores);
+    policyViolations = suppressions.applyFileIgnores(policyViolations, 'policy', fileIgnores);
+    if (config.baseline) {
+      const baselined = suppressions.applyBaseline(checks, policyViolations, config.baseline);
+      checks = baselined.checks;
+      policyViolations = baselined.violations;
+    }
+    const ignoreDiagnostics = suppressions.diagnostics([
+      ...stmts.flatMap((stmt) => stmt.ignoreDirectives ?? []),
+      ...fileIgnores,
+    ]);
 
     // Adjust risk if DB stats available
     if (tableStatsMap) {
@@ -375,6 +415,8 @@ export async function analyze(
       extractionWarnings: extraction.warnings.length > 0 ? extraction.warnings : undefined,
       tableStats: allTableStats,
       detectedFormat: extraction.format === 'auto' ? undefined : extraction.format,
+      ...(suppressions.suppressed.length > 0 ? { suppressed: suppressions.suppressed } : {}),
+      ...(ignoreDiagnostics.length > 0 ? { ignoreDiagnostics } : {}),
     });
   }
 

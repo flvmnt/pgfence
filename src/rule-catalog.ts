@@ -171,6 +171,48 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'wide-lock-window': P('ACCESS EXCLUSIVE locks on several tables in one transaction', 'Locks are held until commit, so every table locked earlier stays blocked while later statements run.'),
   'update-in-migration': P('Bulk UPDATE in a migration', 'A large UPDATE holds row locks for the whole transaction. Backfill out of band, in batches.'),
   'unclosed-transaction': P('Transaction left open', 'A BEGIN without a matching COMMIT or ROLLBACK leaves the transaction open at the end of the migration file.'),
+
+  // Added in 0.9: PostgreSQL 18 constraints
+  'add-constraint-not-null-no-not-valid': L('ADD CONSTRAINT NOT NULL without NOT VALID', 'On PostgreSQL 18, ADD CONSTRAINT ... NOT NULL scans the whole table under an ACCESS EXCLUSIVE lock. Add it NOT VALID, then VALIDATE CONSTRAINT separately.'),
+  'add-constraint-not-null-not-valid': L('ADD CONSTRAINT NOT NULL NOT VALID', 'A brief ACCESS EXCLUSIVE metadata change with no scan (PostgreSQL 18). Validate it later with VALIDATE CONSTRAINT, which takes only SHARE UPDATE EXCLUSIVE.'),
+  'alter-constraint-enforced': L('ALTER CONSTRAINT ... ENFORCED', 'Making a NOT ENFORCED foreign key ENFORCED takes ACCESS EXCLUSIVE, recreates its triggers and scans every row while the lock is held. Drop it and re-add it NOT VALID, then VALIDATE separately.'),
+  'alter-constraint': L('ALTER CONSTRAINT', 'Changing a constraint (NOT ENFORCED, DEFERRABLE, NO INHERIT) takes an ACCESS EXCLUSIVE lock. Usually brief; NOT ENFORCED on a foreign key also locks the referenced table.'),
+
+  // Added in 0.9: columns, generated columns and identity
+  'alter-column-set-expression': L('ALTER COLUMN SET EXPRESSION', 'Changing the expression of a STORED generated column rewrites the table under an ACCESS EXCLUSIVE lock (PostgreSQL 17+). Add a new column, backfill, and swap instead.'),
+  'alter-column-drop-expression': L('ALTER COLUMN DROP EXPRESSION', 'Turns a generated column into a plain column without a rewrite, under a brief ACCESS EXCLUSIVE lock. Writers must supply the value from then on.'),
+  'alter-column-default': L('ALTER COLUMN SET or DROP DEFAULT', 'A catalog-only change under a brief ACCESS EXCLUSIVE lock. Dropping the default of a NOT NULL column breaks inserts that relied on it.'),
+  'alter-column-identity': L('ALTER COLUMN identity change', 'Adding, changing or dropping an identity takes a brief ACCESS EXCLUSIVE lock without a rewrite. A newly added identity starts at 1, which can collide with existing values unless restarted above the current maximum.'),
+
+  // Added in 0.9: drops, renames and schema moves
+  'drop-cascade': L('DROP ... CASCADE', 'CASCADE silently drops every dependent object, each under an ACCESS EXCLUSIVE lock. Drop dependents explicitly so the migration shows what it removes.'),
+  'drop-object': L('DROP VIEW, SEQUENCE, TYPE, FUNCTION or similar', 'Dropping a view, sequence, type, domain, extension or function breaks any application code still using it. Remove all uses first and drop in a later release.'),
+  'set-schema': L('ALTER ... SET SCHEMA', 'Moving an object to another schema breaks every query that names it with the old schema. Keep the old path working until callers have moved.'),
+  'rename-object': L('RENAME of an index, view, sequence, type, function, constraint, trigger or policy', 'Renaming breaks code that uses the old name. Index renames take SHARE UPDATE EXCLUSIVE; constraint, trigger and policy renames take ACCESS EXCLUSIVE on the table.'),
+
+  // Added in 0.9: replication and table shape
+  'replica-identity-nothing': L('REPLICA IDENTITY NOTHING', 'With no replica identity, UPDATE and DELETE fail on a table that is part of a publication. Use the primary key (DEFAULT) or a unique NOT NULL index.'),
+  'create-table-no-primary-key': L('CREATE TABLE without a primary key', 'A table without a primary key or unique NOT NULL key cannot replicate UPDATE and DELETE logically and is hard to deduplicate. Declare a key.'),
+  'create-unlogged-table': L('CREATE UNLOGGED TABLE', 'Unlogged tables are truncated after a crash and are not replicated to standbys. Use a logged table unless the data is disposable.'),
+  'autovacuum-disabled': L('autovacuum_enabled = false', 'Disabling autovacuum lets dead rows and transaction ID age build up until a forced anti-wraparound vacuum. Tune the scale factors instead.'),
+
+  // Added in 0.9: tablespaces, explicit locks and server settings
+  'set-tablespace-all': L('ALTER ... ALL IN TABLESPACE SET TABLESPACE', 'Moves every matching relation at once, copying each under an ACCESS EXCLUSIVE lock. Move relations one at a time in a maintenance window.'),
+  'drop-tablespace': L('DROP TABLESPACE', 'A cluster-level operation that fails unless the tablespace is empty. Handle it as a separate operations procedure, not a migration.'),
+  'lock-table': L('LOCK TABLE', 'An explicit lock is held until the transaction ends. ACCESS EXCLUSIVE, the default mode, blocks reads and writes for the rest of the migration.'),
+  'alter-system': L('ALTER SYSTEM', 'Changes a cluster-wide setting in postgresql.auto.conf, outside the migration transaction. Manage server settings in infrastructure configuration.'),
+  'alter-database-role-set': L('ALTER DATABASE or ROLE ... SET', 'Changes defaults for every new session of that database or role. Prefer SET LOCAL in the migration, or manage defaults in provisioning.'),
+  'non-transactional-in-transaction': P('Command that cannot run inside a transaction', 'VACUUM, ALTER SYSTEM, CREATE or DROP DATABASE and TABLESPACE, database-wide CLUSTER and REINDEX SCHEMA, DATABASE or SYSTEM fail inside a transaction block. Run them outside the migration transaction.'),
+
+  // Added in 0.9: functions, identifiers and statement shape
+  'security-definer-search-path': L('SECURITY DEFINER without a fixed search_path', 'A SECURITY DEFINER function without SET search_path can be hijacked by objects in schemas the caller controls. Pin search_path and end it with pg_temp.'),
+  'identifier-too-long': L('Identifier longer than 63 bytes', 'PostgreSQL silently truncates identifiers to 63 bytes, so two long names can collide and the stored name differs from the one in the migration. Shorten the name.'),
+  'merge-alter-table': L('Repeated ALTER TABLE that each scan or rewrite', 'Several ALTER TABLE statements on one table that each scan or rewrite it do that work several times. Combine them into one ALTER TABLE so PostgreSQL makes one pass.'),
+
+  // Added in 0.9: accuracy fixes
+  'alter-enum-rename-value': L('ALTER TYPE ... RENAME VALUE', 'Renaming an enum label takes a brief EXCLUSIVE lock on the type and breaks code or data that still uses the old label.'),
+  'create-index-concurrent-if-not-exists': L('CREATE INDEX CONCURRENTLY IF NOT EXISTS', 'If an earlier concurrent build failed, IF NOT EXISTS silently skips the INVALID index it left behind. Drop it first with DROP INDEX CONCURRENTLY IF EXISTS, then create the index.'),
+  'create-index-partitioned-parent': L('CREATE INDEX on a partitioned table', 'An index on a partitioned parent cannot be built CONCURRENTLY and locks every partition with SHARE. Create it ON ONLY the parent, build each partition index concurrently, then attach them.'),
 };
 
 /** Metadata for a built-in rule, or undefined for unknown ids and plugin rules. */

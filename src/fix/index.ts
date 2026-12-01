@@ -114,6 +114,7 @@ export async function applyFixesToFile(
   // cannot silently drift from what the analyzer itself considers "in a
   // transaction" for e.g. the concurrent-in-transaction policy check.
   const inTransactionBlock = new Map<ParsedStatement, boolean>();
+  const explicitlyInBlock = new Map<ParsedStatement, boolean>();
   if (supportsInPlaceFix) {
     const txState = createTransactionState();
     for (const stmt of fileStmts) {
@@ -122,7 +123,10 @@ export async function applyFixesToFile(
         processTransactionStmt(txState, node.kind, node.savepoint_name, node.chain === true);
         continue;
       }
-      inTransactionBlock.set(stmt, txState.active);
+      // `assume-in-transaction`: the runner wraps the file, so every statement is inside a
+      // transaction even without an explicit BEGIN.
+      explicitlyInBlock.set(stmt, txState.active);
+      inTransactionBlock.set(stmt, txState.active || config.assumeInTransaction === true);
     }
   }
 
@@ -180,7 +184,11 @@ export async function applyFixesToFile(
         ruleId: check.ruleId,
         kind: 'statement',
         status: 'skipped',
-        reason: 'this statement is inside an explicit BEGIN...COMMIT block; CONCURRENTLY cannot run inside a ' +
+        reason: (config.assumeInTransaction === true && !explicitlyInBlock.get(stmt)
+          ? 'assume-in-transaction is on, so this migration is treated as running inside a transaction opened by ' +
+            'the migration runner (not an explicit BEGIN...COMMIT); '
+          : 'this statement is inside an explicit BEGIN...COMMIT block; ') +
+          'CONCURRENTLY cannot run inside a ' +
           'transaction block and Postgres will reject it outright, so rewriting it here would replace a working ' +
           '(if lock-holding) statement with one guaranteed to fail. Move it outside the transaction, or into its ' +
           'own migration file, then re-run --fix.',

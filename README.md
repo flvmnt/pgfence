@@ -326,6 +326,69 @@ pgfence analyze --ci --max-risk medium migrations/*.sql
 
 When CI blocks, pgfence prints one line about the hosted required check to stderr. Suppress it with `--no-cloud-hint` or `PGFENCE_CLOUD_HINT=0`.
 
+### Configuration file
+
+pgfence reads `.pgfence.toml` or `.pgfence.json` (TOML wins if both exist). Every key is optional, and unknown keys are ignored so a shared config keeps working across versions.
+
+**Where it looks.** `--config <path>` loads exactly that file (a missing file is an error, never a fallback to defaults). Without it, pgfence walks up from the current directory to the repository root (the directory holding `.git`) and uses the nearest config file. Without a repository root only the current directory is searched, so a stray file in a home or temp directory is never picked up. Only one file is the config file: parents are not merged in, use `extends` for that.
+
+**Precedence, highest first:**
+
+1. Command-line flags (`--max-risk`, `--disable-rules`, ...).
+2. The config file, with its `extends` bases already folded in.
+3. Built-in defaults.
+
+Path-valued keys (`snapshot`, `stats-file`, `baseline`) are relative to the file that declares them. `exclude` patterns are relative to the config file you loaded. `plugins` paths stay relative to the current directory.
+
+**`extends`** builds one config on another, so an organization can keep a shared base and let each repository tighten or relax it:
+
+```toml
+# services/api/.pgfence.toml
+extends = "../../pgfence.base.toml"   # or a list: ["../../a.toml", "../../b.toml"]
+max-risk = "medium"
+```
+
+- Only relative paths are accepted, and each target must resolve inside the repository root (or, with no repository, the config file's directory). Absolute paths, URLs and package names are rejected, and cycles are an error.
+- Merge rules, the same at every level: a scalar set in the child replaces the base's value; an array (`exclude`, `disable-rules`, `enable-rules`, `plugins`) set in the child **replaces** the base's array, it is not concatenated; the `rules` severity table is merged per rule ID with the child winning. With a list, later entries override earlier ones, and the file doing the extending overrides all of them.
+
+**`assume-in-transaction`** (also `--assume-in-transaction`): set this when your migration runner wraps each migration in a transaction (most ORMs do by default). The transaction-aware checks then treat every statement as running inside one: `CREATE INDEX CONCURRENTLY` and other statements that cannot run in a transaction become `concurrent-in-transaction` errors, `NOT VALID` plus `VALIDATE CONSTRAINT` in one file is flagged as `not-valid-validate-same-tx`, and `--fix` will not add `CONCURRENTLY`. A file that declares itself non-transactional (for example TypeORM `transaction = false`) still wins over this setting.
+
+```toml
+assume-in-transaction = true
+```
+
+### Per-rule severity
+
+The `rules` table sets the severity of individual rules by exact ID, or switches a rule off:
+
+```toml
+[rules]   # keep this table last in a TOML file
+create-index-not-concurrent = "off"
+prefer-timestamptz = "low"
+missing-statement-timeout = "high"
+```
+
+```json
+{ "rules": { "create-index-not-concurrent": "off", "prefer-timestamptz": "low" } }
+```
+
+Valid values are `off`, `safe`, `low`, `medium`, `high` and `critical`.
+
+- For a statement rule the level replaces the rule's base risk. Size-aware scoring (`--db-url`, `--stats-file`) still applies on top of the level you set.
+- Policy rules (`missing-lock-timeout`, `wide-lock-window`, ...) only have `error` and `warning`: `safe`, `low` and `medium` make them a warning, `high` and `critical` make them an error. Errors are what fail `--ci`.
+- Unknown rule IDs are an error that lists every valid ID and suggests the closest one. Wildcards and prefixes are rejected, so a rule is only ever lowered or turned off when it is named. Plugin rules are named with their `plugin:` ID.
+- Every active override is echoed in the report ("Rules switched off by config: ...", "Rule severities changed by config: ..."), so a rule that was turned down is visible in the output, not just in the config. CLI flags such as `--disable-rules` do not discard the table.
+
+### Excluding files
+
+`exclude` skips migration files by glob, relative to the config file:
+
+```toml
+exclude = ["migrations/legacy/", "**/generated/**", "seed.sql"]
+```
+
+`*` matches within one path segment, `**` across directories, `?` one character, `[abc]` a class, `{a,b}` alternation. A pattern with no `/` matches at any depth, and a trailing `/` (or naming a directory) excludes everything below it. Excluded files are listed in the report. If every file you passed is excluded, pgfence says so and exits 0: that is a deliberate, visible outcome, unlike a run that reads files and finds no SQL, which still fails.
+
 ### Suppressing warnings
 
 Add an inline comment immediately before a statement to suppress checks for it:
@@ -349,8 +412,57 @@ The directive applies to the single statement immediately following the comment.
 | `-- pgfence-ignore: <ruleId>` | Suppress one specific rule |
 | `-- pgfence-ignore: <ruleId>, <ruleId>` | Suppress multiple specific rules |
 | `-- pgfence: ignore <ruleId>` | Legacy syntax, still supported |
+| `-- pgfence-ignore-file` | Suppress every rule for the whole file |
+| `-- pgfence-ignore-file: <ruleId>, <ruleId>` | Suppress the named rules for the whole file |
 
 Use `--output json` to see `ruleId` values for any check you want to suppress.
+
+**Reasons and expiry.** Any ignore can end with a reason and an expiry date:
+
+```sql
+-- pgfence-ignore: drop-column -- reason: backfilled already, expires: 2027-01-31
+ALTER TABLE users DROP COLUMN legacy_flag;
+```
+
+- `reason: ...` is free text and is carried into the JSON report next to the suppressed finding. Text after a bare `--` with no key is also taken as the reason.
+- `expires: YYYY-MM-DD` keeps the ignore active through the end of that day (UTC). The next day it **stops suppressing**, the finding is reported again, and the report says which ignore expired. An expiry that is not a real `YYYY-MM-DD` date is treated the same way: the ignore is not applied and the report says why. An ignore the tool cannot understand never becomes a permanent exemption.
+
+**File-level ignore.** `-- pgfence-ignore-file` (also accepted as `// pgfence-ignore-file` or `/* pgfence-ignore-file */`, so it works at the top of an ORM migration's source) covers the whole file, takes the same optional rule list, reason and expiry, and can sit anywhere in the file (put it at the top). It suppresses statement findings and file-level policy findings such as `missing-lock-timeout`. It never hides a statement pgfence could not analyze: that stays UNKNOWN, in the report and in the coverage line.
+
+**Unused and expired ignores are reported.** An ignore that suppressed nothing (a typo in the rule ID, a statement that no longer triggers the rule, an ignore left behind after a fix) is listed as a warning with its line, so ignores do not rot into silent holes. It does not fail the run. An ignore for a rule that is switched off in this run (`disable-rules`, `--enable-rules`, or `off` in the `rules` table) is not reported, because the comment is not wrong.
+
+**Suppressed findings are always counted.** Whatever was suppressed by an inline ignore, a file-level ignore or a baseline, the report says so with a line such as `7 findings suppressed (3 by inline ignore, 1 by pgfence-ignore-file, 3 by baseline pgfence-baseline.json).`, and `--output json` carries the details under `governance` and `results[].suppressed`. The coverage line is unchanged.
+
+### Adopting pgfence on an existing codebase: baselines
+
+A baseline records the findings you already have, so CI only fails on new ones:
+
+```bash
+# 1. Record every current finding (exit 0, no CI gating on this run)
+pgfence analyze --write-baseline pgfence-baseline.json migrations/*.sql
+
+# 2. Commit pgfence-baseline.json, then gate on everything that is not in it
+pgfence analyze --ci --baseline pgfence-baseline.json migrations/*.sql
+```
+
+You can also set `baseline = "pgfence-baseline.json"` in the config file.
+
+- A finding is identified by its rule ID, the file path, the normalized statement text (comments and whitespace removed, case-insensitive outside quotes) and its occurrence number within the file. Inserting lines above a statement, reformatting it or editing comments does not change its identity, so the baseline does not churn. Editing the statement itself, moving it to another file, or adding a second identical copy makes it a new finding.
+- File paths in the baseline are relative to the baseline file, so it works from any working directory and on any OS. The file has no timestamps and is sorted, so diffs are clean.
+- Findings in the baseline are suppressed and counted. Findings that are not in it are reported as usual.
+- Baseline entries that no longer match anything (the statement was fixed or changed) are listed so you can regenerate the file. Only entries for files analyzed in this run are considered, so a partial run does not call the rest stale.
+- A baseline never covers statements pgfence could not analyze (dynamic SQL, parse failures). Those stay UNKNOWN and keep counting against coverage.
+- Policy violations such as `missing-lock-timeout` are baselined like any other finding.
+
+### Analyzing only changed files
+
+```bash
+pgfence analyze --ci --changed-since origin/main migrations/*.sql
+```
+
+From the files you pass, `--changed-since <ref>` keeps only those that differ from the merge base of `<ref>` and `HEAD`: committed branch changes, staged and unstaged edits, and untracked files that are not ignored (deleted files are skipped). Using the merge base means commits that landed on the base branch after you branched are not counted as your changes. The report says how many files were analyzed out of how many were considered, and if none changed pgfence says so and exits 0.
+
+It fails loudly instead of analyzing nothing: if git is missing, the directory is not a repository, or the ref does not resolve, pgfence exits 2 with the reason. In CI, check out full history (for example `actions/checkout` with `fetch-depth: 0`), because a shallow clone cannot be diffed against a base branch.
 
 ## What It Catches
 
