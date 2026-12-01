@@ -27,7 +27,8 @@
  * that wraps the whole file in one transaction (autoCommit === false, or an
  * implicit-transaction format such as Prisma, Drizzle and Kysely). A table
  * created earlier in the same file has no readers or writers yet, so a lock on
- * it is not reported.
+ * it is not reported, and UPDATE/DELETE/CREATE INDEX on such a table is not
+ * counted as a long operation (it works on an empty table).
  */
 
 import type { ParsedStatement } from '../parser.js';
@@ -241,15 +242,29 @@ function isIgnored(stmt: ParsedStatement): boolean {
   return stmt.ignoredRules?.includes('*') === true || stmt.ignoredRules?.includes(LOCK_HELD_RULE_ID) === true;
 }
 
-function sameTable(a: HeldLock, createdKeys: Set<string>): boolean {
-  const key = a.tableKey;
+function isCreatedHere(key: string | null, tableName: string, createdKeys: Set<string>): boolean {
   if (key && createdKeys.has(key)) return true;
   // An unqualified reference may be the same table as a created, qualified one.
-  const bare = a.tableName.toLowerCase();
+  const bare = tableName.toLowerCase();
   for (const created of createdKeys) {
     if (created === bare || created.endsWith(`.${bare}`)) return true;
   }
   return false;
+}
+
+function sameTable(a: HeldLock, createdKeys: Set<string>): boolean {
+  return isCreatedHere(a.tableKey, a.tableName, createdKeys);
+}
+
+// Statements that are only as long as the table they read or write is large.
+const SIZE_BOUND_NODE_TYPES = new Set(['UpdateStmt', 'DeleteStmt', 'MergeStmt', 'CopyStmt', 'IndexStmt']);
+
+/** UPDATE/DELETE/CREATE INDEX/... on a table this file created is working on an empty table. */
+function targetsCreatedTable(stmt: ParsedStatement, createdKeys: Set<string>): boolean {
+  if (!SIZE_BOUND_NODE_TYPES.has(stmt.nodeType)) return false;
+  const relation = (stmt.node as { relation?: { relname?: string } }).relation;
+  if (!relation?.relname) return false;
+  return isCreatedHere(getStatementTableKey(stmt), relation.relname, createdKeys);
 }
 
 function buildCheck(held: HeldLock[], longStmt: ParsedStatement, longDescription: string, inExplicitTx: boolean): CheckResult {
@@ -327,7 +342,7 @@ export function checkLockHeldAcrossLongOperation(
     }
 
     if (inTransaction && !reported && held.length > 0) {
-      const longDescription = longOperationOf(stmt);
+      const longDescription = targetsCreatedTable(stmt, createdKeys) ? null : longOperationOf(stmt);
       if (longDescription) {
         const active = held.filter((h) => !isIgnored(h.stmt) && !sameTable(h, createdKeys));
         reported = true;

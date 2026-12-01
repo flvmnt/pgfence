@@ -227,6 +227,29 @@ COMMIT;
       expect(findings(result)).toHaveLength(0);
     });
 
+    it('index build or backfill on a table created in the same file works on an empty table', async () => {
+      // Typical generated migration: ALTER an existing table, then CREATE TABLE + CREATE INDEX.
+      const result = await run(`BEGIN;
+ALTER TABLE "CalVideoSettings" ADD COLUMN "disableRecordingForGuests" BOOLEAN NOT NULL DEFAULT false;
+CREATE TABLE "VideoCallGuest" (id serial primary key, "bookingUid" text NOT NULL);
+UPDATE "VideoCallGuest" SET "bookingUid" = 'x';
+CREATE INDEX "VideoCallGuest_bookingUid_idx" ON "VideoCallGuest"("bookingUid");
+COMMIT;
+`);
+      expect(findings(result)).toHaveLength(0);
+    });
+
+    it('an index on an existing table still counts after a table was created', async () => {
+      const result = await run(`BEGIN;
+ALTER TABLE users ADD COLUMN a integer DEFAULT 0;
+CREATE TABLE fresh (id int);
+CREATE INDEX idx_users_a ON users (a);
+COMMIT;
+`);
+      expect(findings(result)).toHaveLength(1);
+      expect(findings(result)[0].message).toContain('CREATE INDEX "idx_users_a" on "users"');
+    });
+
     it('short statements after the lock: INSERT ... VALUES and idempotent DO guards', async () => {
       const result = await run(`BEGIN;
 ALTER TABLE users ADD COLUMN a integer DEFAULT 0;
