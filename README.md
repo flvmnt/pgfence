@@ -491,6 +491,7 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | | `ALTER COLUMN SET NOT NULL` after a validated `CHECK (col IS NOT NULL)` earlier in the run (PG12+) | ACCESS EXCLUSIVE (brief) | LOW | Scan is skipped: this is the recommended recipe's last step |
 | 9 | `ADD CONSTRAINT ... FOREIGN KEY` | SHARE ROW EXCLUSIVE | HIGH | NOT VALID + VALIDATE CONSTRAINT |
 | 10 | `ADD CONSTRAINT ... CHECK` | ACCESS EXCLUSIVE | MEDIUM | NOT VALID + VALIDATE CONSTRAINT |
+| | `ADD COLUMN ... CHECK (...)` (inline CHECK on a new column) | ACCESS EXCLUSIVE | MEDIUM | Add the column, then `ADD CONSTRAINT ... CHECK ... NOT VALID` + `VALIDATE CONSTRAINT` |
 | | `ADD CONSTRAINT ... CHECK / FOREIGN KEY ... NOT ENFORCED` (PG18) | ACCESS EXCLUSIVE (brief) / SHARE ROW EXCLUSIVE | LOW | No scan; rows are not checked until enforced |
 | | `ADD CONSTRAINT ... NOT NULL col` (PG18) | ACCESS EXCLUSIVE | MEDIUM | `NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
 | | `ADD CONSTRAINT ... NOT NULL col NOT VALID` (PG18) | ACCESS EXCLUSIVE (brief) | LOW | Validate later with `VALIDATE CONSTRAINT` |

@@ -83,6 +83,7 @@ exception is `FOREIGN KEY`, which takes SHARE ROW EXCLUSIVE on both tables.
 
 - `ADD CONSTRAINT ... FOREIGN KEY` (locks BOTH tables in this mode)
 - `ADD CONSTRAINT ... CHECK` without `NOT VALID` (ACCESS EXCLUSIVE during validation scan)
+- `ADD COLUMN ... CHECK (...)` (inline CHECK on a new column): the CHECK cannot be `NOT VALID` in column syntax, so it scans the whole table under ACCESS EXCLUSIVE just like `ADD CONSTRAINT ... CHECK`. Add the column first, then the CHECK as `NOT VALID`, then `VALIDATE CONSTRAINT`
 - `ADD CONSTRAINT ... UNIQUE` without `USING INDEX` (ACCESS EXCLUSIVE during full scan)
 - `ADD CONSTRAINT ... EXCLUDE` (ACCESS EXCLUSIVE)
 - `ADD CONSTRAINT ... UNIQUE/PRIMARY KEY USING INDEX` (brief ACCESS EXCLUSIVE metadata change)

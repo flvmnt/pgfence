@@ -8,6 +8,7 @@
  * - ADD COLUMN with type json instead of jsonb (common mistake)
  * - ADD COLUMN with serial/bigserial instead of IDENTITY (deprecated pseudo-type)
  * - ADD COLUMN with GENERATED ALWAYS AS ... STORED (table rewrite)
+ * - ADD COLUMN with an inline CHECK (full-table validation scan under ACCESS EXCLUSIVE)
  *
  * Default detection strategy (see default-volatility.ts):
  * - PG11+ takes the fast default path for any non-volatile default expression
@@ -39,6 +40,8 @@ interface AlterTableCmd {
         constraints?: Array<{
           Constraint: {
             contype: string;
+            conname?: string;
+            skip_validation?: boolean;
             raw_expr?: Record<string, unknown>;
             generated_when?: string;
             /** PG18+: 's' = STORED, 'v' = VIRTUAL. Absent on PG17 and older parse trees (STORED only). */
@@ -261,6 +264,51 @@ export function checkAddColumn(
             `CREATE UNIQUE INDEX CONCURRENTLY ${indexName} ON ${safeTableName} (${safeColumnName});`,
             `ALTER TABLE ${safeTableName} ADD CONSTRAINT ${constraintName} ${kind} USING INDEX ${indexName};`,
             concurrentIndexRetryNote(indexName),
+          ],
+        },
+      });
+    }
+
+    // Inline CHECK: parse_utilcmd.c collects column-level CHECKs into
+    // ckconstraints and emits them as AT_AddConstraint; for ALTER TABLE
+    // transformCheckConstraints runs with skipValidation = false, and a column
+    // constraint cannot be written NOT VALID. tablecmds.c
+    // ATAddCheckConstraint() therefore queues each one in tab->constraints and
+    // ATRewriteTable() sets needscan for CONSTR_CHECK, so the whole table is
+    // scanned while ACCESS EXCLUSIVE is held (REL_17_STABLE). A PG18
+    // `CHECK (...) NOT ENFORCED` (a following CONSTR_ATTR_NOT_ENFORCED entry) is
+    // never validated, so it is not reported.
+    const inlineChecks: string[] = [];
+    constraints.forEach((con, index) => {
+      if (con.Constraint.contype !== 'CONSTR_CHECK' || con.Constraint.skip_validation === true) return;
+      let notEnforced = false;
+      for (let i = index + 1; i < constraints.length; i++) {
+        const attr = constraints[i].Constraint.contype;
+        if (!attr.startsWith('CONSTR_ATTR_')) break;
+        if (attr === 'CONSTR_ATTR_NOT_ENFORCED') notEnforced = true;
+      }
+      if (!notEnforced) {
+        inlineChecks.push(con.Constraint.conname ?? `${tableName ?? 'tbl'}_${colDef.colname}_check`);
+      }
+    });
+    if (inlineChecks.length > 0) {
+      const safeTableName = tableName ? quoteIdentifier(tableName) : '<table>';
+      const safeColumnName = quoteIdentifier(colDef.colname);
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName,
+        lockMode: LockMode.ACCESS_EXCLUSIVE,
+        blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+        risk: RiskLevel.MEDIUM,
+        message: `ADD COLUMN "${colDef.colname}" with inline CHECK ${inlineChecks.map((name) => `"${name}"`).join(', ')} without NOT VALID: acquires ACCESS EXCLUSIVE lock and scans the entire table to validate the constraint, blocking reads and writes`,
+        ruleId: 'add-column-inline-check',
+        safeRewrite: {
+          description: 'Add the column without the CHECK, then add the CHECK as NOT VALID and validate it separately',
+          steps: [
+            `ALTER TABLE ${safeTableName} ADD COLUMN IF NOT EXISTS ${safeColumnName} ${getTypeName(colDef.typeName) || '<type>'};`,
+            `ALTER TABLE ${safeTableName} ADD CONSTRAINT ${quoteIdentifier(inlineChecks[0])} CHECK (<expression>) NOT VALID;`,
+            `ALTER TABLE ${safeTableName} VALIDATE CONSTRAINT ${quoteIdentifier(inlineChecks[0])};`,
           ],
         },
       });
