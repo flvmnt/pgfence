@@ -124,3 +124,38 @@ describe('identifiers are compared the way Postgres does (case-sensitive once fo
     expect(getProvingChecks(ctx, { relname: 't' }, 'A')).toEqual(['ck']);
   });
 });
+
+describe('a CHECK that does not reach inheritance children does not prove SET NOT NULL', () => {
+  it('NO INHERIT', async () => {
+    const risk = await setNotNullRisk(
+      'ALTER TABLE t ADD CONSTRAINT ck CHECK (a IS NOT NULL) NO INHERIT;\n' +
+        'ALTER TABLE t ALTER COLUMN a SET NOT NULL;\n',
+    );
+    expect(risk).toBe(RiskLevel.MEDIUM);
+  });
+
+  it('NO INHERIT inside CREATE TABLE', async () => {
+    const ctx = createAnalysisContext();
+    const stmts = await parseSQL(
+      'CREATE TABLE t (a int, CONSTRAINT ck CHECK (a IS NOT NULL) NO INHERIT, CONSTRAINT ok CHECK (a IS NOT NULL));',
+    );
+    for (const s of stmts) recordStatement(ctx, s);
+    expect(getProvingChecks(ctx, { relname: 't' }, 'a')).toEqual(['ok']);
+  });
+
+  it('ALTER TABLE ONLY', async () => {
+    const risk = await setNotNullRisk(
+      'ALTER TABLE ONLY t ADD CONSTRAINT ck CHECK (a IS NOT NULL);\n' +
+        'ALTER TABLE t ALTER COLUMN a SET NOT NULL;\n',
+    );
+    expect(risk).toBe(RiskLevel.MEDIUM);
+  });
+
+  it('a normal recursing CHECK still proves it', async () => {
+    const risk = await setNotNullRisk(
+      'ALTER TABLE t ADD CONSTRAINT ck CHECK (a IS NOT NULL);\n' +
+        'ALTER TABLE t ALTER COLUMN a SET NOT NULL;\n',
+    );
+    expect(risk).toBe(RiskLevel.LOW);
+  });
+});

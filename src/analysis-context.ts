@@ -30,6 +30,8 @@ import type { SchemaLookup } from './schema-snapshot.js';
 interface RelationRef {
   schemaname?: string;
   relname?: string;
+  /** False for `ONLY t`, true (or omitted by older callers) for a normal reference. */
+  inh?: boolean;
 }
 
 type TableKind = 'partitioned' | 'plain' | 'ambiguous';
@@ -165,6 +167,7 @@ function nonNullColumns(expr: CheckExprNode | undefined, out: Set<string>): void
 interface ConstraintNode {
   contype?: string;
   conname?: string;
+  is_no_inherit?: boolean;
   skip_validation?: boolean;
   raw_expr?: CheckExprNode;
 }
@@ -174,8 +177,14 @@ function trackCheck(
   tableKey: string,
   constraint: ConstraintNode | undefined,
   validAtCreation: boolean,
+  /** False for `ALTER TABLE ONLY`, which does not recurse to inheritance children. */
+  recurses = true,
 ): void {
   if (!constraint || constraint.contype !== 'CONSTR_CHECK' || !constraint.conname) return;
+  // SET NOT NULL recurses to inheritance children (tablecmds.c ATPrepSetNotNull),
+  // and a child only skips its scan if it carries the CHECK too. A NO INHERIT or
+  // ONLY check is absent from the children, so it cannot be trusted as a proof.
+  if (constraint.is_no_inherit === true || !recurses) return;
   const columns = new Set<string>();
   nonNullColumns(constraint.raw_expr, columns);
   if (columns.size === 0) return;
@@ -263,7 +272,7 @@ export function recordStatement(ctx: AnalysisContext, stmt: ParsedStatement): vo
         const c = cmd.AlterTableCmd;
         if (!c) continue;
         if (c.subtype === 'AT_AddConstraint') {
-          trackCheck(ctx, key, c.def?.Constraint, true);
+          trackCheck(ctx, key, c.def?.Constraint, true, node.relation?.inh === true);
         } else if (c.subtype === 'AT_ValidateConstraint' && c.name) {
           const entry = ctx.notNullChecks.get(key)?.get(c.name);
           if (entry) entry.valid = true;
