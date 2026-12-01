@@ -4,7 +4,7 @@ import { rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { analyze } from '../src/analyzer.js';
-import { RiskLevel } from '../src/types.js';
+import { RiskLevel, LockMode } from '../src/types.js';
 import type { CheckResult, PgfenceConfig } from '../src/types.js';
 
 const config: PgfenceConfig = {
@@ -83,5 +83,30 @@ describe('constant DEFAULT finding next to a scanning inline constraint', () => 
   it('keeps the instant wording when nothing else scans', async () => {
     const checks = await checksFor('ALTER TABLE t ADD COLUMN c bigint DEFAULT 1;');
     expect(one(checks, 'add-column-constant-default').message).toContain('instant metadata-only');
+  });
+});
+
+describe('DROP INDEX ... CASCADE', () => {
+  it('does not claim an index drop destroys table columns', async () => {
+    const checks = await checksFor('DROP INDEX idx_a CASCADE;');
+    const cascade = one(checks, 'drop-cascade');
+    expect(cascade.message).not.toContain('table columns');
+    expect(cascade.message).toContain('foreign key');
+  });
+
+  it('still describes columns for CASCADE on a type', async () => {
+    const checks = await checksFor('DROP TYPE mood CASCADE;');
+    expect(one(checks, 'drop-cascade').message).toContain('table columns');
+  });
+
+  // RemoveRelations() in tablecmds.c: "DROP INDEX CONCURRENTLY does not support CASCADE".
+  it('reports DROP INDEX CONCURRENTLY ... CASCADE as a statement PostgreSQL rejects', async () => {
+    const checks = await checksFor('DROP INDEX CONCURRENTLY idx_a CASCADE;');
+    const cascade = one(checks, 'drop-cascade');
+    expect(cascade.message).toContain('does not support CASCADE');
+    expect(cascade.message).toContain('rejects');
+    expect(cascade.lockMode).not.toBe(LockMode.ACCESS_EXCLUSIVE);
+    expect(cascade.message).not.toContain('takes ACCESS EXCLUSIVE');
+    expect(cascade.risk).toBe(RiskLevel.HIGH);
   });
 });
