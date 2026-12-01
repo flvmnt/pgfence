@@ -31,6 +31,12 @@ import { checkDropObject } from './rules/drop-object.js';
 import { checkRenameObject } from './rules/rename-object.js';
 import { createdObjectKeys, keyAddedLater, lastKeyAddedAt } from './object-ref.js';
 import { checkPolicies } from './rules/policy.js';
+import { checkSessionAndServer } from './rules/session-and-server.js';
+import { checkTableStorage } from './rules/table-storage.js';
+import { checkFunctionSecurity } from './rules/function-security.js';
+import { checkIdentifierLength } from './rules/identifier-length.js';
+import { checkMerge } from './rules/merge-statements.js';
+import { checkMergeAlterTable } from './rules/merge-alter-table.js';
 import { fetchTableStats } from './db-stats.js';
 import { getAnalysisHooks } from './analysis-hooks.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from './table-ref.js';
@@ -222,6 +228,9 @@ export async function analyze(
     const createdTables = new Set<string>();
     const writtenTables = new Set<string>();
 
+    // Cross-statement rules (a finding is attached to one statement of the run)
+    const fileLevelChecks = checkMergeAlterTable(stmts);
+
     // Apply statement-level rules (respecting inline ignore directives + visibility logic)
     const checks: CheckResult[] = [];
     // Non-table objects (views, sequences, types, functions, ...) created earlier in THIS file,
@@ -246,6 +255,8 @@ export async function analyze(
       }
 
       // Flag DO blocks, functions, and procedures as unanalyzable for coverage stats
+      // (the body is opaque). A CREATE FUNCTION statement itself is still checked below
+      // for properties visible in its header, such as SECURITY DEFINER.
       if (stmt.nodeType === 'DoStmt' || stmt.nodeType === 'CreateFunctionStmt' || stmt.nodeType === 'CreateProcedureStmt') {
         // Line of the statement's first real token in the original file. Extraction
         // warnings carry 0-based columns (as the AST extractors report them).
@@ -258,12 +269,13 @@ export async function analyze(
           unanalyzable: true,
         });
         unanalyzableParsedStatementCount++;
-        continue;
+        if (stmt.nodeType === 'DoStmt') continue;
       }
 
       const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup, createdObjects);
+      builtInChecks.push(...(fileLevelChecks.get(stmt) ?? []));
       // Gap 14: Run plugin rules alongside built-in rules
-      if (plugins.rules.length > 0) {
+      if (plugins.rules.length > 0 && stmt.nodeType !== 'CreateFunctionStmt') {
         builtInChecks.push(...runPluginRules(plugins.rules, stmt, config, extraction.warnings, filePath));
       }
       const rawChecks = filterByRulesConfig(builtInChecks, config.rules);
@@ -451,6 +463,11 @@ export function applyRules(
   results.push(...checkDropObject(stmt, createdObjects));
   results.push(...checkRenameObject(stmt));
   results.push(...checkDomainConstraint(stmt));
+  results.push(...checkSessionAndServer(stmt));
+  results.push(...checkTableStorage(stmt));
+  results.push(...checkFunctionSecurity(stmt));
+  results.push(...checkIdentifierLength(stmt));
+  results.push(...checkMerge(stmt));
   return results;
 }
 

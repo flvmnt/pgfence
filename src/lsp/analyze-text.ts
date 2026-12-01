@@ -10,6 +10,7 @@ import { parseSQL } from '../parser.js';
 import type { ParsedStatement } from '../parser.js';
 import { applyRules, filterByRulesConfig, adjustRisk, detectFormat, RISK_ORDER } from '../analyzer.js';
 import { checkPolicies } from '../rules/policy.js';
+import { checkMergeAlterTable } from '../rules/merge-alter-table.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from '../table-ref.js';
 import { createdObjectKeys, keyAddedLater, lastKeyAddedAt } from '../object-ref.js';
 import { loadSnapshot, loadSnapshotFile } from '../schema-snapshot.js';
@@ -242,6 +243,9 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
     : config;
   let unanalyzableParsedStatementCount = 0;
 
+  // Cross-statement rules (a finding is attached to one statement of the run)
+  const fileLevelChecks = checkMergeAlterTable(stmts);
+
   // Apply statement-level rules
   for (const [stmtIndex, stmt] of stmts.entries()) {
     const stmtTableKey = getStatementTableKey(stmt);
@@ -272,11 +276,12 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
         unanalyzable: true,
       });
       unanalyzableParsedStatementCount++;
-      continue;
+      if (stmt.nodeType === 'DoStmt') continue;
     }
 
     const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup, createdObjects);
-    if (plugins.rules.length > 0) {
+    builtInChecks.push(...(fileLevelChecks.get(stmt) ?? []));
+    if (plugins.rules.length > 0 && stmt.nodeType !== 'CreateFunctionStmt') {
       builtInChecks.push(...runPluginRules(plugins.rules, stmt, ruleConfig, result.extractionWarnings, filePath));
     }
     const rawChecks = filterByRulesConfig(builtInChecks, config.rules);

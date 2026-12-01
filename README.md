@@ -440,6 +440,25 @@ These ship in v0.6 and are not flagged by Eugene, Squawk, pgrubic, or strong_mig
 | 68 | `REPLICA IDENTITY NOTHING` (`replica-identity-nothing`) | ACCESS EXCLUSIVE (brief) | MEDIUM | Use the primary key (`DEFAULT`) or `USING INDEX` on a unique NOT NULL index |
 | 69 | `CREATE TABLE` without a primary key or unique NOT NULL key (`create-table-no-primary-key`) | none | LOW | Declare a key; not reported for temp, unlogged, partition and `LIKE` tables or when the same file adds a key later |
 
+### Session, server, storage and statement-shape checks
+
+Added in 0.9. Several of these are not table-lock hazards (server settings, durability, naming, security); they report the least restrictive lock mode and block nothing, and say so in the message.
+
+| Rule | Pattern | Lock Mode | Risk | Safe Alternative |
+|------|---------|-----------|------|------------------|
+| `lock-table` | `LOCK TABLE t [IN mode MODE] [NOWAIT]` | Mode from the statement (ACCESS EXCLUSIVE when none is given) | HIGH for ACCESS EXCLUSIVE, EXCLUSIVE, SHARE ROW EXCLUSIVE; MEDIUM for SHARE or any mode with NOWAIT; LOW for weaker modes | Remove it (DDL takes the lock it needs), or the weakest self-conflicting mode with `lock_timeout` and `NOWAIT` |
+| `alter-system` | `ALTER SYSTEM SET / RESET` | none (cluster-wide setting) | HIGH | Set parameters in infrastructure config or with `SET LOCAL` |
+| `alter-database-role-set` | `ALTER DATABASE / ROLE / USER ... SET / RESET` | none (new-session defaults) | MEDIUM | Per-session `SET LOCAL`, or manage defaults in provisioning |
+| `create-unlogged-table` | `CREATE UNLOGGED TABLE`, `CREATE UNLOGGED MATERIALIZED VIEW`, `SELECT ... INTO UNLOGGED` | none | MEDIUM | Use a logged table unless the data is disposable |
+| `set-tablespace-all` | `ALTER TABLE / INDEX / MATERIALIZED VIEW ALL IN TABLESPACE ... SET TABLESPACE` | ACCESS EXCLUSIVE on every matching relation at once | CRITICAL | Move relations one at a time, or `pg_repack --tablespace` |
+| `drop-tablespace` | `DROP TABLESPACE` | none on tables | MEDIUM | Separate ops procedure |
+| `autovacuum-disabled` | `SET (autovacuum_enabled = false)`, `toast.autovacuum_enabled`, `CREATE TABLE ... WITH (autovacuum_enabled = false)` | SHARE UPDATE EXCLUSIVE (ALTER) | MEDIUM | Tune scale factors and thresholds instead of disabling |
+| `security-definer-search-path` | `CREATE FUNCTION / PROCEDURE ... SECURITY DEFINER` without `SET search_path` (MEDIUM), or a `search_path` that does not end in `pg_temp` (LOW) | none | MEDIUM / LOW | `SET search_path = pg_catalog, public, pg_temp`, schema-qualify, revoke `PUBLIC` execute |
+| `identifier-too-long` | Identifiers longer than 63 bytes (UTF-8 bytes, not characters), which PostgreSQL silently truncates | none | LOW | Shorten the name |
+| `merge-alter-table` | Repeated ALTER TABLE on one table: consecutive `ALTER TABLE` statements that each scan or rewrite (`SET NOT NULL`, type change, validated `CHECK`, rewriting `ADD COLUMN`, `SET LOGGED`) | ACCESS EXCLUSIVE | LOW | One `ALTER TABLE t action1, action2;` |
+
+`MERGE ... WHEN MATCHED THEN DELETE` with an always-true `ON` condition and no `AND` condition is reported as `delete-without-where`, and the matching unconditional `UPDATE` as `update-in-migration`, the same as `DELETE` and `UPDATE` without `WHERE`. A `MERGE` that joins on real columns is not flagged.
+
 ### Transaction & Policy Checks
 
 | # | Pattern | Severity |
@@ -448,6 +467,7 @@ These ship in v0.6 and are not flagged by Eugene, Squawk, pgrubic, or strong_mig
 | 40 | Multiple ACCESS EXCLUSIVE statements compounding | warning |
 | 41 | `CREATE INDEX CONCURRENTLY` inside transaction | error |
 | 42 | Bulk `UPDATE` without `WHERE` in migration | warning |
+| | `non-transactional-in-transaction`: `VACUUM`, `ALTER SYSTEM`, `CREATE/DROP DATABASE`, `CREATE/DROP TABLESPACE`, `ALTER DATABASE ... SET TABLESPACE`, `CLUSTER` without a table, `REINDEX SCHEMA/DATABASE/SYSTEM` inside a transaction | error |
 
 ## Policy Checks
 
@@ -458,6 +478,7 @@ Beyond DDL analysis, pgfence enforces operational best practices:
 - **Missing `SET application_name`**: enables `pg_stat_activity` visibility
 - **Missing `SET idle_in_transaction_session_timeout`**: prevents orphaned locks
 - **`CREATE INDEX CONCURRENTLY` inside transaction**: will fail at runtime
+- **Other non-transactional statements inside a transaction** (`VACUUM`, `ALTER SYSTEM`, `CREATE/DROP DATABASE`, `CREATE/DROP TABLESPACE`, `CLUSTER` without a table, `REINDEX SCHEMA/DATABASE/SYSTEM`): will fail at runtime (`non-transactional-in-transaction`)
 - **NOT VALID + VALIDATE in same transaction**: defeats the purpose of NOT VALID
 - **Multiple ACCESS EXCLUSIVE statements**: compounding lock duration
 - **Bulk `UPDATE` without `WHERE`**: should run out-of-band in batches

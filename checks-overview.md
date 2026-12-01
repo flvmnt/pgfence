@@ -56,6 +56,30 @@ This tracked reference keeps the shipped open-source rule families easy to audit
 
 `Trigger operations` cover trigger creation, replacement, enable or disable flows, and the lock implications around modifying trigger state on a live table.
 
+### Session and server level statements
+
+`Session and server level statements` cover explicit `LOCK TABLE`, `ALTER SYSTEM`, `ALTER DATABASE` and `ALTER ROLE` setting changes, `ALTER ... ALL IN TABLESPACE`, `DROP TABLESPACE`, and the list of statements PostgreSQL refuses to run inside a transaction block.
+
+### Table durability and storage settings
+
+`Table durability and storage settings` cover `CREATE UNLOGGED TABLE` and disabling autovacuum with `autovacuum_enabled = false`.
+
+### SECURITY DEFINER search_path
+
+`SECURITY DEFINER search_path` covers functions and procedures that run with owner privileges without a pinned `search_path`.
+
+### Identifiers longer than 63 bytes
+
+`Identifiers longer than 63 bytes` covers names that PostgreSQL silently truncates, measured in UTF-8 bytes.
+
+### MERGE statements
+
+`MERGE statements` cover `MERGE ... WHEN MATCHED THEN DELETE` with an always-true `ON` condition, treated like `DELETE` without `WHERE`.
+
+### Repeated ALTER TABLE on one table
+
+`Repeated ALTER TABLE on one table` covers consecutive `ALTER TABLE` statements whose table scans or rewrites PostgreSQL would share if they were one statement.
+
 ## Policy Checks
 
 Policy checks live alongside the rule families above and enforce migration guardrails that are easy to forget in review:

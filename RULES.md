@@ -147,6 +147,33 @@ Most Postgres migration linters miss these, but pgfence flags them:
 - `DELETE ... WHERE TRUE` (or no WHERE): writes a row version for every row, ROW EXCLUSIVE, but generates massive WAL. Batch instead.
 - `DROP COLUMN`: ACCESS EXCLUSIVE. The column data is not actually removed; the column is just hidden. Reads and writes block while metadata updates.
 
+### Explicit locks
+
+- `LOCK TABLE t` with no mode takes ACCESS EXCLUSIVE, the most restrictive mode (`sql-lock`). The lock is held until the transaction ends, so it also extends the lock window of every later statement. DDL already takes the lock it needs: delete the `LOCK TABLE`, or use the weakest self-conflicting mode with `lock_timeout` and `NOWAIT`. `LOCK TABLE` is an error outside a transaction block.
+
+### Statements that cannot run in a transaction block
+
+`VACUUM` (not `ANALYZE`), `ALTER SYSTEM`, `CREATE/DROP DATABASE`, `CREATE/DROP TABLESPACE`, `ALTER DATABASE ... SET TABLESPACE`, `CLUSTER` without a table name and `REINDEX SCHEMA/DATABASE/SYSTEM` call `PreventInTransactionBlock` and fail at runtime inside `BEGIN ... COMMIT` or inside a runner that wraps migrations (`non-transactional-in-transaction`). Run them as their own non-transactional step.
+
+### Server, database and role settings
+
+- `ALTER SYSTEM`: writes `postgresql.auto.conf` for the whole cluster, is typically unavailable on managed Postgres, and does not belong in a schema migration. HIGH.
+- `ALTER DATABASE ... SET` and `ALTER ROLE ... SET`: change the session default of every new session (for example `search_path`, `lock_timeout`). MEDIUM.
+- `DROP TABLESPACE`: fails unless the tablespace is empty, cannot run in a transaction block. MEDIUM.
+- `ALTER TABLE | INDEX | MATERIALIZED VIEW ALL IN TABLESPACE a SET TABLESPACE b`: locks every matching relation ACCESS EXCLUSIVE first, then moves each (`sql-altertable`, `AlterTableMoveAll`). CRITICAL. Move relations one at a time instead; the single-relation `SET TABLESPACE` is reported separately as `set-tablespace`.
+
+### Durability, storage and naming
+
+- `CREATE UNLOGGED TABLE`: truncated after a crash and not replicated to standbys (`sql-createtable`). MEDIUM. `ALTER TABLE ... SET LOGGED / UNLOGGED` is the separate `set-logged-unlogged` rewrite.
+- `autovacuum_enabled = false` (via `ALTER TABLE SET` or `CREATE TABLE WITH`): the lock is SHARE UPDATE EXCLUSIVE, the hazard is bloat and stale statistics. MEDIUM. Tune thresholds instead.
+- `SECURITY DEFINER` functions without `SET search_path`: privilege escalation through objects that shadow the ones the function uses (`sql-createfunction`, "Writing SECURITY DEFINER Functions Safely"). MEDIUM; LOW advisory when `search_path` does not end in `pg_temp`. A security finding, not a lock finding.
+- Identifiers longer than 63 bytes are silently truncated (`NAMEDATALEN - 1`, bytes not characters). LOW. Two long names sharing a 63-byte prefix collide.
+
+### Statement shape
+
+- `MERGE ... WHEN MATCHED THEN DELETE` with an always-true `ON` condition: same as `DELETE` without `WHERE` (`delete-without-where`); the unconditional `UPDATE` form is `update-in-migration`.
+- Repeated `ALTER TABLE` on one table (`merge-alter-table`): actions in one statement share a single scan or rewrite (`SET NOT NULL`, `CHECK`, column type changes), so combine consecutive ones. Keep `NOT VALID` adds and `VALIDATE CONSTRAINT` separate on purpose.
+
 ## Safe rewrite patterns (memorize these)
 
 ### Add a NOT NULL column with a default
