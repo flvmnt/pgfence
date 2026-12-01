@@ -425,6 +425,18 @@ These ship in v0.6 and are not flagged by Eugene, Squawk, pgrubic, or strong_mig
 | 48 | `CREATE POLICY` | ACCESS EXCLUSIVE (brief) | MEDIUM | Inert until RLS is enabled; verify ordering with `ALTER TABLE ENABLE ROW LEVEL SECURITY` |
 | 49 | `CREATE TYPE ... AS ENUM` | n/a | LOW | Postgres has no `ALTER TYPE ... DROP VALUE`; prefer lookup table or CHECK constraint for evolving sets |
 
+### Session, server, storage and statement-shape checks
+
+Added in 0.9. Several of these are not table-lock hazards (server settings, durability, naming, security); they report the least restrictive lock mode and block nothing, and say so in the message.
+
+| Rule | Pattern | Lock Mode | Risk | Safe Alternative |
+|------|---------|-----------|------|------------------|
+| `lock-table` | `LOCK TABLE t [IN mode MODE] [NOWAIT]` | Mode from the statement (ACCESS EXCLUSIVE when none is given) | HIGH for ACCESS EXCLUSIVE, EXCLUSIVE, SHARE ROW EXCLUSIVE; MEDIUM for SHARE or any mode with NOWAIT; LOW for weaker modes | Remove it (DDL takes the lock it needs), or the weakest self-conflicting mode with `lock_timeout` and `NOWAIT` |
+| `alter-system` | `ALTER SYSTEM SET / RESET` | none (cluster-wide setting) | HIGH | Set parameters in infrastructure config or with `SET LOCAL` |
+| `alter-database-role-set` | `ALTER DATABASE / ROLE / USER ... SET / RESET` | none (new-session defaults) | MEDIUM | Per-session `SET LOCAL`, or manage defaults in provisioning |
+| `set-tablespace-all` | `ALTER TABLE / INDEX / MATERIALIZED VIEW ALL IN TABLESPACE ... SET TABLESPACE` | ACCESS EXCLUSIVE on every matching relation at once | CRITICAL | Move relations one at a time, or `pg_repack --tablespace` |
+| `drop-tablespace` | `DROP TABLESPACE` | none on tables | MEDIUM | Separate ops procedure |
+
 ### Transaction & Policy Checks
 
 | # | Pattern | Severity |
@@ -433,6 +445,7 @@ These ship in v0.6 and are not flagged by Eugene, Squawk, pgrubic, or strong_mig
 | 40 | Multiple ACCESS EXCLUSIVE statements compounding | warning |
 | 41 | `CREATE INDEX CONCURRENTLY` inside transaction | error |
 | 42 | Bulk `UPDATE` without `WHERE` in migration | warning |
+| | `non-transactional-in-transaction`: `VACUUM`, `ALTER SYSTEM`, `CREATE/DROP DATABASE`, `CREATE/DROP TABLESPACE`, `ALTER DATABASE ... SET TABLESPACE`, `CLUSTER` without a table, `REINDEX SCHEMA/DATABASE/SYSTEM` inside a transaction | error |
 
 ## Policy Checks
 
@@ -443,6 +456,7 @@ Beyond DDL analysis, pgfence enforces operational best practices:
 - **Missing `SET application_name`**: enables `pg_stat_activity` visibility
 - **Missing `SET idle_in_transaction_session_timeout`**: prevents orphaned locks
 - **`CREATE INDEX CONCURRENTLY` inside transaction**: will fail at runtime
+- **Other non-transactional statements inside a transaction** (`VACUUM`, `ALTER SYSTEM`, `CREATE/DROP DATABASE`, `CREATE/DROP TABLESPACE`, `CLUSTER` without a table, `REINDEX SCHEMA/DATABASE/SYSTEM`): will fail at runtime (`non-transactional-in-transaction`)
 - **NOT VALID + VALIDATE in same transaction**: defeats the purpose of NOT VALID
 - **Multiple ACCESS EXCLUSIVE statements**: compounding lock duration
 - **Bulk `UPDATE` without `WHERE`**: should run out-of-band in batches

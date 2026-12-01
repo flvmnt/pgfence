@@ -1,0 +1,270 @@
+import { describe, it, expect } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { analyze } from '../src/analyzer.js';
+import { RiskLevel, LockMode } from '../src/types.js';
+import type { AnalysisResult, PgfenceConfig } from '../src/types.js';
+
+const config: PgfenceConfig = {
+  format: 'auto',
+  output: 'cli',
+  minPostgresVersion: 14,
+  maxAllowedRisk: RiskLevel.CRITICAL,
+  requireLockTimeout: false,
+  requireStatementTimeout: false,
+};
+
+async function run(sql: string, overrides: Partial<PgfenceConfig> = {}, ext = '.sql'): Promise<AnalysisResult> {
+  const file = path.join(tmpdir(), `pgfence-stmt-rules-${randomUUID()}${ext}`);
+  await writeFile(file, sql, 'utf8');
+  try {
+    const results = await analyze([file], { ...config, ...overrides });
+    return results[0];
+  } finally {
+    await rm(file, { force: true });
+  }
+}
+
+function checks(result: AnalysisResult, ruleId: string) {
+  return result.checks.filter((c) => c.ruleId === ruleId);
+}
+
+function violations(result: AnalysisResult, ruleId: string) {
+  return result.policyViolations.filter((v) => v.ruleId === ruleId);
+}
+
+describe('lock-table', () => {
+  it('reports ACCESS EXCLUSIVE HIGH when no mode is given', async () => {
+    const result = await run('LOCK TABLE users;');
+    const [check] = checks(result, 'lock-table');
+    expect(check).toBeDefined();
+    expect(check.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
+    expect(check.risk).toBe(RiskLevel.HIGH);
+    expect(check.tableName).toBe('users');
+    expect(check.blocks).toEqual({ reads: true, writes: true, otherDdl: true });
+  });
+
+  it.each([
+    ['LOCK TABLE users IN ACCESS EXCLUSIVE MODE;', LockMode.ACCESS_EXCLUSIVE, RiskLevel.HIGH],
+    ['LOCK TABLE users IN EXCLUSIVE MODE;', LockMode.EXCLUSIVE, RiskLevel.HIGH],
+    ['LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE;', LockMode.SHARE_ROW_EXCLUSIVE, RiskLevel.HIGH],
+    ['LOCK TABLE users IN SHARE MODE;', LockMode.SHARE, RiskLevel.MEDIUM],
+    ['LOCK TABLE users IN ACCESS EXCLUSIVE MODE NOWAIT;', LockMode.ACCESS_EXCLUSIVE, RiskLevel.MEDIUM],
+    ['LOCK TABLE users IN SHARE UPDATE EXCLUSIVE MODE;', LockMode.SHARE_UPDATE_EXCLUSIVE, RiskLevel.LOW],
+    ['LOCK TABLE users IN ROW EXCLUSIVE MODE;', LockMode.ROW_EXCLUSIVE, RiskLevel.LOW],
+    ['LOCK TABLE users IN ROW SHARE MODE;', LockMode.ROW_SHARE, RiskLevel.LOW],
+    ['LOCK TABLE users IN ACCESS SHARE MODE;', LockMode.ACCESS_SHARE, RiskLevel.LOW],
+  ])('%s', async (sql, lockMode, risk) => {
+    const [check] = checks(await run(sql), 'lock-table');
+    expect(check.lockMode).toBe(lockMode);
+    expect(check.risk).toBe(risk);
+  });
+
+  it('reflects the real blocked operations of a weaker mode', async () => {
+    const [check] = checks(await run('LOCK TABLE users IN SHARE MODE;'), 'lock-table');
+    expect(check.blocks.reads).toBe(false);
+    expect(check.blocks.writes).toBe(true);
+  });
+
+  it('reports one finding per locked table', async () => {
+    const found = checks(await run('LOCK TABLE ONLY a, b IN SHARE MODE;'), 'lock-table');
+    expect(found.map((c) => c.tableName)).toEqual(['a', 'b']);
+  });
+
+  it('does not fire on unrelated statements', async () => {
+    expect(checks(await run('SELECT 1;'), 'lock-table')).toHaveLength(0);
+  });
+
+  it('counts an ACCESS EXCLUSIVE LOCK TABLE as a lock holder for the policy checks', async () => {
+    const compounding = await run(`BEGIN;
+LOCK TABLE users IN ACCESS EXCLUSIVE MODE;
+ALTER TABLE users DROP COLUMN legacy;
+COMMIT;`);
+    expect(violations(compounding, 'statement-after-access-exclusive')).toHaveLength(1);
+
+    const late = await run(`LOCK TABLE users;
+SET lock_timeout = '2s';`);
+    expect(violations(late, 'lock-timeout-after-dangerous-statement')).toHaveLength(1);
+  });
+
+  it('does not count a weak LOCK TABLE as an ACCESS EXCLUSIVE holder', async () => {
+    const result = await run(`BEGIN;
+LOCK TABLE users IN SHARE UPDATE EXCLUSIVE MODE;
+ALTER TABLE users DROP COLUMN legacy;
+COMMIT;`);
+    expect(violations(result, 'statement-after-access-exclusive')).toHaveLength(0);
+  });
+});
+
+describe('non-transactional-in-transaction', () => {
+  it.each([
+    ['VACUUM users;', 'VACUUM'],
+    ['VACUUM (ANALYZE) users;', 'VACUUM'],
+    ['VACUUM ANALYZE users;', 'VACUUM'],
+    ["ALTER SYSTEM SET work_mem = '64MB';", 'ALTER SYSTEM'],
+    ['CREATE DATABASE tenant_a;', 'CREATE DATABASE'],
+    ['DROP DATABASE tenant_a;', 'DROP DATABASE'],
+    ["CREATE TABLESPACE fast LOCATION '/mnt/fast';", 'CREATE TABLESPACE'],
+    ['DROP TABLESPACE fast;', 'DROP TABLESPACE'],
+    ['CLUSTER;', 'CLUSTER'],
+    ['REINDEX SCHEMA public;', 'REINDEX SCHEMA'],
+    ['REINDEX DATABASE app;', 'REINDEX DATABASE'],
+    ['REINDEX SYSTEM app;', 'REINDEX SYSTEM'],
+    ['ALTER DATABASE app SET TABLESPACE fast;', 'ALTER DATABASE SET TABLESPACE'],
+  ])('flags %s inside BEGIN/COMMIT', async (statement, label) => {
+    const result = await run(`BEGIN;\n${statement}\nCOMMIT;`);
+    const found = violations(result, 'non-transactional-in-transaction');
+    expect(found).toHaveLength(1);
+    expect(found[0].severity).toBe('error');
+    expect(found[0].message).toContain(label);
+  });
+
+  it.each([
+    'VACUUM users;',
+    'VACUUM;',
+    "ALTER SYSTEM SET work_mem = '64MB';",
+    'CREATE DATABASE tenant_a;',
+    'CLUSTER;',
+    'REINDEX SCHEMA public;',
+  ])('does not flag %s outside a transaction', async (statement) => {
+    const result = await run(statement);
+    expect(violations(result, 'non-transactional-in-transaction')).toHaveLength(0);
+  });
+
+  it.each([
+    'ANALYZE users;',
+    'CLUSTER users USING users_pkey;',
+    'CLUSTER users;',
+    'REINDEX TABLE users;',
+    'REINDEX INDEX users_pkey;',
+    "ALTER DATABASE app SET search_path TO app;",
+    'ALTER DATABASE app OWNER TO app_owner;',
+  ])('does not flag %s inside a transaction', async (statement) => {
+    const result = await run(`BEGIN;\n${statement}\nCOMMIT;`);
+    expect(violations(result, 'non-transactional-in-transaction')).toHaveLength(0);
+  });
+
+  it('does not duplicate concurrent-in-transaction for REINDEX ... CONCURRENTLY SCHEMA', async () => {
+    const result = await run('BEGIN;\nREINDEX (CONCURRENTLY) SCHEMA public;\nCOMMIT;');
+    expect(violations(result, 'concurrent-in-transaction')).toHaveLength(1);
+    expect(violations(result, 'non-transactional-in-transaction')).toHaveLength(0);
+  });
+
+  it('stops flagging after COMMIT and resumes inside the next BEGIN', async () => {
+    const result = await run(`BEGIN;
+COMMIT;
+VACUUM users;
+BEGIN;
+VACUUM orders;
+COMMIT;`);
+    const found = violations(result, 'non-transactional-in-transaction');
+    expect(found).toHaveLength(1);
+    expect(found[0].statementIndex).toBe(4);
+  });
+
+  it('honors an inline ignore directive', async () => {
+    const result = await run(`BEGIN;
+-- pgfence-ignore: non-transactional-in-transaction
+VACUUM users;
+COMMIT;`);
+    expect(violations(result, 'non-transactional-in-transaction')).toHaveLength(0);
+  });
+
+  it('checks migrations that a wrapping ORM runner puts in a transaction', async () => {
+    const source = `import { MigrationInterface, QueryRunner } from 'typeorm';
+export class Vac1700000000000 implements MigrationInterface {
+  public async up(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query('VACUUM users');
+  }
+  public async down(queryRunner: QueryRunner): Promise<void> {}
+}
+`;
+    const result = await run(source, { format: 'typeorm' }, '.ts');
+    expect(violations(result, 'non-transactional-in-transaction')).toHaveLength(1);
+  });
+
+  it('still reports ALTER SYSTEM itself inside a transaction', async () => {
+    const result = await run("BEGIN;\nALTER SYSTEM SET work_mem = '64MB';\nCOMMIT;");
+    expect(checks(result, 'alter-system')).toHaveLength(1);
+    expect(violations(result, 'non-transactional-in-transaction')).toHaveLength(1);
+  });
+});
+
+describe('alter-system and alter-database-role-set', () => {
+  it.each([
+    "ALTER SYSTEM SET work_mem = '256MB';",
+    'ALTER SYSTEM RESET ALL;',
+    'ALTER SYSTEM RESET work_mem;',
+  ])('flags %s as HIGH without claiming a table lock', async (sql) => {
+    const [check] = checks(await run(sql), 'alter-system');
+    expect(check.risk).toBe(RiskLevel.HIGH);
+    expect(check.lockMode).toBe(LockMode.ACCESS_SHARE);
+    expect(check.blocks).toEqual({ reads: false, writes: false, otherDdl: false });
+  });
+
+  it.each([
+    'ALTER DATABASE app SET search_path TO app, public;',
+    "ALTER ROLE app_user SET statement_timeout = '30s';",
+    "ALTER USER app_user SET statement_timeout = '30s';",
+    'ALTER ROLE app_user IN DATABASE app RESET search_path;',
+    'ALTER ROLE ALL SET search_path = public;',
+    'ALTER DATABASE app RESET ALL;',
+  ])('flags %s as MEDIUM', async (sql) => {
+    const [check] = checks(await run(sql), 'alter-database-role-set');
+    expect(check).toBeDefined();
+    expect(check.risk).toBe(RiskLevel.MEDIUM);
+    expect(check.lockMode).toBe(LockMode.ACCESS_SHARE);
+  });
+
+  it.each([
+    "SET LOCAL statement_timeout = '30s';",
+    'ALTER DATABASE app OWNER TO app_owner;',
+    'ALTER ROLE app_user RENAME TO app_rw;',
+    'ALTER DATABASE app WITH CONNECTION LIMIT 5;',
+    'ALTER ROLE app_user WITH LOGIN;',
+  ])('does not flag %s', async (sql) => {
+    const result = await run(sql);
+    expect(checks(result, 'alter-system')).toHaveLength(0);
+    expect(checks(result, 'alter-database-role-set')).toHaveLength(0);
+  });
+});
+
+describe('set-tablespace-all and drop-tablespace', () => {
+  it.each([
+    ['ALTER TABLE ALL IN TABLESPACE slow SET TABLESPACE fast;', 'TABLE'],
+    ['ALTER INDEX ALL IN TABLESPACE slow SET TABLESPACE fast;', 'INDEX'],
+    ['ALTER MATERIALIZED VIEW ALL IN TABLESPACE slow SET TABLESPACE fast NOWAIT;', 'MATERIALIZED VIEW'],
+    ['ALTER TABLE ALL IN TABLESPACE slow OWNED BY app SET TABLESPACE fast;', 'TABLE'],
+  ])('flags %s as CRITICAL ACCESS EXCLUSIVE', async (sql, label) => {
+    const result = await run(sql);
+    const [check] = checks(result, 'set-tablespace-all');
+    expect(check).toBeDefined();
+    expect(check.risk).toBe(RiskLevel.CRITICAL);
+    expect(check.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
+    expect(check.message).toContain(`ALTER ${label} ALL IN TABLESPACE`);
+    // Not the single-relation rule.
+    expect(checks(result, 'set-tablespace')).toHaveLength(0);
+  });
+
+  it('flags DROP TABLESPACE as MEDIUM', async () => {
+    const [check] = checks(await run('DROP TABLESPACE slow;'), 'drop-tablespace');
+    expect(check.risk).toBe(RiskLevel.MEDIUM);
+  });
+
+  it('keeps the single-table SET TABLESPACE rule separate and unaffected', async () => {
+    const single = await run('ALTER TABLE users SET TABLESPACE fast;');
+    expect(checks(single, 'set-tablespace')).toHaveLength(1);
+    expect(checks(single, 'set-tablespace-all')).toHaveLength(0);
+    expect(checks(single, 'drop-tablespace')).toHaveLength(0);
+    const plain = await run('ALTER TABLE users ADD COLUMN note text;');
+    expect(checks(plain, 'set-tablespace-all')).toHaveLength(0);
+  });
+
+  it('counts ALL IN TABLESPACE as an ACCESS EXCLUSIVE holder for lock_timeout ordering', async () => {
+    const result = await run(`ALTER TABLE ALL IN TABLESPACE slow SET TABLESPACE fast;
+SET lock_timeout = '2s';`);
+    expect(violations(result, 'lock-timeout-after-dangerous-statement')).toHaveLength(1);
+  });
+});

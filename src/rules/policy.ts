@@ -20,6 +20,7 @@ import type { PgfenceConfig, PolicyViolation } from '../types.js';
 import type { LockMode } from '../types.js';
 import { createTransactionState, processTransactionStmt, recordLock } from '../transaction-state.js';
 import { isAlwaysTrueWhereClause } from './destructive.js';
+import { getLockStmtMode, getNonTransactionalOperation } from './session-and-server.js';
 
 /**
  * Parse a Postgres timeout string to milliseconds.
@@ -297,6 +298,22 @@ export function checkPolicies(
       }
     }
 
+    // Statements PostgreSQL refuses to run inside a transaction block (VACUUM, ALTER SYSTEM,
+    // CREATE/DROP DATABASE and TABLESPACE, multi-table CLUSTER, REINDEX SCHEMA/DATABASE/SYSTEM, ...).
+    // The CONCURRENTLY forms are reported by concurrent-in-transaction above.
+    if (statementRunsInTransaction) {
+      const nonTransactionalOp = getNonTransactionalOperation(stmt);
+      if (nonTransactionalOp && !isIgnored(stmt, 'non-transactional-in-transaction')) {
+        violations.push({
+          ruleId: 'non-transactional-in-transaction',
+          message: `${nonTransactionalOp} inside a transaction: PostgreSQL refuses to run it in a transaction block, so this migration will fail at runtime`,
+          suggestion: 'Move the statement to its own migration that runs outside BEGIN/COMMIT, or mark that migration as non-transactional in your migration runner',
+          severity: 'error',
+          statementIndex: i,
+        });
+      }
+    }
+
     // UPDATE inside migration → warning (flag bulk updates without an effective WHERE clause)
     if (stmt.nodeType === 'UpdateStmt') {
       const updateNode = stmt.node as { whereClause?: unknown };
@@ -476,6 +493,12 @@ function isAccessExclusiveStatement(stmt: ParsedStatement): boolean {
       return true;
     case 'RenameStmt':
       return true;
+    case 'LockStmt':
+      // Explicit LOCK TABLE (the default mode is ACCESS EXCLUSIVE) holds the lock until commit.
+      return getLockStmtMode(stmt) === 'ACCESS EXCLUSIVE';
+    case 'AlterTableMoveAllStmt':
+      // ALTER ... ALL IN TABLESPACE ... SET TABLESPACE locks every matching relation ACCESS EXCLUSIVE.
+      return true;
     case 'CreateTrigStmt':
       // CREATE TRIGGER takes SHARE ROW EXCLUSIVE, not ACCESS EXCLUSIVE
       return false;
@@ -602,6 +625,10 @@ function getStatementTable(stmt: ParsedStatement): string | null {
       const n = stmt.node as { relation?: { relname?: string } };
       return n.relation?.relname?.toLowerCase() ?? null;
     }
+    case 'LockStmt': {
+      const n = stmt.node as { relations?: Array<{ RangeVar?: { relname?: string } }> };
+      return n.relations?.[0]?.RangeVar?.relname?.toLowerCase() ?? null;
+    }
     default:
       return null;
   }
@@ -636,6 +663,8 @@ function getStatementLockMode(stmt: ParsedStatement): LockMode | null {
       return 'ACCESS EXCLUSIVE' as LockMode;
     case 'CreateTrigStmt':
       return 'SHARE ROW EXCLUSIVE' as LockMode;
+    case 'LockStmt':
+      return getLockStmtMode(stmt);
     default:
       return null;
   }
