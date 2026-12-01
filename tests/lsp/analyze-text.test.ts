@@ -169,6 +169,29 @@ ALTER TABLE fresh ADD COLUMN name text NOT NULL;`;
     expect(check).toBeDefined();
   });
 
+  it('should not let a newly-created table hide TRUNCATE of an existing table', async () => {
+    const sql = `CREATE TABLE fresh (id bigint);
+TRUNCATE fresh, users;`;
+    const result = await analyzeText({
+      content: sql,
+      filePath: 'migrations/001.sql',
+      config: defaultConfig,
+    });
+    const truncates = result.checks.filter(c => c.ruleId === 'truncate');
+    expect(truncates.map(c => c.tableName)).toEqual(['users']);
+  });
+
+  it('should not let a quoted created table hide checks on the unquoted table', async () => {
+    const sql = `CREATE TABLE "Users" (id bigint);
+ALTER TABLE users ALTER COLUMN name TYPE text;`;
+    const result = await analyzeText({
+      content: sql,
+      filePath: 'migrations/001.sql',
+      config: defaultConfig,
+    });
+    expect(result.checks.find(c => c.ruleId === 'alter-column-type')).toBeDefined();
+  });
+
   it('should respect inline pgfence-ignore directives', async () => {
     const sql = `-- pgfence-ignore: create-index-not-concurrent
 CREATE INDEX idx ON users (email);`;

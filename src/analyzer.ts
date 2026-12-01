@@ -30,7 +30,7 @@ import { checkProdFootguns } from './rules/prod-footguns.js';
 import { checkPolicies } from './rules/policy.js';
 import { fetchTableStats } from './db-stats.js';
 import { getAnalysisHooks } from './analysis-hooks.js';
-import { getStatementTableKey } from './table-ref.js';
+import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from './table-ref.js';
 import { loadSnapshot, loadSnapshotFile } from './schema-snapshot.js';
 import { loadPlugins, runPluginRules, runPluginPolicies } from './plugins.js';
 import type { LoadedPlugins } from './plugins.js';
@@ -217,13 +217,18 @@ export async function analyze(
     const checks: CheckResult[] = [];
     for (const stmt of stmts) {
       const stmtTableKey = getStatementTableKey(stmt);
-      if (stmt.nodeType === 'CreateStmt' && stmtTableKey) {
-        createdTables.add(stmtTableKey);
-        crossFileCreatedTables.add(stmtTableKey);
+      const visibilityKeys = getVisibilityTableKeys(stmt);
+      if (stmt.nodeType === 'CreateStmt') {
+        for (const key of visibilityKeys) {
+          createdTables.add(key);
+          crossFileCreatedTables.add(key);
+        }
       }
-      if (stmtTableKey && isDataModifyingStatement(stmt)) {
-        writtenTables.add(stmtTableKey);
-        crossFileWrittenTables.add(stmtTableKey);
+      if (isDataModifyingStatement(stmt)) {
+        for (const key of visibilityKeys) {
+          writtenTables.add(key);
+          crossFileWrittenTables.add(key);
+        }
       }
 
       // Flag DO blocks, functions, and procedures as unanalyzable for coverage stats
@@ -256,7 +261,8 @@ export async function analyze(
         if (stmt.ignoredRules?.includes('*') || stmt.ignoredRules?.includes(check.ruleId)) continue;
         // Filter: visibility logic - skip warnings for tables created in this migration
         // (but best-practice checks with appliesToNewTables still fire)
-        if (stmtTableKey && createdTables.has(stmtTableKey) && !writtenTables.has(stmtTableKey) && !check.appliesToNewTables) continue;
+        const visibilityKey = getCheckVisibilityKey(stmt, check.tableName);
+        if (visibilityKey && createdTables.has(visibilityKey) && !writtenTables.has(visibilityKey) && !check.appliesToNewTables) continue;
         if (stmtTableKey && check.tableName) {
           const checkTable = check.tableName.toLowerCase();
           if (stmtTableKey === checkTable || stmtTableKey.endsWith(`.${checkTable}`)) {

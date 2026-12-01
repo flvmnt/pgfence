@@ -10,7 +10,7 @@ import { parseSQL } from '../parser.js';
 import type { ParsedStatement } from '../parser.js';
 import { applyRules, filterByRulesConfig, adjustRisk, detectFormat, RISK_ORDER } from '../analyzer.js';
 import { checkPolicies } from '../rules/policy.js';
-import { getStatementTableKey } from '../table-ref.js';
+import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from '../table-ref.js';
 import { loadSnapshot, loadSnapshotFile } from '../schema-snapshot.js';
 import { loadPlugins, runPluginPolicies, runPluginRules } from '../plugins.js';
 import { RiskLevel } from '../types.js';
@@ -244,11 +244,16 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   // Apply statement-level rules
   for (const [stmtIndex, stmt] of stmts.entries()) {
     const stmtTableKey = getStatementTableKey(stmt);
-    if (stmt.nodeType === 'CreateStmt' && stmtTableKey) {
-      createdTables.add(stmtTableKey);
+    const visibilityKeys = getVisibilityTableKeys(stmt);
+    if (stmt.nodeType === 'CreateStmt') {
+      for (const key of visibilityKeys) {
+        createdTables.add(key);
+      }
     }
-    if (stmtTableKey && isDataModifyingStatement(stmt)) {
-      writtenTables.add(stmtTableKey);
+    if (isDataModifyingStatement(stmt)) {
+      for (const key of visibilityKeys) {
+        writtenTables.add(key);
+      }
     }
 
     // Flag DO blocks/functions as unanalyzable
@@ -278,7 +283,8 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
       // Inline ignore directives
       if (stmt.ignoredRules?.includes('*') || stmt.ignoredRules?.includes(check.ruleId)) continue;
       // Visibility: skip for newly-created tables
-      if (stmtTableKey && createdTables.has(stmtTableKey) && !writtenTables.has(stmtTableKey) && !check.appliesToNewTables) continue;
+      const visibilityKey = getCheckVisibilityKey(stmt, check.tableName);
+      if (visibilityKey && createdTables.has(visibilityKey) && !writtenTables.has(visibilityKey) && !check.appliesToNewTables) continue;
       if (stmtTableKey && check.tableName) {
         const checkTable = check.tableName.toLowerCase();
         if (stmtTableKey === checkTable || stmtTableKey.endsWith(`.${checkTable}`)) {

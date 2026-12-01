@@ -951,6 +951,20 @@ DROP TABLE old_data;`;
     expect(notNullCheck!.tableName).toBe('shared');
   });
 
+  it('should not let a newly-created table hide TRUNCATE of an existing table in the same statement', async () => {
+    const results = await analyze([fixture('new-table-truncate-mixed.sql')], defaultConfig);
+    const truncates = results[0].checks.filter((c) => c.ruleId === 'truncate');
+    expect(truncates.map((c) => c.tableName)).toEqual(['users']);
+    expect(results[0].maxRisk).toBe(RiskLevel.CRITICAL);
+  });
+
+  it('should treat quoted and unquoted table names as distinct for new-table suppression', async () => {
+    const results = await analyze([fixture('new-table-quoted-case.sql')], defaultConfig);
+    const typeCheck = results[0].checks.find((c) => c.ruleId === 'alter-column-type');
+    expect(typeCheck).toBeDefined();
+    expect(typeCheck!.tableName).toBe('users');
+  });
+
   // --- P1: ADD COLUMN json ---
 
   it('should detect ADD COLUMN with json type and suggest jsonb', async () => {
