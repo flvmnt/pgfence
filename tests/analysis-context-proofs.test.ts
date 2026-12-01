@@ -37,3 +37,47 @@ describe('CREATE TABLE IF NOT EXISTS establishes nothing about an existing table
     expect(risk).toBe(RiskLevel.LOW);
   });
 });
+
+describe('column changes invalidate CHECK proofs', () => {
+  const PROVE =
+    'ALTER TABLE t ADD CONSTRAINT t_a_nn CHECK (a IS NOT NULL) NOT VALID;\n' +
+    'ALTER TABLE t VALIDATE CONSTRAINT t_a_nn;\n';
+
+  it('RENAME COLUMN of the proven column', async () => {
+    const risk = await setNotNullRisk(
+      PROVE +
+        'ALTER TABLE t RENAME COLUMN a TO b;\n' +
+        'ALTER TABLE t ADD COLUMN a int;\n' +
+        'ALTER TABLE t ALTER COLUMN a SET NOT NULL;\n',
+    );
+    expect(risk).toBe(RiskLevel.MEDIUM);
+  });
+
+  it('ALTER COLUMN TYPE of the proven column', async () => {
+    const risk = await setNotNullRisk(
+      PROVE +
+        'ALTER TABLE t ALTER COLUMN a TYPE bigint;\n' +
+        'ALTER TABLE t ALTER COLUMN a SET NOT NULL;\n',
+    );
+    expect(risk).toBe(RiskLevel.MEDIUM);
+  });
+
+  it('DROP COLUMN of the proven column', async () => {
+    const risk = await setNotNullRisk(
+      PROVE +
+        'ALTER TABLE t DROP COLUMN a;\n' +
+        'ALTER TABLE t ADD COLUMN a int;\n' +
+        'ALTER TABLE t ALTER COLUMN a SET NOT NULL;\n',
+    );
+    expect(risk).toBe(RiskLevel.MEDIUM);
+  });
+
+  it('renaming an unrelated column keeps the proof', async () => {
+    const risk = await setNotNullRisk(
+      PROVE +
+        'ALTER TABLE t RENAME COLUMN c TO d;\n' +
+        'ALTER TABLE t ALTER COLUMN a SET NOT NULL;\n',
+    );
+    expect(risk).toBe(RiskLevel.LOW);
+  });
+});

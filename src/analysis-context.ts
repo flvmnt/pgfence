@@ -193,6 +193,15 @@ function setKind(ctx: AnalysisContext, key: string, kind: 'partitioned' | 'plain
   ctx.tableKinds.set(key, existing && existing !== kind ? 'ambiguous' : kind);
 }
 
+function forgetColumnProofs(ctx: AnalysisContext, tableKey: string, column: string): void {
+  const checks = ctx.notNullChecks.get(tableKey);
+  if (!checks) return;
+  const col = column.toLowerCase();
+  for (const [name, entry] of checks) {
+    if (entry.columns.has(col)) checks.delete(name);
+  }
+}
+
 function forgetTable(ctx: AnalysisContext, key: string): void {
   ctx.tableKinds.delete(key);
   ctx.notNullChecks.delete(key);
@@ -257,13 +266,11 @@ export function recordStatement(ctx: AnalysisContext, stmt: ParsedStatement): vo
           if (entry) entry.valid = true;
         } else if (c.subtype === 'AT_DropConstraint' && c.name) {
           ctx.notNullChecks.get(key)?.delete(c.name.toLowerCase());
-        } else if (c.subtype === 'AT_DropColumn' && c.name) {
-          const checks = ctx.notNullChecks.get(key);
-          if (checks) {
-            for (const [name, entry] of checks) {
-              if (entry.columns.has(c.name.toLowerCase())) checks.delete(name);
-            }
-          }
+        } else if ((c.subtype === 'AT_DropColumn' || c.subtype === 'AT_AlterColumnType') && c.name) {
+          // A dropped column's proofs are gone; a retyped column is rewritten and
+          // its constraints re-evaluated, so a proof established before the
+          // change is not trusted afterwards.
+          forgetColumnProofs(ctx, key, c.name);
         }
       }
       return;
@@ -274,6 +281,10 @@ export function recordStatement(ctx: AnalysisContext, stmt: ParsedStatement): vo
       if (!key) return;
       if (node.renameType === 'OBJECT_TABLE') {
         forgetTable(ctx, key);
+      } else if (node.renameType === 'OBJECT_COLUMN' && node.subname) {
+        // The old name may later be reused by a different column, so a proof
+        // keyed on it must not survive the rename.
+        forgetColumnProofs(ctx, key, node.subname);
       } else if (node.renameType === 'OBJECT_TABCONSTRAINT' && node.subname) {
         ctx.notNullChecks.get(key)?.delete(node.subname.toLowerCase());
       }
