@@ -339,7 +339,7 @@ export function checkAlterColumn(
       const droppedHere = new Set(
         (node.cmds ?? [])
           .filter((other) => other.AlterTableCmd?.subtype === 'AT_DropConstraint' && other.AlterTableCmd.name)
-          .map((other) => (other.AlterTableCmd.name as string).toLowerCase()),
+          .map((other) => other.AlterTableCmd.name as string),
       );
       const provingChecks = config.minPostgresVersion >= 12
         ? getProvingChecks(ctx, node.relation, colName).filter((name) => !droppedHere.has(name))

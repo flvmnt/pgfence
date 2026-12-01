@@ -67,10 +67,15 @@ export function startFileContext(ctx: AnalysisContext): void {
  * Normalized relation key. Unqualified names are treated as `public`, which is
  * the default search_path schema; a mismatch can only make a lookup miss, and
  * every miss falls back to the conservative behavior.
+ *
+ * Identifiers are NOT case-folded here (nor anywhere in this module): the
+ * parser has already folded unquoted names, so `"T"` and `t` are different
+ * relations, exactly as in Postgres. Folding again would let a proof on one
+ * leak onto the other.
  */
 export function relationContextKey(relation?: RelationRef | null): string | null {
   if (!relation?.relname) return null;
-  return `${(relation.schemaname ?? 'public').toLowerCase()}.${relation.relname.toLowerCase()}`;
+  return `${relation.schemaname ?? 'public'}.${relation.relname}`;
 }
 
 export type KnownTableKind = 'partitioned' | 'plain' | 'unknown';
@@ -110,10 +115,9 @@ export function getProvingChecks(
   if (!ctx || !key) return [];
   const checks = ctx.notNullChecks.get(key);
   if (!checks) return [];
-  const col = column.toLowerCase();
   const names: string[] = [];
   for (const [name, entry] of checks) {
-    if (entry.valid && entry.columns.has(col)) names.push(name);
+    if (entry.valid && entry.columns.has(column)) names.push(name);
   }
   return names;
 }
@@ -124,8 +128,8 @@ export function wasIndexDropped(
   indexName: string | undefined,
 ): boolean {
   if (!ctx || !indexName) return false;
-  const schema = (relation?.schemaname ?? 'public').toLowerCase();
-  return ctx.droppedIndexes.has(`${schema}.${indexName.toLowerCase()}`);
+  const schema = relation?.schemaname ?? 'public';
+  return ctx.droppedIndexes.has(`${schema}.${indexName}`);
 }
 
 interface ColumnRefNode {
@@ -150,7 +154,7 @@ function nonNullColumns(expr: CheckExprNode | undefined, out: Set<string>): void
     const fields = expr.NullTest.arg?.ColumnRef?.fields ?? [];
     if (fields.length < 1 || fields.length > 2) return;
     const name = fields[fields.length - 1]?.String?.sval;
-    if (name) out.add(name.toLowerCase());
+    if (name) out.add(name);
     return;
   }
   if (expr.BoolExpr?.boolop === 'AND_EXPR') {
@@ -180,7 +184,7 @@ function trackCheck(
     checks = new Map();
     ctx.notNullChecks.set(tableKey, checks);
   }
-  checks.set(constraint.conname.toLowerCase(), {
+  checks.set(constraint.conname, {
     columns,
     valid: validAtCreation && constraint.skip_validation !== true,
   });
@@ -196,9 +200,8 @@ function setKind(ctx: AnalysisContext, key: string, kind: 'partitioned' | 'plain
 function forgetColumnProofs(ctx: AnalysisContext, tableKey: string, column: string): void {
   const checks = ctx.notNullChecks.get(tableKey);
   if (!checks) return;
-  const col = column.toLowerCase();
   for (const [name, entry] of checks) {
-    if (entry.columns.has(col)) checks.delete(name);
+    if (entry.columns.has(column)) checks.delete(name);
   }
 }
 
@@ -262,10 +265,10 @@ export function recordStatement(ctx: AnalysisContext, stmt: ParsedStatement): vo
         if (c.subtype === 'AT_AddConstraint') {
           trackCheck(ctx, key, c.def?.Constraint, true);
         } else if (c.subtype === 'AT_ValidateConstraint' && c.name) {
-          const entry = ctx.notNullChecks.get(key)?.get(c.name.toLowerCase());
+          const entry = ctx.notNullChecks.get(key)?.get(c.name);
           if (entry) entry.valid = true;
         } else if (c.subtype === 'AT_DropConstraint' && c.name) {
-          ctx.notNullChecks.get(key)?.delete(c.name.toLowerCase());
+          ctx.notNullChecks.get(key)?.delete(c.name);
         } else if ((c.subtype === 'AT_DropColumn' || c.subtype === 'AT_AlterColumnType') && c.name) {
           // A dropped column's proofs are gone; a retyped column is rewritten and
           // its constraints re-evaluated, so a proof established before the
@@ -286,7 +289,7 @@ export function recordStatement(ctx: AnalysisContext, stmt: ParsedStatement): vo
         // keyed on it must not survive the rename.
         forgetColumnProofs(ctx, key, node.subname);
       } else if (node.renameType === 'OBJECT_TABCONSTRAINT' && node.subname) {
-        ctx.notNullChecks.get(key)?.delete(node.subname.toLowerCase());
+        ctx.notNullChecks.get(key)?.delete(node.subname);
       }
       return;
     }
@@ -300,8 +303,8 @@ export function recordStatement(ctx: AnalysisContext, stmt: ParsedStatement): vo
           .map((item) => item.String?.sval)
           .filter((part): part is string => Boolean(part));
         if (items.length === 0) continue;
-        const name = items[items.length - 1].toLowerCase();
-        const schema = (items.length >= 2 ? items[items.length - 2] : 'public').toLowerCase();
+        const name = items[items.length - 1];
+        const schema = items.length >= 2 ? items[items.length - 2] : 'public';
         if (node.removeType === 'OBJECT_TABLE') forgetTable(ctx, `${schema}.${name}`);
         else if (node.removeType === 'OBJECT_INDEX') ctx.droppedIndexes.add(`${schema}.${name}`);
       }

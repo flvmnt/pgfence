@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { parseSQL } from '../src/parser.js';
-import { createAnalysisContext, getTableKind, recordStatement } from '../src/analysis-context.js';
+import { createAnalysisContext, getProvingChecks, getTableKind, recordStatement } from '../src/analysis-context.js';
 import { RiskLevel } from '../src/types.js';
 import { checksFor, useTempDirs } from './helpers/accuracy.js';
 
@@ -79,5 +79,48 @@ describe('column changes invalidate CHECK proofs', () => {
         'ALTER TABLE t ALTER COLUMN a SET NOT NULL;\n',
     );
     expect(risk).toBe(RiskLevel.LOW);
+  });
+});
+
+describe('identifiers are compared the way Postgres does (case-sensitive once folded)', () => {
+  it('a quoted "A" CHECK does not prove the column a', async () => {
+    const risk = await setNotNullRisk(
+      'ALTER TABLE t ADD CONSTRAINT ck CHECK ("A" IS NOT NULL);\n' +
+        'ALTER TABLE t ALTER COLUMN a SET NOT NULL;\n',
+    );
+    expect(risk).toBe(RiskLevel.MEDIUM);
+  });
+
+  it('a quoted "A" CHECK proves the quoted column "A"', async () => {
+    const risk = await setNotNullRisk(
+      'ALTER TABLE t ADD CONSTRAINT ck CHECK ("A" IS NOT NULL);\n' +
+        'ALTER TABLE t ALTER COLUMN "A" SET NOT NULL;\n',
+    );
+    expect(risk).toBe(RiskLevel.LOW);
+  });
+
+  it('a CHECK on table "T" does not prove table t', async () => {
+    const risk = await setNotNullRisk(
+      'ALTER TABLE "T" ADD CONSTRAINT ck CHECK (a IS NOT NULL);\n' +
+        'ALTER TABLE t ALTER COLUMN a SET NOT NULL;\n',
+    );
+    expect(risk).toBe(RiskLevel.MEDIUM);
+  });
+
+  it('VALIDATE CONSTRAINT with a differently-cased quoted name does not validate the CHECK', async () => {
+    const risk = await setNotNullRisk(
+      'ALTER TABLE t ADD CONSTRAINT ck CHECK (a IS NOT NULL) NOT VALID;\n' +
+        'ALTER TABLE t VALIDATE CONSTRAINT "CK";\n' +
+        'ALTER TABLE t ALTER COLUMN a SET NOT NULL;\n',
+    );
+    expect(risk).toBe(RiskLevel.MEDIUM);
+  });
+
+  it('getProvingChecks does not fold the column name', async () => {
+    const ctx = createAnalysisContext();
+    const stmts = await parseSQL('ALTER TABLE t ADD CONSTRAINT ck CHECK ("A" IS NOT NULL);');
+    for (const s of stmts) recordStatement(ctx, s);
+    expect(getProvingChecks(ctx, { relname: 't' }, 'a')).toEqual([]);
+    expect(getProvingChecks(ctx, { relname: 't' }, 'A')).toEqual(['ck']);
   });
 });
