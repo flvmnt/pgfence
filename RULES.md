@@ -58,7 +58,8 @@ maintenance tooling such as `pg_repack` where possible. For `SET LOGGED` or
 
 Some widening type changes are metadata-only in pgfence when schema context proves
 they do not rewrite the table, for example `varchar(50)` to `varchar(255)` or
-`varchar` to `text`. Use `pgfence explain` or a schema snapshot before rewriting
+`varchar` to `text`. `character(n)` to `text` or `varchar` is not one of them: the
+cast strips the blank padding, so the table is rewritten. Use `pgfence explain` or a schema snapshot before rewriting
 every `ALTER COLUMN ... TYPE` as expand/contract. A `USING` clause that is anything
 other than a bare reference to the same column (for example `USING lower(col)`)
 changes the column contents, so the table is always rewritten and pgfence reports

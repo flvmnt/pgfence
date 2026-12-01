@@ -25,6 +25,7 @@ const snapshot: SchemaSnapshot = {
       { columnName: 'code', dataType: 'character', udtName: 'bpchar', characterMaximumLength: 10, numericPrecision: null, numericScale: null, isNullable: true, columnDefault: null },
       { columnName: 'v', dataType: 'character varying', udtName: 'varchar', characterMaximumLength: 10, numericPrecision: null, numericScale: null, isNullable: true, columnDefault: null },
       { columnName: 'n', dataType: 'numeric', udtName: 'numeric', characterMaximumLength: null, numericPrecision: 10, numericScale: 2, isNullable: true, columnDefault: null },
+      { columnName: 'tx', dataType: 'text', udtName: 'text', characterMaximumLength: null, numericPrecision: null, numericScale: null, isNullable: true, columnDefault: null },
       { columnName: 'u', dataType: 'numeric', udtName: 'numeric', characterMaximumLength: null, numericPrecision: null, numericScale: null, isNullable: true, columnDefault: null },
     ],
     constraints: [],
@@ -71,5 +72,36 @@ describe('ALTER COLUMN TYPE ... USING', () => {
   it('keeps an unannotated varchar to text change metadata-only', async () => {
     const result = await typeChange('ALTER TABLE t ALTER COLUMN v TYPE text;');
     expect(result.risk).toBe(RiskLevel.LOW);
+  });
+});
+
+describe('ALTER COLUMN TYPE binary-coercible pairs (pg_cast.dat)', () => {
+  // pg_cast.dat (REL_17_STABLE): bpchar->text and bpchar->varchar use castfunc
+  // text(bpchar), which trims the blank padding, so the table is rewritten.
+  it('rewrites character(n) to text or varchar', async () => {
+    for (const target of ['text', 'varchar', 'varchar(20)']) {
+      const result = await typeChange(`ALTER TABLE t ALTER COLUMN code TYPE ${target};`);
+      expect(result.risk, target).toBe(RiskLevel.HIGH);
+      expect(result.message, target).toContain('character');
+    }
+  });
+
+  it('keeps varchar to text and text to varchar (unbounded) metadata-only', async () => {
+    expect((await typeChange('ALTER TABLE t ALTER COLUMN v TYPE text;')).risk).toBe(RiskLevel.LOW);
+    expect((await typeChange('ALTER TABLE t ALTER COLUMN v TYPE varchar;')).risk).toBe(RiskLevel.LOW);
+    expect((await typeChange('ALTER TABLE t ALTER COLUMN tx TYPE varchar;')).risk).toBe(RiskLevel.LOW);
+  });
+
+  // varchar_support() in varchar.c: the length coercion is dropped only when the
+  // source is varchar(M) with M <= N.
+  it('reports a verified varchar widening as definitively metadata-only', async () => {
+    const result = await typeChange('ALTER TABLE t ALTER COLUMN v TYPE varchar(64);');
+    expect(result.risk).toBe(RiskLevel.LOW);
+    expect(result.message).not.toContain('requires schema to verify');
+  });
+
+  it('rewrites a varchar narrowing and a text to varchar(N) change', async () => {
+    expect((await typeChange('ALTER TABLE t ALTER COLUMN v TYPE varchar(5);')).risk).toBe(RiskLevel.HIGH);
+    expect((await typeChange('ALTER TABLE t ALTER COLUMN tx TYPE varchar(64);')).risk).toBe(RiskLevel.HIGH);
   });
 });

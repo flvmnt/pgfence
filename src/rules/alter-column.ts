@@ -25,8 +25,9 @@
  * count.
  *
  * Safe type changes require schema context:
- * - varchar(N) -> text or varchar without length, only when the current column is already text-family
- * - varchar(N) -> varchar(M) where M > N, only when the current length is known
+ * - varchar(N) -> text or varchar without length, only when the current column is varchar or text
+ *   (character(n) is NOT binary coercible to text/varchar: pg_cast.dat uses text(bpchar))
+ * - varchar(N) -> varchar(M) where M >= N, only when the current length is known (varchar_support)
  * - numeric(P,S) -> numeric(P2,S) where P2 > P, only when the current precision is known
  * - any USING clause other than a bare reference to the same column forces a rewrite
  *
@@ -168,7 +169,14 @@ interface TypeClassification {
   message: string;
 }
 
-const TEXT_FAMILY_TYPES = new Set(['text', 'varchar', 'bpchar']);
+// Source types whose cast to text / varchar is binary coercible (pg_cast.dat,
+// REL_17_STABLE: text->varchar and varchar->text have castfunc 0, castmethod 'b').
+// bpchar (character(n)) is deliberately NOT here: bpchar->text and
+// bpchar->varchar use castfunc text(bpchar), which strips the blank padding, so
+// ATColumnChangeRequiresRewrite() sees a function call and rewrites the table.
+// (The reverse, text/varchar -> bpchar, is binary coercible, but bpchar targets
+// are not special-cased here and stay HIGH.)
+const TEXT_FAMILY_TYPES = new Set(['text', 'varchar']);
 
 function classifyTypeChange(
   target: TargetType | null,
@@ -240,10 +248,12 @@ function classifyTypeChange(
         message: `TYPE varchar(${modifier}): rewrites the table when the current type is ${sourceTypeLabel}`,
       };
     }
-    if (sourceColumn.characterMaximumLength !== null && sourceColumn.characterMaximumLength <= modifier) {
+    // varchar_support() (varchar.c) drops the length-coercion call only when
+    // the source is varchar(M) with M <= N; text and bpchar sources do not qualify.
+    if (sourceType === 'varchar' && sourceColumn.characterMaximumLength !== null && sourceColumn.characterMaximumLength <= modifier) {
       return {
-        risk: RiskLevel.MEDIUM,
-        message: `TYPE varchar(${modifier}), safe if widening from varchar(${sourceColumn.characterMaximumLength}), but requires schema to verify. Narrowing causes a table rewrite.`,
+        risk: RiskLevel.LOW,
+        message: `metadata-only type change (varchar(${sourceColumn.characterMaximumLength}) widened to varchar(${modifier}), no table rewrite)`,
       };
     }
     return {
