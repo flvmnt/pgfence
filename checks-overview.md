@@ -68,6 +68,10 @@ This tracked reference keeps the shipped open-source rule families easy to audit
 
 `SECURITY DEFINER search_path` covers functions and procedures that run with owner privileges without a pinned `search_path`.
 
+### Identifiers longer than 63 bytes
+
+`Identifiers longer than 63 bytes` covers names that PostgreSQL silently truncates, measured in UTF-8 bytes.
+
 ## Policy Checks
 
 Policy checks live alongside the rule families above and enforce migration guardrails that are easy to forget in review:

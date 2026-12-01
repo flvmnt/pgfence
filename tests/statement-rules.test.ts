@@ -4,6 +4,7 @@ import { rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { analyze } from '../src/analyzer.js';
+import { findOverlongIdentifiers } from '../src/rules/identifier-length.js';
 import { RiskLevel, LockMode } from '../src/types.js';
 import type { AnalysisResult, PgfenceConfig } from '../src/types.js';
 
@@ -386,5 +387,66 @@ describe('security-definer-search-path', () => {
   it('still reports the function body as unanalyzable', async () => {
     const result = await run(`CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER ${body};`);
     expect(result.extractionWarnings?.some((w) => w.unanalyzable)).toBe(true);
+  });
+});
+
+describe('identifier-too-long', () => {
+  const name63 = 'a'.repeat(63);
+  const name64 = 'a'.repeat(64);
+
+  it('measures bytes, not characters', () => {
+    const twoByte = 'é'.repeat(33);
+    expect(twoByte.length).toBe(33);
+    expect(Buffer.byteLength(twoByte, 'utf8')).toBe(66);
+    const found = findOverlongIdentifiers(`CREATE TABLE ${twoByte} (id bigint)`);
+    expect(found).toHaveLength(1);
+    expect(found[0].bytes).toBe(66);
+    expect(Buffer.byteLength(found[0].truncated, 'utf8')).toBeLessThanOrEqual(63);
+  });
+
+  it('fires on a 64-byte table name even though the parser already truncated it', async () => {
+    expect(Buffer.byteLength(name64, 'utf8')).toBe(64);
+    const [check] = checks(await run(`CREATE TABLE ${name64} (id bigint);`), 'identifier-too-long');
+    expect(check).toBeDefined();
+    expect(check.risk).toBe(RiskLevel.LOW);
+    expect(check.lockMode).toBe(LockMode.ACCESS_SHARE);
+    expect(check.message).toContain('64 bytes');
+  });
+
+  it('fires on a multi-byte name that is under 64 characters but over 63 bytes', async () => {
+    const twoByte = 'é'.repeat(32);
+    expect(Buffer.byteLength(twoByte, 'utf8')).toBe(64);
+    const result = await run(`CREATE TABLE ${twoByte} (id bigint);`);
+    expect(checks(result, 'identifier-too-long')).toHaveLength(1);
+  });
+
+  it('fires for index, column and constraint names and for quoted identifiers', async () => {
+    const long = 'idx_orders_customer_id_created_at_status_total_amount_currency_extra_x';
+    expect(Buffer.byteLength(long, 'utf8')).toBeGreaterThan(63);
+    expect(checks(await run(`CREATE INDEX ${long} ON orders (customer_id);`), 'identifier-too-long')).toHaveLength(1);
+    expect(checks(await run(`ALTER TABLE orders ADD COLUMN ${long} text;`), 'identifier-too-long')).toHaveLength(1);
+    expect(checks(await run(`ALTER TABLE orders ADD CONSTRAINT ${long} CHECK (id > 0) NOT VALID;`), 'identifier-too-long')).toHaveLength(1);
+    expect(checks(await run(`ALTER TABLE orders RENAME COLUMN a TO "${long}";`), 'identifier-too-long')).toHaveLength(1);
+  });
+
+  it('does not fire at exactly 63 bytes', async () => {
+    expect(Buffer.byteLength(name63, 'utf8')).toBe(63);
+    expect(checks(await run(`CREATE TABLE ${name63} (id bigint);`), 'identifier-too-long')).toHaveLength(0);
+    expect(findOverlongIdentifiers(`CREATE TABLE "${name63}" (id bigint)`)).toHaveLength(0);
+  });
+
+  it('ignores long text in literals, comments, dollar quotes and numbers', async () => {
+    const sql = `-- ${name64}
+/* ${name64} /* nested ${name64} */ ${name64} */
+COMMENT ON TABLE users IS '${name64}';
+SELECT E'${name64}\\'${name64}', U&'${name64}', 0x${'F'.repeat(70)};
+SELECT $q$ ${name64} $q$, $$ ${name64} $$;`;
+    expect(findOverlongIdentifiers(sql)).toHaveLength(0);
+    expect(checks(await run(sql), 'identifier-too-long')).toHaveLength(0);
+  });
+
+  it('reports each distinct identifier once per statement', () => {
+    const found = findOverlongIdentifiers(`ALTER TABLE ${name64} ADD COLUMN ${name64}x text, ADD COLUMN ${name64}x int`);
+    expect(found.map((f) => f.text)).toEqual([name64, `${name64}x`]);
   });
 });
