@@ -15,6 +15,7 @@ import { applyCheckSeverityOverrides, applyPolicySeverityOverrides } from '../se
 import { checkLockHeldAcrossLongOperation } from '../rules/lock-held-across-long-operation.js';
 import { resolveImplicitTransaction } from '../prisma-version.js';
 import { collectCreatedTypes } from '../created-types.js';
+import { findActiveDirective, scanFileIgnores } from '../ignores.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from '../table-ref.js';
 import { createdObjectKeys, keyAddedLater, lastKeyAddedAt } from '../object-ref.js';
 import { loadSnapshot, loadSnapshotFile } from '../schema-snapshot.js';
@@ -234,19 +235,24 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   const writtenTables = new Set<string>();
   const createdObjects = new Set<string>();
   const keyAddedAt = lastKeyAddedAt(stmts);
-  const createdTypes = collectCreatedTypes(stmts);
-  const constrainedDomains = new Set<string>(createdTypes.constrainedDomains);
-  const knownCustomTypes = new Set<string>(createdTypes.knownTypes);
+  const snapshotConstrained = new Set<string>();
+  const snapshotKnown = new Set<string>();
   for (const domain of schemaLookup?.getDomains() ?? []) {
     const exact = `${domain.schemaName}.${domain.domainName}`.toLowerCase();
     const bare = domain.domainName.toLowerCase();
-    knownCustomTypes.add(exact);
-    knownCustomTypes.add(bare);
+    snapshotKnown.add(exact);
+    snapshotKnown.add(bare);
     if (domain.hasConstraint) {
-      constrainedDomains.add(exact);
-      constrainedDomains.add(bare);
+      snapshotConstrained.add(exact);
+      snapshotConstrained.add(bare);
     }
   }
+  const createdTypes = collectCreatedTypes(stmts, {
+    knownTypes: snapshotKnown,
+    constrainedDomains: snapshotConstrained,
+  });
+  const constrainedDomains = new Set<string>([...createdTypes.constrainedDomains, ...snapshotConstrained]);
+  const knownCustomTypes = new Set<string>([...createdTypes.knownTypes, ...snapshotKnown]);
   const ruleConfig: PgfenceConfig = (constrainedDomains.size > 0 || knownCustomTypes.size > 0)
     ? { ...config, constrainedDomains, knownCustomTypes }
     : config;
@@ -347,6 +353,7 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
     if (!check) continue;
     const longStmt = stmts[finding.statementIndex];
     if (longStmt?.ignoredRules?.includes('*') || longStmt?.ignoredRules?.includes(check.ruleId)) continue;
+    check.location ??= statementLocations[finding.statementIndex];
     result.checks.push(check);
     result.sourceRanges.push(statementSourceRanges[finding.statementIndex]);
   }
@@ -360,6 +367,27 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
     }
     return null;
   });
+
+  // File-level `pgfence-ignore-file` comments, the same handling as the CLI. Only
+  // checks and policy violations are dropped (extraction warnings, i.e. UNKNOWN
+  // statements, are never suppressed), and the parallel source-range arrays stay
+  // aligned. Baselines are deliberately NOT applied here: a baseline is a CLI/CI
+  // concept (it needs a file on disk and a base directory), not an editor one.
+  const fileIgnores = scanFileIgnores(extraction.sourceText ?? extraction.sql);
+  if (fileIgnores.length > 0) {
+    const keptChecks: number[] = [];
+    result.checks.forEach((check, index) => {
+      if (!findActiveDirective(fileIgnores, check.ruleId)) keptChecks.push(index);
+    });
+    result.sourceRanges = keptChecks.map((index) => result.sourceRanges[index]);
+    result.checks = keptChecks.map((index) => result.checks[index]);
+    const keptPolicies: number[] = [];
+    result.policyViolations.forEach((violation, index) => {
+      if (!findActiveDirective(fileIgnores, violation.ruleId)) keptPolicies.push(index);
+    });
+    result.policySourceRanges = keptPolicies.map((index) => result.policySourceRanges[index]);
+    result.policyViolations = keptPolicies.map((index) => result.policyViolations[index]);
+  }
 
   // Adjust risk with table stats
   const effectiveTableStats = tableStats ?? config.tableStats;

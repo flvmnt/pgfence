@@ -479,7 +479,7 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | | `ADD COLUMN ... GENERATED ... VIRTUAL` (PG18, also the default kind) | ACCESS EXCLUSIVE (instant) | none | Metadata-only, no table rewrite |
 | 5 | `CREATE INDEX` (non-concurrent) | SHARE | MEDIUM | `CREATE INDEX CONCURRENTLY` |
 | | `CREATE INDEX CONCURRENTLY IF NOT EXISTS` | SHARE UPDATE EXCLUSIVE | MEDIUM | `DROP INDEX CONCURRENTLY IF EXISTS` first: a failed build leaves an INVALID index and `IF NOT EXISTS` silently skips it |
-| | `CREATE INDEX` on a known partitioned table (non-`ONLY`, or `CONCURRENTLY`) | SHARE on the parent and every partition | HIGH | `CREATE INDEX ... ON ONLY parent`, `CONCURRENTLY` per partition, then `ALTER INDEX ... ATTACH PARTITION` |
+| | `CREATE INDEX` on a known partitioned table (non-`ONLY`, or `CONCURRENTLY`; `ON ONLY` on a table of unknown partitioning is reported as `create-index-not-concurrent`) | SHARE on the parent and every partition | HIGH | `CREATE INDEX ... ON ONLY parent`, `CONCURRENTLY` per partition, then `ALTER INDEX ... ATTACH PARTITION` |
 | 6 | `DROP INDEX` (non-concurrent) | ACCESS EXCLUSIVE | MEDIUM | `DROP INDEX CONCURRENTLY` |
 | 7 | `ALTER COLUMN TYPE` (text/varchar widening, schema verified) | ACCESS EXCLUSIVE | LOW | Metadata-only, no table rewrite |
 | | `ALTER COLUMN TYPE varchar(N)` (schema unknown) | ACCESS EXCLUSIVE | HIGH | Provide a schema snapshot to prove widening |

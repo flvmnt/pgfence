@@ -171,12 +171,12 @@ export function checkCreateIndex(
       return results;
     }
 
-    // ON ONLY with an UNKNOWN partitioning state: ONLY only changes behavior on
-    // a partitioned table (indexcmds.c ignores it elsewhere), and writing it is a
-    // deliberate request for the catalog-only parent step, so it is not reported
-    // as a blocking build. An ordinary table known from this run or a snapshot
-    // still gets the normal finding below.
-    if (isOnly && kind === 'unknown') return [];
+    // ON ONLY with an UNKNOWN partitioning state: ONLY only changes behavior on a
+    // partitioned table (indexcmds.c DefineIndex honors relation->inh only for a
+    // partitioned parent). On an ordinary table it is ignored and this is a full
+    // blocking SHARE build, so staying silent would be a false negative. Fail
+    // closed: report it, and say it is catalog-only only for a partitioned parent.
+    const onlyUnknown = isOnly && kind === 'unknown';
 
     // Derive safe SQL from original: insert CONCURRENTLY. IF NOT EXISTS is
     // never carried into the rewrite: with CONCURRENTLY it would silently skip an
@@ -194,7 +194,9 @@ export function checkCreateIndex(
       lockMode: LockMode.SHARE,
       blocks: getBlockedOperations(LockMode.SHARE),
       risk: RiskLevel.MEDIUM,
-      message: `CREATE INDEX "${indexName}" without CONCURRENTLY: acquires SHARE lock, blocking all writes on "${tableName}"`,
+      message: onlyUnknown
+        ? `CREATE INDEX "${indexName}" ON ONLY "${tableName}" without CONCURRENTLY: this is catalog-only (safe) only if "${tableName}" is a partitioned parent; pgfence cannot tell from this run, and on an ordinary table ONLY is ignored and the build takes a SHARE lock, blocking all writes on "${tableName}"`
+        : `CREATE INDEX "${indexName}" without CONCURRENTLY: acquires SHARE lock, blocking all writes on "${tableName}"`,
       ruleId: 'create-index-not-concurrent',
       safeRewrite: {
         description: 'Use CREATE INDEX CONCURRENTLY to allow reads and writes during index build.',

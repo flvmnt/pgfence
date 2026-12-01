@@ -129,9 +129,12 @@ describe('ON ONLY and partitioned parents (D3, G11)', () => {
     expect(ids(checks).filter((id) => id.startsWith('create-index'))).toEqual([]);
   });
 
-  it('does not flag ON ONLY even when partitioning is not known (ONLY is a deliberate catalog-only step)', async () => {
+  it('flags ON ONLY when partitioning is not known (ONLY is ignored on an ordinary table: a full SHARE build)', async () => {
     const checks = await checksFor('CREATE INDEX idx_events_at3 ON ONLY events (at);\n');
-    expect(ids(checks)).not.toContain('create-index-not-concurrent');
+    const hit = checks.find((c) => c.ruleId === 'create-index-not-concurrent');
+    expect(hit).toBeDefined();
+    expect(hit!.risk).toBe(RiskLevel.MEDIUM);
+    expect(hit!.message).toContain('only if "events" is a partitioned parent');
   });
 
   it('still flags ON ONLY on a table KNOWN to be ordinary (ONLY changes nothing there)', async () => {
@@ -221,6 +224,7 @@ describe('ON ONLY and partitioned parents (D3, G11)', () => {
     // snapshot without the flag means unknown: the normal finding stays
     expect(await run('CREATE INDEX i ON legacy (at);')).toContain('create-index-not-concurrent');
     expect(await run('CREATE INDEX i ON ONLY orders (at);')).toContain('create-index-not-concurrent');
+    expect(await run('CREATE INDEX i ON ONLY legacy (at);')).toContain('create-index-not-concurrent');
   });
 
   it('the not-concurrent recipe carries the partitioned-parent warning when partitioning is unknown', async () => {

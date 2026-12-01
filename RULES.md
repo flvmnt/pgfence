@@ -122,7 +122,11 @@ On a partitioned table `CREATE INDEX CONCURRENTLY` on the parent is rejected, an
 plain `CREATE INDEX` on the parent builds on every partition under SHARE
 (`create-index-partitioned-parent`). Use `CREATE INDEX ... ON ONLY parent`
 (catalog-only), `CREATE INDEX CONCURRENTLY` on each partition, then
-`ALTER INDEX parent_idx ATTACH PARTITION part_idx`.
+`ALTER INDEX parent_idx ATTACH PARTITION part_idx`. `ON ONLY` is catalog-only
+solely on a partitioned parent; on an ordinary table Postgres ignores `ONLY` and
+builds the index under SHARE. When pgfence cannot tell whether the table is
+partitioned (no `CREATE TABLE` in the run, no snapshot flag), it reports
+`create-index-not-concurrent` for `ON ONLY` rather than staying silent.
 
 Note: `CREATE INDEX CONCURRENTLY` cannot run inside a transaction. Migration tools
 that wrap every migration in `BEGIN/COMMIT` need an opt-out for these statements.

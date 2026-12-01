@@ -49,23 +49,82 @@ export function parseExactVersion(value: string): PrismaVersion | null {
   return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
 }
 
+const LOWER_BOUND_PATTERN = /^(?:\^|~|>=|=|v)?\s*v?(\d+)(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:[-+][0-9A-Za-z.+-]*)?$/;
+const UPPER_BOUND_PATTERN = /^(<=?)\s*v?(\d+)(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:[-+][0-9A-Za-z.+-]*)?$/;
+
+function numberOrZero(part: string | undefined): number {
+  return part === undefined || !/^\d+$/.test(part) ? 0 : Number(part);
+}
+
+function versionFromLowerBound(match: RegExpExecArray): PrismaVersion {
+  return { major: Number(match[1]), minor: numberOrZero(match[2]), patch: numberOrZero(match[3]) };
+}
+
+/**
+ * Exclusive upper bound of an upper-bound token (`<7.4.0`, `<=7.3.9`, `<=7.3`,
+ * `<=7`), following npm's desugaring of partial versions: `<=7.3` is
+ * `<7.4.0-0` and `<=7` is `<8.0.0-0`. Null when the token is not an upper bound.
+ */
+function exclusiveUpperBound(token: string): PrismaVersion | null {
+  const match = UPPER_BOUND_PATTERN.exec(token);
+  if (!match) return null;
+  const major = Number(match[2]);
+  const minorGiven = match[3] !== undefined && /^\d+$/.test(match[3]);
+  const patchGiven = match[4] !== undefined && /^\d+$/.test(match[4]);
+  const minor = numberOrZero(match[3]);
+  const patch = numberOrZero(match[4]);
+  if (match[1] === '<') return { major, minor, patch };
+  if (!minorGiven) return { major: major + 1, minor: 0, patch: 0 };
+  if (!patchGiven) return { major, minor: minor + 1, patch: 0 };
+  return { major, minor, patch: patch + 1 };
+}
+
 /**
  * The lowest version an npm semver range allows, e.g. "^7.3.0" is 7.3.0,
  * "~7.3" is 7.3.0, "7.x" is 7.0.0, ">=7.0.0 <8" is 7.0.0, "6 || 7" is 6.0.0.
- * Unparseable ranges (tags such as "latest", "workspace:*", "catalog:", "*",
- * upper-bound-only ranges, URLs) return null.
+ *
+ * An npm alias ("npm:prisma@7.3.0", "npm:@prisma/client@^7.3.0") resolves to
+ * the aliased Prisma package's range; an alias of any other package is unknown.
+ *
+ * A range with only an upper bound that proves every allowed version predates
+ * the per-statement engine ("<7.4.0", "<=7.3.9") resolves to 0.0.0, its lowest
+ * allowed version, which is before 7.4.0 whichever version is installed. An
+ * upper bound that does not prove it ("<8", "<=7.4") stays unknown, as do tags
+ * such as "latest", "workspace:*", "catalog:", "*" and URLs.
  */
 export function minimumVersionOfRange(range: string): PrismaVersion | null {
-  const trimmed = range.trim();
+  let trimmed = range.trim();
+  if (trimmed.startsWith('npm:')) {
+    const at = trimmed.lastIndexOf('@');
+    if (at <= 4) return null;
+    const aliasTarget = trimmed.slice(4, at);
+    if (!(PRISMA_PACKAGES as readonly string[]).includes(aliasTarget)) return null;
+    trimmed = trimmed.slice(at + 1).trim();
+  }
   if (!trimmed) return null;
   let lowest: PrismaVersion | null = null;
   for (const alternative of trimmed.split('||')) {
-    const first = alternative.trim().split(/\s+/)[0] ?? '';
+    // npm allows whitespace after an operator ("< 7.4.0", ">= 7.0.0"); close it up first.
+    const tokens = alternative.trim().replace(/(<=?|>=?|=|\^|~)\s+/g, '$1').split(/\s+/).filter((token) => token !== '');
     // Hyphen ranges ("7.0.0 - 7.3.0") start with the lower bound, so the first token works.
-    const match = /^(?:\^|~|>=|=|v)?\s*v?(\d+)(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:[-+][0-9A-Za-z.+-]*)?$/.exec(first);
-    if (!match) return null;
-    const num = (part: string | undefined): number => (part === undefined || !/^\d+$/.test(part) ? 0 : Number(part));
-    const version: PrismaVersion = { major: Number(match[1]), minor: num(match[2]), patch: num(match[3]) };
+    const first = LOWER_BOUND_PATTERN.exec(tokens[0] ?? '');
+    let version: PrismaVersion;
+    if (first) {
+      version = versionFromLowerBound(first);
+    } else {
+      // No lower bound first: "<7.4.0", or "<7.4.0 >=7.0.0". A later lower bound is used when
+      // present; otherwise accept the range only if an upper bound proves it predates 7.4.0.
+      const lowerLater = tokens.slice(1).map((token) => LOWER_BOUND_PATTERN.exec(token)).find((m) => m !== null);
+      if (lowerLater) {
+        version = versionFromLowerBound(lowerLater);
+      } else {
+        const bounds = tokens.map(exclusiveUpperBound);
+        if (bounds.length === 0 || bounds.some((bound) => bound === null)) return null;
+        const proves = bounds.some((bound) => bound !== null && compareVersions(bound, PRISMA_PER_STATEMENT_VERSION) <= 0);
+        if (!proves) return null;
+        version = { major: 0, minor: 0, patch: 0 };
+      }
+    }
     if (lowest === null || compareVersions(version, lowest) < 0) lowest = version;
   }
   return lowest;
@@ -84,11 +143,11 @@ async function readJson(filePath: string): Promise<Record<string, unknown> | nul
   let text: string;
   try {
     text = await readFile(filePath, 'utf8');
-  } catch (err) {
-    // A missing or unreadable file just means "not here"; any other failure is a real error.
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EACCES' || code === 'EISDIR') return null;
-    throw err;
+  } catch {
+    // Any filesystem failure (ENOENT, EACCES, ELOOP, EPERM, EIO, ...) means this package.json
+    // cannot be used: the Prisma version stays unknown, which pgfence treats as "do not assume
+    // a transaction". Version detection must never abort the analysis.
+    return null;
   }
   try {
     const parsed: unknown = JSON.parse(text);

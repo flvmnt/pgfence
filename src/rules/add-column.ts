@@ -20,6 +20,7 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult, PgfenceConfig } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { constrainedDomainKeys, isBuiltinTypeParts, knownTypeLookupKeys, typeNameParts } from '../created-types.js';
 import { concurrentIndexRetryNote } from './create-index.js';
 import { classifyDefaultExpression as classifyDefault } from './default-volatility.js';
 
@@ -393,8 +394,8 @@ export function checkAddColumn(
     // Type-specific checks on ADD COLUMN
     const typeName = getTypeName(colDef.typeName);
 
-    const typeKeys = typeLookupKeys(colDef.typeName);
-    const isConstrainedDomain = typeKeys.some((key) => config.constrainedDomains?.has(key));
+    const typeParts = typeNameParts(colDef.typeName);
+    const isConstrainedDomain = constrainedDomainKeys(typeParts).some((key) => config.constrainedDomains?.has(key));
     if (isConstrainedDomain) {
       results.push({
         statement: stmt.sql,
@@ -413,7 +414,7 @@ export function checkAddColumn(
           ],
         },
       });
-    } else if (isPotentialCustomType(colDef.typeName) && !typeKeys.some((key) => config.knownCustomTypes?.has(key))) {
+    } else if (isPotentialCustomType(colDef.typeName) && !knownTypeLookupKeys(typeParts).some((key) => config.knownCustomTypes?.has(key))) {
       results.push({
         statement: stmt.sql,
         statementPreview: makePreview(stmt.sql),
@@ -532,57 +533,8 @@ function getTypeName(tn?: TypeName): string {
   return tn.names[tn.names.length - 1]?.String?.sval ?? '';
 }
 
-function typeLookupKeys(tn?: TypeName): string[] {
-  const parts = (tn?.names ?? [])
-    .map((part) => part.String?.sval)
-    .filter((part): part is string => Boolean(part));
-  if (parts.length === 0) return [];
-  const exact = parts.join('.').toLowerCase();
-  const bare = parts[parts.length - 1].toLowerCase();
-  return exact === bare ? [bare] : [exact, bare];
-}
-
 function isPotentialCustomType(tn?: TypeName): boolean {
-  const parts = (tn?.names ?? [])
-    .map((part) => part.String?.sval)
-    .filter((part): part is string => Boolean(part));
+  const parts = typeNameParts(tn);
   if (parts.length === 0) return false;
-  if (parts.length > 1 && (parts[0] === 'pg_catalog' || parts[0] === 'information_schema')) return false;
-  return !BUILTIN_TYPE_NAMES.has(parts[parts.length - 1].toLowerCase());
+  return !isBuiltinTypeParts(parts);
 }
-
-const BUILTIN_TYPE_NAMES = new Set([
-  'bool',
-  'boolean',
-  'bpchar',
-  'bytea',
-  'char',
-  'date',
-  'float4',
-  'float8',
-  'inet',
-  'int',
-  'int2',
-  'int4',
-  'int8',
-  'integer',
-  'json',
-  'jsonb',
-  'numeric',
-  'serial',
-  'serial2',
-  'serial4',
-  'serial8',
-  'bigserial',
-  'smallserial',
-  'smallint',
-  'bigint',
-  'text',
-  'time',
-  'timetz',
-  'timestamp',
-  'timestamptz',
-  'uuid',
-  'varbit',
-  'varchar',
-]);

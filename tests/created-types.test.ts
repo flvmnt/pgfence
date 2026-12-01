@@ -115,3 +115,149 @@ ALTER TABLE t ADD COLUMN d positive_int;
     expect(unresolved(result.checks.map((c) => c.ruleId))).toBe(false);
   });
 });
+
+describe('created types are schema-aware', () => {
+  it('a type created in one schema does not resolve the same bare name in another', async () => {
+    const [result] = await analyzeFiles([`
+CREATE TYPE app.status AS ENUM ('a', 'b');
+ALTER TABLE billing.invoices ADD COLUMN s billing.status;
+ALTER TABLE t ADD COLUMN s2 status;
+`]);
+    const unresolvedCount = result.checks.filter((c) => c.ruleId === 'add-column-unresolved-custom-type').length;
+    expect(unresolvedCount).toBe(2);
+  });
+
+  it('a qualified creation resolves the same qualified name', async () => {
+    const [result] = await analyzeFiles([`
+CREATE TYPE app.status AS ENUM ('a', 'b');
+ALTER TABLE t ADD COLUMN s app.status;
+`]);
+    expect(unresolved(result.checks.map((c) => c.ruleId))).toBe(false);
+  });
+
+  it('an unqualified creation resolves unqualified and public-qualified references', async () => {
+    const [result] = await analyzeFiles([`
+CREATE TYPE status AS ENUM ('a', 'b');
+ALTER TABLE t ADD COLUMN s status;
+ALTER TABLE t ADD COLUMN s2 public.status;
+`]);
+    expect(unresolved(result.checks.map((c) => c.ruleId))).toBe(false);
+  });
+
+  it('a public-qualified creation resolves an unqualified reference', async () => {
+    const [result] = await analyzeFiles([`
+CREATE TYPE public.status AS ENUM ('a', 'b');
+ALTER TABLE t ADD COLUMN s status;
+`]);
+    expect(unresolved(result.checks.map((c) => c.ruleId))).toBe(false);
+  });
+
+  it('applies across files and in the editor', async () => {
+    const results = await analyzeFiles([
+      "CREATE TYPE app.status AS ENUM ('a', 'b');\n",
+      'ALTER TABLE t ADD COLUMN s billing.status;\n',
+    ]);
+    expect(unresolved(results[1].checks.map((c) => c.ruleId))).toBe(true);
+    const lsp = await analyzeText({
+      content: "CREATE TYPE app.status AS ENUM ('a');\nALTER TABLE t ADD COLUMN s status;\n",
+      filePath: 'migrations/001.sql',
+      config,
+    });
+    expect(unresolved(lsp.checks.map((c) => c.ruleId))).toBe(true);
+  });
+});
+
+describe('domain constraint tracking', () => {
+  const rulesOf = (r: { checks: Array<{ ruleId: string }> }): string[] => r.checks.map((c) => c.ruleId);
+
+  it('ALTER DOMAIN ADD CONSTRAINT makes an unconstrained domain constrained', async () => {
+    const [result] = await analyzeFiles([`
+CREATE DOMAIN positive_int AS integer;
+ALTER DOMAIN positive_int ADD CONSTRAINT pos CHECK (VALUE > 0);
+ALTER TABLE t ADD COLUMN d positive_int;
+`]);
+    expect(rulesOf(result)).toContain('add-column-constrained-domain');
+  });
+
+  it('ALTER DOMAIN ADD CONSTRAINT in an earlier file constrains the domain in a later file', async () => {
+    const results = await analyzeFiles([
+      'CREATE DOMAIN positive_int AS integer;\n',
+      'ALTER DOMAIN positive_int ADD CONSTRAINT pos CHECK (VALUE > 0);\n',
+      'ALTER TABLE t ADD COLUMN d positive_int;\n',
+    ]);
+    expect(rulesOf(results[2])).toContain('add-column-constrained-domain');
+  });
+
+  it('ALTER DOMAIN SET NOT NULL constrains the domain', async () => {
+    const [result] = await analyzeFiles([`
+CREATE DOMAIN d1 AS integer;
+ALTER DOMAIN d1 SET NOT NULL;
+ALTER TABLE t ADD COLUMN c d1;
+`]);
+    expect(rulesOf(result)).toContain('add-column-constrained-domain');
+  });
+
+  it('ALTER DOMAIN ADD CONSTRAINT constrains a domain this run did not create', async () => {
+    const [result] = await analyzeFiles([`
+ALTER DOMAIN existing_dom ADD CONSTRAINT c CHECK (VALUE > 0);
+ALTER TABLE t ADD COLUMN d existing_dom;
+`]);
+    expect(rulesOf(result)).toContain('add-column-constrained-domain');
+  });
+
+  it('DROP CONSTRAINT does not clear a constrained domain', async () => {
+    const [result] = await analyzeFiles([`
+CREATE DOMAIN d2 AS integer CHECK (VALUE > 0);
+ALTER DOMAIN d2 DROP CONSTRAINT d2_check;
+ALTER TABLE t ADD COLUMN c d2;
+`]);
+    expect(rulesOf(result)).toContain('add-column-constrained-domain');
+  });
+
+  it('the editor sees ALTER DOMAIN ADD CONSTRAINT too', async () => {
+    const lsp = await analyzeText({
+      content: 'CREATE DOMAIN pi AS integer;\nALTER DOMAIN pi ADD CONSTRAINT c CHECK (VALUE > 0);\nALTER TABLE t ADD COLUMN d pi;\n',
+      filePath: 'migrations/001.sql',
+      config,
+    });
+    expect(rulesOf(lsp)).toContain('add-column-constrained-domain');
+  });
+
+  it('a domain over a constrained domain is constrained', async () => {
+    const [result] = await analyzeFiles([`
+CREATE DOMAIN base_dom AS integer CHECK (VALUE > 0);
+CREATE DOMAIN child_dom AS base_dom;
+ALTER TABLE t ADD COLUMN c child_dom;
+`]);
+    expect(rulesOf(result)).toContain('add-column-constrained-domain');
+  });
+
+  it('a domain over an unknown non-builtin base stays unresolved', async () => {
+    const [result] = await analyzeFiles([`
+CREATE DOMAIN child_dom AS some_other_domain;
+ALTER TABLE t ADD COLUMN c child_dom;
+`]);
+    expect(unresolved(rulesOf(result))).toBe(true);
+  });
+
+  it('a domain over a known unconstrained domain or enum resolves', async () => {
+    const [result] = await analyzeFiles([`
+CREATE DOMAIN base_dom AS integer;
+CREATE TYPE mood AS ENUM ('a');
+CREATE DOMAIN child_dom AS base_dom;
+CREATE DOMAIN mood_dom AS mood;
+ALTER TABLE t ADD COLUMN c child_dom;
+ALTER TABLE t ADD COLUMN m mood_dom;
+`]);
+    expect(unresolved(rulesOf(result))).toBe(false);
+    expect(rulesOf(result)).not.toContain('add-column-constrained-domain');
+  });
+
+  it('a domain over a constrained domain from an earlier file is constrained', async () => {
+    const results = await analyzeFiles([
+      'CREATE DOMAIN base_dom AS integer CHECK (VALUE > 0);\n',
+      'CREATE DOMAIN child_dom AS base_dom;\nALTER TABLE t ADD COLUMN c child_dom;\n',
+    ]);
+    expect(rulesOf(results[1])).toContain('add-column-constrained-domain');
+  });
+});
