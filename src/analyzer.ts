@@ -36,6 +36,7 @@ import { loadPlugins, runPluginRules, runPluginPolicies } from './plugins.js';
 import type { LoadedPlugins } from './plugins.js';
 import type { SchemaLookup } from './schema-snapshot.js';
 import { readTextMigrationFile } from './extractors/file-guards.js';
+import { createLineIndex, locateStatements, toSourceLocation } from './source-location.js';
 import type {
   AnalysisResult,
   CheckResult,
@@ -101,7 +102,9 @@ export async function parseExtractedStatements(
       for (const [index, piece] of extraction.statements.entries()) {
         if (!piece.trim()) continue;
         try {
-          stmts.push(...(await parseSQL(piece)));
+          const parsedPiece = await parseSQL(piece);
+          for (const parsed of parsedPiece) parsed.sourcePieceIndex = index;
+          stmts.push(...parsedPiece);
         } catch (pieceErr) {
           const message = pieceErr instanceof Error ? pieceErr.message : String(pieceErr);
           const location = sourceLocationForExtractedStatement(extraction, index);
@@ -196,6 +199,12 @@ export async function analyze(
     // itself, so one malformed .ts/.js migration cannot abort the whole batch.
     const extraction = await extractSQL(filePath, config);
     const stmts = await parseExtractedStatements(extraction, filePath);
+    // Position of every statement in the ORIGINAL file (not the extracted SQL), pointing
+    // at its first real token rather than at the whitespace or comments before it.
+    const lineIndex = createLineIndex(extraction.sourceText ?? extraction.sql);
+    const locations = locateStatements(extraction, stmts).map((source) =>
+      toSourceLocation(lineIndex, source.start, source.end),
+    );
     const constrainedDomains = collectConstrainedDomains(stmts);
     for (const domain of snapshotDomainInfo?.constrainedDomains ?? []) {
       constrainedDomains.add(domain);
@@ -215,7 +224,7 @@ export async function analyze(
 
     // Apply statement-level rules (respecting inline ignore directives + visibility logic)
     const checks: CheckResult[] = [];
-    for (const stmt of stmts) {
+    for (const [stmtIndex, stmt] of stmts.entries()) {
       const stmtTableKey = getStatementTableKey(stmt);
       const visibilityKeys = getVisibilityTableKeys(stmt);
       if (stmt.nodeType === 'CreateStmt') {
@@ -233,16 +242,14 @@ export async function analyze(
 
       // Flag DO blocks, functions, and procedures as unanalyzable for coverage stats
       if (stmt.nodeType === 'DoStmt' || stmt.nodeType === 'CreateFunctionStmt' || stmt.nodeType === 'CreateProcedureStmt') {
-        // Compute actual line from statement offset in extracted SQL
-        const prefix = extraction.sql.slice(0, stmt.startOffset);
-        const lineNum = prefix.split('\n').length;
-        const lastNl = prefix.lastIndexOf('\n');
-        const colNum = stmt.startOffset - lastNl;
+        // Line of the statement's first real token in the original file. Extraction
+        // warnings carry 0-based columns (as the AST extractors report them).
+        const location = locations[stmtIndex];
         extraction.warnings.push({
           message: `Unanalyzable dynamic SQL block detected, manual review required`,
           filePath,
-          line: lineNum,
-          column: colNum,
+          line: location.startLine,
+          column: location.startColumn - 1,
           unanalyzable: true,
         });
         unanalyzableParsedStatementCount++;
@@ -269,6 +276,7 @@ export async function analyze(
             check.tableKey = stmtTableKey;
           }
         }
+        check.location ??= locations[stmtIndex];
         checks.push(check);
       }
     }
@@ -290,6 +298,12 @@ export async function analyze(
         builtInPolicies.push(...runPluginPolicies(plugins.policies, stmts, config, extraction.warnings, filePath));
       }
       policyViolations = filterByRulesConfig(builtInPolicies, config.rules);
+      for (const violation of policyViolations) {
+        const stmtIndex = violation.statementIndex;
+        if (stmtIndex == null || stmtIndex < 0 || stmtIndex >= stmts.length) continue;
+        violation.statement ??= stmts[stmtIndex].sql;
+        violation.location ??= locations[stmtIndex];
+      }
     }
 
     // Adjust risk if DB stats available

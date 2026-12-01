@@ -539,6 +539,16 @@ pgfence:
       codequality: gl-code-quality-report.json
 ```
 
+### Locations, fingerprints, and rule links in machine output
+
+JSON, SARIF, and GitLab output share the same finding identity:
+
+- **Location**: each statement finding carries the 1-based line and column of the statement in the original migration file. For TypeORM, Knex, Kysely, and Sequelize migrations that is the position inside the query string (exact for plain string and template literals, otherwise the query call). JSON exposes it as `location`, SARIF as `region`, GitLab as `lines.begin` and `lines.end`.
+- **Fingerprint**: a SHA-256 hash of the rule id, the file path, the normalized statement text (comments and whitespace removed), and an occurrence index. It does not include the line number, so adding lines above a finding does not turn it into a "new" finding. JSON `fingerprint`, SARIF `partialFingerprints["pgfence/v1"]`, and GitLab `fingerprint` carry the same value.
+- **Rule links**: JSON findings carry `docsUrl`, and SARIF rules carry `helpUri`, a title, a full description, a default level, and tags.
+
+The JSON `version` field is `1.2`. Changes since `1.1` are additive: `fingerprint`, `docsUrl`, `location`, and, on policy violations, `statement`.
+
 ## Trace Mode (Verified Analysis)
 
 Run migrations against a real Postgres instance to verify pgfence's static analysis:

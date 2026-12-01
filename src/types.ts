@@ -32,6 +32,22 @@ export interface SafeRewrite {
   steps: string[];
 }
 
+/**
+ * Position of a statement in the ORIGINAL source file (the migration file the user
+ * wrote, not the SQL pgfence extracted from it). Lines and columns are 1-based;
+ * columns count UTF-16 code units, matching SARIF's default columnKind. The end
+ * position is exclusive and points just past the statement's last token (the
+ * trailing semicolon is not included). For ORM migrations the position is exact when
+ * the SQL is a plain string or template literal, and otherwise falls back to the
+ * extent of the query call or literal that produced the statement.
+ */
+export interface SourceLocation {
+  startLine: number;
+  startColumn: number;
+  endLine: number;
+  endColumn: number;
+}
+
 export interface CheckResult {
   /** The original SQL statement */
   statement: string;
@@ -59,6 +75,8 @@ export interface CheckResult {
   safeRewrite?: SafeRewrite;
   /** If true, this check fires even on tables created in the same migration */
   appliesToNewTables?: boolean;
+  /** Where the statement sits in the original source file, when known */
+  location?: SourceLocation;
 }
 
 export interface PolicyViolation {
@@ -72,6 +90,10 @@ export interface PolicyViolation {
   severity: 'error' | 'warning';
   /** Index of the triggering statement (for statement-level policies) */
   statementIndex?: number;
+  /** Text of the triggering statement (statement-level policies only), used for stable fingerprints */
+  statement?: string;
+  /** Where the triggering statement sits in the original source file, when known */
+  location?: SourceLocation;
 }
 
 export interface TableStats {
