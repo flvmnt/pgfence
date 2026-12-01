@@ -60,6 +60,14 @@ This tracked reference keeps the shipped open-source rule families easy to audit
 
 `Session and server level statements` cover explicit `LOCK TABLE`, `ALTER SYSTEM`, `ALTER DATABASE` and `ALTER ROLE` setting changes, `ALTER ... ALL IN TABLESPACE`, `DROP TABLESPACE`, and the list of statements PostgreSQL refuses to run inside a transaction block.
 
+### Table durability and storage settings
+
+`Table durability and storage settings` cover `CREATE UNLOGGED TABLE` and disabling autovacuum with `autovacuum_enabled = false`.
+
+### SECURITY DEFINER search_path
+
+`SECURITY DEFINER search_path` covers functions and procedures that run with owner privileges without a pinned `search_path`.
+
 ## Policy Checks
 
 Policy checks live alongside the rule families above and enforce migration guardrails that are easy to forget in review:

@@ -434,8 +434,11 @@ Added in 0.9. Several of these are not table-lock hazards (server settings, dura
 | `lock-table` | `LOCK TABLE t [IN mode MODE] [NOWAIT]` | Mode from the statement (ACCESS EXCLUSIVE when none is given) | HIGH for ACCESS EXCLUSIVE, EXCLUSIVE, SHARE ROW EXCLUSIVE; MEDIUM for SHARE or any mode with NOWAIT; LOW for weaker modes | Remove it (DDL takes the lock it needs), or the weakest self-conflicting mode with `lock_timeout` and `NOWAIT` |
 | `alter-system` | `ALTER SYSTEM SET / RESET` | none (cluster-wide setting) | HIGH | Set parameters in infrastructure config or with `SET LOCAL` |
 | `alter-database-role-set` | `ALTER DATABASE / ROLE / USER ... SET / RESET` | none (new-session defaults) | MEDIUM | Per-session `SET LOCAL`, or manage defaults in provisioning |
+| `create-unlogged-table` | `CREATE UNLOGGED TABLE`, `CREATE UNLOGGED MATERIALIZED VIEW`, `SELECT ... INTO UNLOGGED` | none | MEDIUM | Use a logged table unless the data is disposable |
 | `set-tablespace-all` | `ALTER TABLE / INDEX / MATERIALIZED VIEW ALL IN TABLESPACE ... SET TABLESPACE` | ACCESS EXCLUSIVE on every matching relation at once | CRITICAL | Move relations one at a time, or `pg_repack --tablespace` |
 | `drop-tablespace` | `DROP TABLESPACE` | none on tables | MEDIUM | Separate ops procedure |
+| `autovacuum-disabled` | `SET (autovacuum_enabled = false)`, `toast.autovacuum_enabled`, `CREATE TABLE ... WITH (autovacuum_enabled = false)` | SHARE UPDATE EXCLUSIVE (ALTER) | MEDIUM | Tune scale factors and thresholds instead of disabling |
+| `security-definer-search-path` | `CREATE FUNCTION / PROCEDURE ... SECURITY DEFINER` without `SET search_path` (MEDIUM), or a `search_path` that does not end in `pg_temp` (LOW) | none | MEDIUM / LOW | `SET search_path = pg_catalog, public, pg_temp`, schema-qualify, revoke `PUBLIC` execute |
 
 ### Transaction & Policy Checks
 

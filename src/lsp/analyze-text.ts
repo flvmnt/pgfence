@@ -271,11 +271,11 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
         unanalyzable: true,
       });
       unanalyzableParsedStatementCount++;
-      continue;
+      if (stmt.nodeType === 'DoStmt') continue;
     }
 
     const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup);
-    if (plugins.rules.length > 0) {
+    if (plugins.rules.length > 0 && stmt.nodeType !== 'CreateFunctionStmt') {
       builtInChecks.push(...runPluginRules(plugins.rules, stmt, ruleConfig, result.extractionWarnings, filePath));
     }
     const rawChecks = filterByRulesConfig(builtInChecks, config.rules);

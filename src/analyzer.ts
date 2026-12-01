@@ -29,6 +29,8 @@ import { checkPartition } from './rules/partition.js';
 import { checkProdFootguns } from './rules/prod-footguns.js';
 import { checkPolicies } from './rules/policy.js';
 import { checkSessionAndServer } from './rules/session-and-server.js';
+import { checkTableStorage } from './rules/table-storage.js';
+import { checkFunctionSecurity } from './rules/function-security.js';
 import { fetchTableStats } from './db-stats.js';
 import { getAnalysisHooks } from './analysis-hooks.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from './table-ref.js';
@@ -233,6 +235,8 @@ export async function analyze(
       }
 
       // Flag DO blocks, functions, and procedures as unanalyzable for coverage stats
+      // (the body is opaque). A CREATE FUNCTION statement itself is still checked below
+      // for properties visible in its header, such as SECURITY DEFINER.
       if (stmt.nodeType === 'DoStmt' || stmt.nodeType === 'CreateFunctionStmt' || stmt.nodeType === 'CreateProcedureStmt') {
         // Compute actual line from statement offset in extracted SQL
         const prefix = extraction.sql.slice(0, stmt.startOffset);
@@ -247,12 +251,12 @@ export async function analyze(
           unanalyzable: true,
         });
         unanalyzableParsedStatementCount++;
-        continue;
+        if (stmt.nodeType === 'DoStmt') continue;
       }
 
       const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup);
       // Gap 14: Run plugin rules alongside built-in rules
-      if (plugins.rules.length > 0) {
+      if (plugins.rules.length > 0 && stmt.nodeType !== 'CreateFunctionStmt') {
         builtInChecks.push(...runPluginRules(plugins.rules, stmt, config, extraction.warnings, filePath));
       }
       const rawChecks = filterByRulesConfig(builtInChecks, config.rules);
@@ -429,6 +433,8 @@ export function applyRules(
   results.push(...checkProdFootguns(stmt));
   results.push(...checkDomainConstraint(stmt));
   results.push(...checkSessionAndServer(stmt));
+  results.push(...checkTableStorage(stmt));
+  results.push(...checkFunctionSecurity(stmt));
   return results;
 }
 

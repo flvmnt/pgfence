@@ -231,6 +231,35 @@ describe('alter-system and alter-database-role-set', () => {
   });
 });
 
+describe('create-unlogged-table', () => {
+  it.each([
+    'CREATE UNLOGGED TABLE session_cache (id bigint PRIMARY KEY, payload jsonb);',
+    'CREATE UNLOGGED TABLE staging_events (LIKE events);',
+    'CREATE UNLOGGED TABLE IF NOT EXISTS cache2 AS SELECT 1 AS id;',
+    'CREATE UNLOGGED MATERIALIZED VIEW mv AS SELECT 1 AS id;',
+  ])('flags %s as MEDIUM even though the table is new', async (sql) => {
+    const [check] = checks(await run(sql), 'create-unlogged-table');
+    expect(check).toBeDefined();
+    expect(check.risk).toBe(RiskLevel.MEDIUM);
+    expect(check.message).toContain('truncated after a crash');
+  });
+
+  it.each([
+    'CREATE TABLE session_cache (id bigint PRIMARY KEY, payload jsonb);',
+    'CREATE TEMP TABLE scratch (id bigint);',
+    'CREATE TEMPORARY TABLE scratch2 (id bigint);',
+    'CREATE TABLE a AS SELECT 1 AS id;',
+  ])('does not flag %s', async (sql) => {
+    expect(checks(await run(sql), 'create-unlogged-table')).toHaveLength(0);
+  });
+
+  it('leaves ALTER TABLE SET UNLOGGED to the existing set-logged-unlogged rule', async () => {
+    const result = await run('ALTER TABLE events SET UNLOGGED;');
+    expect(checks(result, 'set-logged-unlogged')).toHaveLength(1);
+    expect(checks(result, 'create-unlogged-table')).toHaveLength(0);
+  });
+});
+
 describe('set-tablespace-all and drop-tablespace', () => {
   it.each([
     ['ALTER TABLE ALL IN TABLESPACE slow SET TABLESPACE fast;', 'TABLE'],
@@ -266,5 +295,96 @@ describe('set-tablespace-all and drop-tablespace', () => {
     const result = await run(`ALTER TABLE ALL IN TABLESPACE slow SET TABLESPACE fast;
 SET lock_timeout = '2s';`);
     expect(violations(result, 'lock-timeout-after-dangerous-statement')).toHaveLength(1);
+  });
+});
+
+describe('autovacuum-disabled', () => {
+  it.each([
+    'ALTER TABLE events SET (autovacuum_enabled = false);',
+    'ALTER TABLE events SET (autovacuum_enabled = off);',
+    "ALTER TABLE events SET (autovacuum_enabled = 'false');",
+    'ALTER TABLE events SET (autovacuum_enabled = 0);',
+    'ALTER TABLE events SET (autovacuum_enabled = no);',
+    'ALTER TABLE events SET (toast.autovacuum_enabled = off);',
+    'ALTER TABLE events SET (fillfactor = 80, autovacuum_enabled = false);',
+    'ALTER MATERIALIZED VIEW mv SET (autovacuum_enabled = false);',
+  ])('flags %s with SHARE UPDATE EXCLUSIVE', async (sql) => {
+    const [check] = checks(await run(sql), 'autovacuum-disabled');
+    expect(check).toBeDefined();
+    expect(check.risk).toBe(RiskLevel.MEDIUM);
+    expect(check.lockMode).toBe(LockMode.SHARE_UPDATE_EXCLUSIVE);
+  });
+
+  it('flags CREATE TABLE ... WITH (autovacuum_enabled = false) even on a new table', async () => {
+    const [check] = checks(await run('CREATE TABLE events2 (id bigint) WITH (autovacuum_enabled = false);'), 'autovacuum-disabled');
+    expect(check).toBeDefined();
+    expect(check.risk).toBe(RiskLevel.MEDIUM);
+  });
+
+  it.each([
+    'ALTER TABLE events SET (autovacuum_enabled = true);',
+    'ALTER TABLE events SET (autovacuum_enabled = on);',
+    'ALTER TABLE events SET (autovacuum_enabled);',
+    'ALTER TABLE events SET (autovacuum_vacuum_scale_factor = 0.01);',
+    'ALTER TABLE events RESET (autovacuum_enabled);',
+    'ALTER TABLE events SET (fillfactor = 80);',
+    'CREATE TABLE events2 (id bigint) WITH (fillfactor = 80);',
+    'CREATE TABLE events3 (id bigint) WITH (autovacuum_enabled = true);',
+  ])('does not flag %s', async (sql) => {
+    expect(checks(await run(sql), 'autovacuum-disabled')).toHaveLength(0);
+  });
+});
+
+describe('security-definer-search-path', () => {
+  const body = "AS $$ SELECT 'x' $$";
+
+  it('flags SECURITY DEFINER with no search_path as MEDIUM', async () => {
+    const [check] = checks(await run(`CREATE FUNCTION get_secret() RETURNS text LANGUAGE sql SECURITY DEFINER ${body};`), 'security-definer-search-path');
+    expect(check).toBeDefined();
+    expect(check.risk).toBe(RiskLevel.MEDIUM);
+    expect(check.lockMode).toBe(LockMode.ACCESS_SHARE);
+    expect(check.message).toContain('not a lock issue');
+  });
+
+  it('flags procedures and CREATE OR REPLACE', async () => {
+    const proc = await run(`CREATE PROCEDURE p() LANGUAGE sql SECURITY DEFINER ${body};`);
+    expect(checks(proc, 'security-definer-search-path')).toHaveLength(1);
+    const replace = await run(`CREATE OR REPLACE FUNCTION f() RETURNS text EXTERNAL SECURITY DEFINER LANGUAGE sql ${body};`);
+    expect(checks(replace, 'security-definer-search-path')).toHaveLength(1);
+  });
+
+  it('treats SET search_path TO DEFAULT as not pinned', async () => {
+    const result = await run(`CREATE FUNCTION f() RETURNS text SECURITY DEFINER SET search_path TO DEFAULT LANGUAGE sql ${body};`);
+    expect(checks(result, 'security-definer-search-path')[0]?.risk).toBe(RiskLevel.MEDIUM);
+  });
+
+  it('gives a LOW advisory when search_path does not end in pg_temp', async () => {
+    const [check] = checks(
+      await run(`CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = public ${body};`),
+      'security-definer-search-path',
+    );
+    expect(check.risk).toBe(RiskLevel.LOW);
+    expect(check.message).toContain('pg_temp');
+  });
+
+  it('gives a LOW advisory when pg_temp is first', async () => {
+    const result = await run(`CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = pg_temp, public ${body};`);
+    expect(checks(result, 'security-definer-search-path')[0]?.risk).toBe(RiskLevel.LOW);
+  });
+
+  it.each([
+    `CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp ${body};`,
+    `CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = 'pg_catalog, pg_temp' ${body};`,
+    `CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = '' ${body};`,
+    `CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path FROM CURRENT ${body};`,
+    `CREATE FUNCTION f() RETURNS text LANGUAGE sql ${body};`,
+    `CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY INVOKER ${body};`,
+  ])('does not flag %s', async (sql) => {
+    expect(checks(await run(sql), 'security-definer-search-path')).toHaveLength(0);
+  });
+
+  it('still reports the function body as unanalyzable', async () => {
+    const result = await run(`CREATE FUNCTION f() RETURNS text LANGUAGE sql SECURITY DEFINER ${body};`);
+    expect(result.extractionWarnings?.some((w) => w.unanalyzable)).toBe(true);
   });
 });
