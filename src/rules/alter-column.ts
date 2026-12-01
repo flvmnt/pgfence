@@ -188,6 +188,32 @@ function classifyTypeChange(target: TargetType | null, sourceColumn?: SourceColu
   return null;
 }
 
+/**
+ * Conversions that skip the table rewrite. Source: ATColumnChangeRequiresRewrite()
+ * and ATPrepAlterColumnType() in src/backend/commands/tablecmds.c (REL_17_STABLE),
+ * and the ALTER TABLE docs ("As an exception, when changing the type of an
+ * existing column, if the USING clause does not change the column contents and
+ * the old type is either binary coercible to the new type or an unconstrained
+ * domain over the new type, a table rewrite is not needed"):
+ * - old type is binary coercible to the new type (pg_cast castmethod 'b'):
+ *   varchar to text, text/varchar to citext (extension casts WITHOUT FUNCTION)
+ * - length/precision changes that the type's planner support function folds
+ *   away: varchar(n) to varchar(m) with m >= n or no limit, numeric(p,s) to
+ *   numeric(p2,s) with p2 >= p
+ * - timestamp to/from timestamptz when TimeZone is UTC (PG12+)
+ * Dependent indexes are still rebuilt unless the new index is provably equivalent.
+ */
+const BINARY_COMPATIBLE_NOTE =
+  'A rewrite is skipped only when the old type is binary-coercible to the new one: an unchanged type, ' +
+  'varchar(n) widened or unbounded, varchar to text, text to citext, numeric precision increased at the same scale, ' +
+  'or timestamp to/from timestamptz with TimeZone=UTC on PG12+. Dependent indexes are rebuilt unless equivalent. ' +
+  'Provide a schema snapshot (--snapshot) so pgfence can check the current type.';
+
+function formatTargetType(target: TargetType | null): string {
+  if (!target) return '<type>';
+  return target.modifier === null ? target.name : `${target.name}(${target.modifier})`;
+}
+
 export function checkAlterColumn(
   stmt: ParsedStatement,
   _config: PgfenceConfig,
@@ -263,7 +289,9 @@ export function checkAlterColumn(
           lockMode: LockMode.ACCESS_EXCLUSIVE,
           blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
           risk: RiskLevel.HIGH,
-          message: `ALTER COLUMN "${colName}" TYPE: rewrites the entire table under ACCESS EXCLUSIVE lock`,
+          message: sourceColumn
+            ? `ALTER COLUMN "${colName}" TYPE ${formatTargetType(target)}: rewrites the entire table under ACCESS EXCLUSIVE lock (the current type is ${sourceColumn.dataType})`
+            : `ALTER COLUMN "${colName}" TYPE ${formatTargetType(target)}: source type is unknown, so this likely rewrites the entire table under ACCESS EXCLUSIVE lock. ${BINARY_COMPATIBLE_NOTE}`,
           ruleId: 'alter-column-type',
           safeRewrite: {
             description: 'Use expand/contract pattern: add new column, backfill, swap',

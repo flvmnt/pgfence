@@ -453,7 +453,7 @@ describe('LSP E2E on fixtures', { timeout: 30000 }, () => {
     const typeChanges = diags.filter(d => d.code === 'alter-column-type');
     expect(typeChanges.length).toBeGreaterThan(0);
     // Cross-type change (status TYPE integer) is flagged as a full rewrite
-    const crossTypeDiag = typeChanges.find(d => d.message.includes('rewrites the entire table'));
+    const crossTypeDiag = typeChanges.find(d => d.message.includes('likely rewrites the entire table'));
     expect(crossTypeDiag).toBeDefined();
   });
 

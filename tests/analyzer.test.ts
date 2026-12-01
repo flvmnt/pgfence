@@ -1264,7 +1264,7 @@ ALTER TABLE users ADD COLUMN seq_id bigint GENERATED ALWAYS AS IDENTITY;`;
     const highRisk = checks.find((c) => c.statement.includes('status TYPE integer'));
     expect(highRisk).toBeDefined();
     expect(highRisk!.risk).toBe(RiskLevel.HIGH);
-    expect(highRisk!.message).toContain('rewrites the entire table');
+    expect(highRisk!.message).toContain('likely rewrites the entire table');
     expect(highRisk!.safeRewrite).toBeDefined();
     expect(highRisk!.safeRewrite!.steps.every((step) => step.trim().startsWith('--'))).toBe(true);
   });
