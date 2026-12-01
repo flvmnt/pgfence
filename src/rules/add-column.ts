@@ -204,6 +204,44 @@ export function checkAddColumn(
       });
     }
 
+    // Inline UNIQUE / PRIMARY KEY: builds a unique btree index over every row
+    // while the ADD COLUMN holds ACCESS EXCLUSIVE. PRIMARY KEY also implies
+    // NOT NULL, so without a DEFAULT it fails on any non-empty table.
+    const inlineUnique = constraints.find(
+      (con) => con.Constraint.contype === 'CONSTR_UNIQUE' || con.Constraint.contype === 'CONSTR_PRIMARY',
+    );
+    if (inlineUnique) {
+      const isPrimary = inlineUnique.Constraint.contype === 'CONSTR_PRIMARY';
+      const kind = isPrimary ? 'PRIMARY KEY' : 'UNIQUE';
+      const safeTableName = tableName ? quoteIdentifier(tableName) : '<table>';
+      const safeColumnName = quoteIdentifier(colDef.colname);
+      const tableFragment = sanitizeIdentifierFragment(tableName ?? 'tbl');
+      const columnFragment = sanitizeIdentifierFragment(colDef.colname);
+      const indexName = quoteIdentifier(`${isPrimary ? 'pk' : 'uq'}_${tableFragment}_${columnFragment}_idx`);
+      const constraintName = quoteIdentifier(`${isPrimary ? 'pk' : 'uq'}_${tableFragment}_${columnFragment}`);
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName,
+        lockMode: LockMode.ACCESS_EXCLUSIVE,
+        blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+        risk: RiskLevel.HIGH,
+        message: isPrimary
+          ? `ADD COLUMN "${colDef.colname}" with inline PRIMARY KEY: builds a unique index over the whole table under ACCESS EXCLUSIVE lock, and the implied NOT NULL fails on non-empty tables`
+          : `ADD COLUMN "${colDef.colname}" with inline UNIQUE: builds a unique index over the whole table under ACCESS EXCLUSIVE lock`,
+        ruleId: 'add-column-inline-unique',
+        safeRewrite: {
+          description: `Add the column without the constraint, build the unique index concurrently, then attach the ${kind} constraint using the index`,
+          steps: [
+            `ALTER TABLE ${safeTableName} ADD COLUMN IF NOT EXISTS ${safeColumnName} ${getTypeName(colDef.typeName) || '<type>'};`,
+            ...(isPrimary ? [`-- Backfill unique non-null values out-of-band in batches, then enforce NOT NULL via CHECK ... NOT VALID + VALIDATE.`] : []),
+            `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ${indexName} ON ${safeTableName} (${safeColumnName});`,
+            `ALTER TABLE ${safeTableName} ADD CONSTRAINT ${constraintName} ${kind} USING INDEX ${indexName};`,
+          ],
+        },
+      });
+    }
+
     // Case 1: NOT NULL without DEFAULT → HIGH
     if (hasNotNull && !hasDefault) {
       results.push({

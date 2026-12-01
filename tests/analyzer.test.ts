@@ -965,6 +965,19 @@ DROP TABLE old_data;`;
     expect(typeCheck!.tableName).toBe('users');
   });
 
+  it('should flag ADD COLUMN with inline UNIQUE or PRIMARY KEY (index build under ACCESS EXCLUSIVE)', async () => {
+    const results = await analyze([fixture('add-column-inline-unique.sql')], defaultConfig);
+    const checks = results[0].checks.filter((c) => c.ruleId === 'add-column-inline-unique');
+    expect(checks.map((c) => c.tableName)).toEqual(['users', 'accounts']);
+    for (const check of checks) {
+      expect(check.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
+      expect(check.risk).toBe(RiskLevel.HIGH);
+      expect(check.safeRewrite?.steps.join('\n')).toContain('CONCURRENTLY');
+    }
+    expect(checks[0].safeRewrite?.steps.join('\n')).toContain('UNIQUE USING INDEX');
+    expect(checks[1].safeRewrite?.steps.join('\n')).toContain('PRIMARY KEY USING INDEX');
+  });
+
   // --- P1: ADD COLUMN json ---
 
   it('should detect ADD COLUMN with json type and suggest jsonb', async () => {
