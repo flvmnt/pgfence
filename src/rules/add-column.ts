@@ -9,16 +9,18 @@
  * - ADD COLUMN with serial/bigserial instead of IDENTITY (deprecated pseudo-type)
  * - ADD COLUMN with GENERATED ALWAYS AS ... STORED (table rewrite)
  *
- * Default detection strategy:
- * - A_Const and TypeCast(A_Const) are constant fast defaults
- * - Known stable functions and SQL value functions are stable fast defaults
- * - Everything else is volatile and rewrite-causing
+ * Default detection strategy (see default-volatility.ts):
+ * - PG11+ takes the fast default path for any non-volatile default expression
+ * - Literals and immutable expressions over literals (ARRAY[], decode(..), 1 + 1)
+ *   are constant, known stable functions (now(), CURRENT_USER) are stable
+ * - Everything not provably non-volatile is treated as volatile and rewrite-causing
  */
 
 import type { ParsedStatement } from '../parser.js';
 import type { CheckResult, PgfenceConfig } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { classifyDefaultExpression as classifyDefault } from './default-volatility.js';
 
 interface TypeName {
   names: Array<{ String: { sval: string } }>;
@@ -539,45 +541,4 @@ const BUILTIN_TYPE_NAMES = new Set([
   'uuid',
   'varbit',
   'varchar',
-]);
-
-/**
- * Classify default expressions for PG11+ fast-default behavior.
- */
-function classifyDefault(expr: Record<string, unknown>): 'constant' | 'stable' | 'volatile' {
-  // Direct A_Const
-  if ('A_Const' in expr) return 'constant';
-
-  // TypeCast wrapping A_Const
-  if ('TypeCast' in expr) {
-    const cast = expr.TypeCast as { arg?: Record<string, unknown> };
-    if (cast.arg && 'A_Const' in cast.arg) return 'constant';
-  }
-
-  if ('FuncCall' in expr) {
-    const call = expr.FuncCall as { funcname?: Array<{ String?: { sval?: string } }> };
-    const functionName = call.funcname?.map((part) => part.String?.sval).filter(Boolean).join('.').toLowerCase();
-    if (functionName && STABLE_DEFAULT_FUNCTIONS.has(functionName)) return 'stable';
-  }
-
-  if ('SQLValueFunction' in expr) {
-    const sqlValue = expr.SQLValueFunction as { op?: string };
-    if (sqlValue.op && STABLE_SQL_VALUE_FUNCTIONS.has(sqlValue.op)) return 'stable';
-  }
-
-  return 'volatile';
-}
-
-const STABLE_DEFAULT_FUNCTIONS = new Set([
-  'now',
-  'transaction_timestamp',
-  'statement_timestamp',
-]);
-
-const STABLE_SQL_VALUE_FUNCTIONS = new Set([
-  'SVFOP_CURRENT_DATE',
-  'SVFOP_CURRENT_TIME',
-  'SVFOP_CURRENT_TIME_N',
-  'SVFOP_CURRENT_TIMESTAMP',
-  'SVFOP_CURRENT_TIMESTAMP_N',
 ]);
