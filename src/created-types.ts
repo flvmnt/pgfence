@@ -72,15 +72,26 @@ function stringParts(names: unknown): string[] {
     .filter((part): part is string => Boolean(part));
 }
 
+export interface CreatedTypeState {
+  constrainedDomains: Set<string>;
+  knownTypes: Set<string>;
+}
+
+interface DomainConstraintNode {
+  Constraint?: { contype?: string };
+}
+
 /**
  * Collect user types created by CREATE TYPE (enum, composite, range) and
  * CREATE DOMAIN statements. Domains with constraints are additionally reported
  * as constrained, because adding such a column validates existing rows.
+ *
+ * Domain rules (fail closed):
+ * - ALTER DOMAIN ... ADD CONSTRAINT / SET NOT NULL constrains the domain
+ *   (even one this run did not create). Dropping a constraint never clears it:
+ *   another constraint may remain, so the domain stays constrained.
  */
-export function collectCreatedTypes(stmts: ParsedStatement[]): {
-  constrainedDomains: Set<string>;
-  knownTypes: Set<string>;
-} {
+export function collectCreatedTypes(stmts: ParsedStatement[]): CreatedTypeState {
   const constrainedDomains = new Set<string>();
   const knownTypes = new Set<string>();
   for (const stmt of stmts) {
@@ -100,14 +111,21 @@ export function collectCreatedTypes(stmts: ParsedStatement[]): {
       case 'CreateDomainStmt': {
         const node = stmt.node as {
           domainname?: unknown;
-          constraints?: Array<{ Constraint?: { contype?: string } }>;
+          constraints?: DomainConstraintNode[];
         };
         parts = stringParts(node.domainname);
-        const hasConstraint = (node.constraints ?? []).some((constraint) => constraint.Constraint?.contype != null);
-        if (hasConstraint) {
+        const ownConstraint = (node.constraints ?? []).some((constraint) => constraint.Constraint?.contype != null);
+        if (ownConstraint) {
           for (const key of constrainedDomainKeys(parts)) constrainedDomains.add(key);
         }
         break;
+      }
+      case 'AlterDomainStmt': {
+        const node = stmt.node as { subtype?: string; typeName?: unknown };
+        if (node.subtype === 'C' || node.subtype === 'O') {
+          for (const key of constrainedDomainKeys(stringParts(node.typeName))) constrainedDomains.add(key);
+        }
+        continue;
       }
       default:
         break;

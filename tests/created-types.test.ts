@@ -166,3 +166,60 @@ ALTER TABLE t ADD COLUMN s status;
     expect(unresolved(lsp.checks.map((c) => c.ruleId))).toBe(true);
   });
 });
+
+describe('domain constraint tracking', () => {
+  const rulesOf = (r: { checks: Array<{ ruleId: string }> }): string[] => r.checks.map((c) => c.ruleId);
+
+  it('ALTER DOMAIN ADD CONSTRAINT makes an unconstrained domain constrained', async () => {
+    const [result] = await analyzeFiles([`
+CREATE DOMAIN positive_int AS integer;
+ALTER DOMAIN positive_int ADD CONSTRAINT pos CHECK (VALUE > 0);
+ALTER TABLE t ADD COLUMN d positive_int;
+`]);
+    expect(rulesOf(result)).toContain('add-column-constrained-domain');
+  });
+
+  it('ALTER DOMAIN ADD CONSTRAINT in an earlier file constrains the domain in a later file', async () => {
+    const results = await analyzeFiles([
+      'CREATE DOMAIN positive_int AS integer;\n',
+      'ALTER DOMAIN positive_int ADD CONSTRAINT pos CHECK (VALUE > 0);\n',
+      'ALTER TABLE t ADD COLUMN d positive_int;\n',
+    ]);
+    expect(rulesOf(results[2])).toContain('add-column-constrained-domain');
+  });
+
+  it('ALTER DOMAIN SET NOT NULL constrains the domain', async () => {
+    const [result] = await analyzeFiles([`
+CREATE DOMAIN d1 AS integer;
+ALTER DOMAIN d1 SET NOT NULL;
+ALTER TABLE t ADD COLUMN c d1;
+`]);
+    expect(rulesOf(result)).toContain('add-column-constrained-domain');
+  });
+
+  it('ALTER DOMAIN ADD CONSTRAINT constrains a domain this run did not create', async () => {
+    const [result] = await analyzeFiles([`
+ALTER DOMAIN existing_dom ADD CONSTRAINT c CHECK (VALUE > 0);
+ALTER TABLE t ADD COLUMN d existing_dom;
+`]);
+    expect(rulesOf(result)).toContain('add-column-constrained-domain');
+  });
+
+  it('DROP CONSTRAINT does not clear a constrained domain', async () => {
+    const [result] = await analyzeFiles([`
+CREATE DOMAIN d2 AS integer CHECK (VALUE > 0);
+ALTER DOMAIN d2 DROP CONSTRAINT d2_check;
+ALTER TABLE t ADD COLUMN c d2;
+`]);
+    expect(rulesOf(result)).toContain('add-column-constrained-domain');
+  });
+
+  it('the editor sees ALTER DOMAIN ADD CONSTRAINT too', async () => {
+    const lsp = await analyzeText({
+      content: 'CREATE DOMAIN pi AS integer;\nALTER DOMAIN pi ADD CONSTRAINT c CHECK (VALUE > 0);\nALTER TABLE t ADD COLUMN d pi;\n',
+      filePath: 'migrations/001.sql',
+      config,
+    });
+    expect(rulesOf(lsp)).toContain('add-column-constrained-domain');
+  });
+});
