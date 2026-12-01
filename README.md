@@ -462,6 +462,8 @@ pgfence analyze --ci --changed-since origin/main migrations/*.sql
 
 From the files you pass, `--changed-since <ref>` keeps only those that differ from the merge base of `<ref>` and `HEAD`: committed branch changes, staged and unstaged edits, and untracked files that are not ignored (deleted files are skipped). Using the merge base means commits that landed on the base branch after you branched are not counted as your changes. The report says how many files were analyzed out of how many were considered, and if none changed pgfence says so and exits 0.
 
+A file is skipped only when git can vouch for it: it must exist, be tracked, and be identical to the merge base. Gitignored files, files outside the repository and paths that do not exist are always analyzed (a missing path then fails exactly as it does without the flag).
+
 It fails loudly instead of analyzing nothing: if git is missing, the directory is not a repository, or the ref does not resolve, pgfence exits 2 with the reason. In CI, check out full history (for example `actions/checkout` with `fetch-depth: 0`), because a shallow clone cannot be diffed against a base branch.
 
 ## What It Catches
@@ -742,6 +744,8 @@ Each statement gets a verification status:
 - **Mismatch**: static prediction was wrong (trace result takes precedence)
 - **Trace-only**: trace found something static analysis missed (e.g., table rewrite)
 - **Static-only**: policy/best-practice check that trace cannot verify
+
+Trace prints the same suppressed-and-skipped notes as `analyze` (severity overrides from the `rules` table, inline ignores, `assume-in-transaction`), on stdout for `cli` and `github`, as a `governance` key for `json`, and on stderr for `sarif` and `gitlab`. Trace does not apply the config `exclude` list or the `baseline` file: it traces every file you pass and reports every finding, and if either is set in the config the notes say so.
 
 Requires Docker. Use `pgfence analyze` for static-only analysis without Docker.
 

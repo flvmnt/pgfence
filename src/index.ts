@@ -599,7 +599,7 @@ program
 
 program
   .command('trace')
-  .description('Trace migration files against a disposable Docker Postgres container')
+  .description('Trace migration files against a disposable Docker Postgres container (config exclude and baseline are not applied)')
   .argument('<files...>', 'Migration files to trace')
   .option('--config <path>', 'Config file to use instead of discovering .pgfence.toml / .pgfence.json')
   .option('--format <format>', 'Migration format: sql, typeorm, prisma, knex, drizzle, sequelize, kysely, auto', 'auto')
@@ -825,23 +825,34 @@ program
           errored: traceCoverage.analyzedNothing,
         });
 
-        // 8. Output
+        // 8. Output. Same governance notes as analyze: severity overrides change what
+        // trace reports and how it exits, so they must be visible here too. trace does not
+        // apply config `exclude` or `baseline` (it traces every file it is given and
+        // reports every finding, the stricter choice), and says so.
+        const notApplied: string[] = [];
+        if (config.exclude && config.exclude.length > 0) notApplied.push('exclude');
+        if (fileConfig?.baseline) notApplied.push('baseline');
+        const governance = buildGovernanceSummary(traceResults, config, undefined, notApplied);
         switch (config.output) {
           case 'json':
-            process.stdout.write(reportJSON(traceResults) + '\n');
+            process.stdout.write(reportJSON(traceResults, governance) + '\n');
             break;
           case 'github':
             process.stdout.write(reportGitHub(traceResults) + '\n');
+            process.stdout.write(formatGovernanceMarkdown(governance) + '\n');
             break;
           case 'sarif':
             process.stdout.write(reportSARIF(traceResults) + '\n');
+            writeGovernanceToStderr(governance);
             break;
           case 'gitlab':
             process.stdout.write(reportGitLab(traceResults) + '\n');
+            writeGovernanceToStderr(governance);
             break;
           case 'cli':
           default:
             process.stdout.write(reportTraceCLI(traceResults) + '\n');
+            process.stdout.write(formatGovernanceText(governance));
             break;
         }
 
