@@ -80,7 +80,8 @@ async function extractSQLFromContent(
     if (sql.charCodeAt(0) === 0xfeff) {
       sql = sql.slice(1);
     }
-    return { sql, warnings: [] };
+    const { extractRawSQLFromText } = await import('../extractors/raw-sql.js');
+    return extractRawSQLFromText(sql);
   }
 
   switch (format) {
