@@ -992,6 +992,20 @@ DROP TABLE old_data;`;
     expect(accessMethod!.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
   });
 
+  it('should report SHARE UPDATE EXCLUSIVE (not ACCESS EXCLUSIVE) for DROP INDEX CONCURRENTLY without IF EXISTS', async () => {
+    const sql = `DROP INDEX CONCURRENTLY idx_a;
+SET lock_timeout = '2s';
+SET statement_timeout = '5min';
+`;
+    await withTempSqlFile('pgfence-drop-index-concurrently-lock', sql, async (tmpFile) => {
+      const results = await analyze([tmpFile], defaultConfig);
+      const robust = results[0].checks.find((c) => c.ruleId === 'prefer-robust-drop-index');
+      expect(robust).toBeDefined();
+      expect(robust!.lockMode).toBe(LockMode.SHARE_UPDATE_EXCLUSIVE);
+      expect(results[0].policyViolations.find((v) => v.message.includes('AFTER the first ACCESS EXCLUSIVE'))).toBeUndefined();
+    });
+  });
+
   // --- P1: ADD COLUMN json ---
 
   it('should detect ADD COLUMN with json type and suggest jsonb', async () => {

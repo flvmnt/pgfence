@@ -57,17 +57,20 @@ export function checkPreferRobustStmts(stmt: ParsedStatement): CheckResult[] {
     const node = stmt.node as {
       removeType: string;
       missing_ok?: boolean;
+      concurrent?: boolean;
       objects?: Array<{ List: { items: Array<{ String: { sval: string } }> } }>;
     };
     if (node.missing_ok === true) return results;
     if (node.removeType === 'OBJECT_INDEX') {
       const name = extractDropName(node.objects);
+      // DROP INDEX CONCURRENTLY takes SHARE UPDATE EXCLUSIVE, not ACCESS EXCLUSIVE
+      const lockMode = node.concurrent === true ? LockMode.SHARE_UPDATE_EXCLUSIVE : LockMode.ACCESS_EXCLUSIVE;
       results.push({
         statement: stmt.sql,
         statementPreview: makePreview(stmt.sql),
         tableName: null,
-        lockMode: LockMode.ACCESS_EXCLUSIVE,
-        blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+        lockMode,
+        blocks: getBlockedOperations(lockMode),
         risk: RiskLevel.LOW,
         message: `DROP INDEX "${name}": add IF EXISTS for idempotency`,
         ruleId: 'prefer-robust-drop-index',
