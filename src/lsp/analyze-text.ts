@@ -353,6 +353,7 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
     if (!check) continue;
     const longStmt = stmts[finding.statementIndex];
     if (longStmt?.ignoredRules?.includes('*') || longStmt?.ignoredRules?.includes(check.ruleId)) continue;
+    check.location ??= statementLocations[finding.statementIndex];
     result.checks.push(check);
     result.sourceRanges.push(statementSourceRanges[finding.statementIndex]);
   }
