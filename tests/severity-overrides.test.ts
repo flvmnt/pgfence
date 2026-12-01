@@ -37,6 +37,14 @@ describe('rule ID registry', () => {
         }
       }
     }
+    // Rule IDs declared as constants (`export const LOCK_HELD_RULE_ID = '...'`).
+    for (const name of await readdir(rulesDir)) {
+      if (!name.endsWith('.ts')) continue;
+      const text = await readFile(path.join(rulesDir, name), 'utf8');
+      for (const constant of text.matchAll(/\b[A-Z_]*RULE_ID[A-Z_]*\s*=\s*'([a-z0-9-]+)'/g)) {
+        found.add(constant[1]);
+      }
+    }
     const registered = new Set(BUILTIN_RULE_IDS);
     expect([...found].filter((id) => !registered.has(id)).sort()).toEqual([]);
     expect([...registered].filter((id) => !found.has(id)).sort()).toEqual([]);

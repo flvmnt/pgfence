@@ -209,6 +209,9 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'identifier-too-long': L('Identifier longer than 63 bytes', 'PostgreSQL silently truncates identifiers to 63 bytes, so two long names can collide and the stored name differs from the one in the migration. Shorten the name.'),
   'merge-alter-table': L('Repeated ALTER TABLE that each scan or rewrite', 'Several ALTER TABLE statements on one table that each scan or rewrite it do that work several times. Combine them into one ALTER TABLE so PostgreSQL makes one pass.'),
 
+  // Added in 0.9: held locks
+  'lock-held-across-long-operation': L('Strong lock held across a long operation', 'A strong lock (ACCESS EXCLUSIVE or SHARE ROW EXCLUSIVE) taken early in a transaction is held until it commits, so a later backfill, index build or VALIDATE keeps the table blocked for its whole duration. Commit the DDL in its own migration before the long statement.'),
+
   // Added in 0.9: accuracy fixes
   'alter-enum-rename-value': L('ALTER TYPE ... RENAME VALUE', 'Renaming an enum label takes a brief EXCLUSIVE lock on the type and breaks code or data that still uses the old label.'),
   'create-index-concurrent-if-not-exists': L('CREATE INDEX CONCURRENTLY IF NOT EXISTS', 'If an earlier concurrent build failed, IF NOT EXISTS silently skips the INVALID index it left behind. Drop it first with DROP INDEX CONCURRENTLY IF EXISTS, then create the index.'),
