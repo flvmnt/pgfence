@@ -32,6 +32,22 @@ export interface SafeRewrite {
   steps: string[];
 }
 
+/**
+ * Position of a statement in the ORIGINAL source file (the migration file the user
+ * wrote, not the SQL pgfence extracted from it). Lines and columns are 1-based;
+ * columns count UTF-16 code units, matching SARIF's default columnKind. The end
+ * position is exclusive and points just past the statement's last token (the
+ * trailing semicolon is not included). For ORM migrations the position is exact when
+ * the SQL is a plain string or template literal, and otherwise falls back to the
+ * extent of the query call or literal that produced the statement.
+ */
+export interface SourceLocation {
+  startLine: number;
+  startColumn: number;
+  endLine: number;
+  endColumn: number;
+}
+
 export interface CheckResult {
   /** The original SQL statement */
   statement: string;
@@ -59,6 +75,8 @@ export interface CheckResult {
   safeRewrite?: SafeRewrite;
   /** If true, this check fires even on tables created in the same migration */
   appliesToNewTables?: boolean;
+  /** Where the statement sits in the original source file, when known */
+  location?: SourceLocation;
 }
 
 export interface PolicyViolation {
@@ -72,6 +90,13 @@ export interface PolicyViolation {
   severity: 'error' | 'warning';
   /** Index of the triggering statement (for statement-level policies) */
   statementIndex?: number;
+  /**
+   * SQL text of the triggering statement (statement-level policies only). Used for stable
+   * fingerprints in machine outputs and baselines.
+   */
+  statement?: string;
+  /** Where the triggering statement sits in the original source file, when known */
+  location?: SourceLocation;
 }
 
 export interface TableStats {
@@ -125,11 +150,78 @@ export interface AnalysisResult {
   tableStats?: TableStats[];
   /** Migration format that produced this result, after `auto` detection. */
   detectedFormat?: Exclude<PgfenceConfig['format'], 'auto'>;
+  /**
+   * Findings that were detected but suppressed (inline ignore, file-level ignore or
+   * baseline). Never silently dropped: reporters surface the count.
+   */
+  suppressed?: SuppressedFinding[];
+  /** Problems with ignore comments: unused, expired, or with an unusable expiry date. */
+  ignoreDiagnostics?: IgnoreDiagnostic[];
+}
+
+export type SuppressionSource = 'inline-ignore' | 'file-ignore' | 'baseline';
+
+export interface SuppressedFinding {
+  ruleId: string;
+  kind: 'check' | 'policy';
+  source: SuppressionSource;
+  /** Short preview of the statement the finding applied to, when there is one. */
+  statementPreview?: string;
+  /** Reason given in the ignore comment, if any. */
+  reason?: string;
+  /** Expiry date (YYYY-MM-DD) of the ignore comment, if any. */
+  expires?: string;
+  /** Baseline fingerprint, for findings suppressed by a baseline. */
+  fingerprint?: string;
+}
+
+export type IgnoreDiagnosticKind = 'unused' | 'expired' | 'invalid-expiry';
+
+export interface IgnoreDiagnostic {
+  kind: IgnoreDiagnosticKind;
+  filePath: string;
+  /** 1-based line of the ignore comment, when it maps onto the source file. */
+  line?: number;
+  /** Rule IDs the ignore named. `*` means every rule. */
+  rules: string[];
+  /** `statement` for an inline ignore, `file` for a pgfence-ignore-file comment. */
+  scope: 'statement' | 'file';
+  reason?: string;
+  expires?: string;
+  message: string;
+}
+
+/** Per-rule severity override from config: a risk level, or `off` to disable the rule. */
+export type RuleSeverityOverride = RiskLevel | 'off';
+
+export interface BaselineEntry {
+  /** Stable identity: hash of rule ID, file path, normalized statement and occurrence. */
+  fingerprint: string;
+  ruleId: string;
+  /** Path of the migration file, relative to the baseline file, with `/` separators. */
+  file: string;
+  kind: 'check' | 'policy';
+  /** Normalized statement text, truncated. For human review of the baseline only. */
+  statement: string;
+}
+
+export interface LoadedBaseline {
+  /** Path the baseline was read from, as given by the user. */
+  path: string;
+  /** Directory file paths in the baseline are relative to. */
+  baseDir: string;
+  entries: BaselineEntry[];
 }
 
 export interface PgfenceConfig {
   /** Minimum Postgres version to assume (affects which operations are instant) */
   minPostgresVersion: number;
+  /**
+   * Prisma version of the project (e.g. "7.3.0" or a range such as "^7.3.0"). Overrides the
+   * package.json detection used to decide whether Prisma runs a migration.sql in one transaction
+   * (versions before 7.4.0 do). Set it for monorepos where package.json is not above the migrations.
+   */
+  prismaVersion?: string;
   /** Maximum risk level allowed before CI failure */
   maxAllowedRisk: RiskLevel;
   /** Whether to require lock_timeout in every migration */
@@ -166,6 +258,23 @@ export interface PgfenceConfig {
    * same as `true`: an explicit opt-in has to stay distinguishable from the default.
    */
   telemetry?: boolean;
+  /**
+   * Per-rule severity overrides from the `rules` config table. Keyed by exact rule ID,
+   * never by pattern. Kept apart from `rules` (enable/disable) so a `--disable-rules`
+   * flag on the command line cannot silently discard them.
+   */
+  severityOverrides?: Record<string, RuleSeverityOverride>;
+  /** Glob patterns of migration files to skip, relative to `projectRoot`. */
+  exclude?: string[];
+  /** Directory exclude patterns are relative to: the directory of the config file. */
+  projectRoot?: string;
+  /**
+   * Treat every migration as wrapped in a transaction by its runner, unless the file
+   * itself says otherwise (for example TypeORM `transaction = false`).
+   */
+  assumeInTransaction?: boolean;
+  /** Baseline of accepted findings to suppress. */
+  baseline?: LoadedBaseline;
 }
 
 export interface RulesConfig {

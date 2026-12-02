@@ -1,8 +1,10 @@
 /**
- * Rule: Production footguns no other linter catches today.
+ * Rule: Production footguns (several are also flagged by other linters; see README).
  *
  * - CLUSTER: rewrites entire table holding ACCESS EXCLUSIVE; same blast radius as VACUUM FULL.
  * - ALTER TABLE ... REPLICA IDENTITY FULL: 10-100x amplifies logical-replication WAL volume.
+ * - ALTER TABLE ... REPLICA IDENTITY NOTHING: UPDATE and DELETE fail on a table whose publication publishes them.
+ * - CREATE TABLE without a primary key or usable unique key: no replica identity for logical replication, CDC and online repack tools (LOW).
  * - CREATE POLICY / ALTER POLICY / DROP POLICY / ALTER TABLE ENABLE | DISABLE | FORCE | NO FORCE ROW LEVEL SECURITY: toggling RLS without a
  *   policy locks users out of their own data; disabling silently exposes data.
  * - ALTER TABLE ... INHERIT | NO INHERIT: ACCESS EXCLUSIVE catalog changes on inherited tables.
@@ -30,6 +32,54 @@ function extractPolicyTableName(objects: unknown[] | undefined): string | null {
   const names = items.map((item) => item.String?.sval).filter((name): name is string => Boolean(name));
   if (names.length < 2) return null;
   return names.slice(1).join('.');
+}
+
+interface ElementConstraint {
+  Constraint?: { contype?: string; keys?: Array<{ String?: { sval?: string } }> };
+}
+
+interface ElementColumn {
+  ColumnDef?: { colname?: string; constraints?: ElementConstraint[] };
+  TableLikeClause?: unknown;
+}
+
+/**
+ * True when CREATE TABLE elements declare a primary key, a unique key whose columns are
+ * all NOT NULL (usable as a replica identity), or copy keys with LIKE (unknowable, so
+ * treated as keyed). Any identity column is NOT NULL.
+ */
+function createTableHasUsableKey(elements: unknown[]): boolean {
+  const columns = elements as Array<ElementColumn & ElementConstraint>;
+  const notNullColumns = new Set<string>();
+
+  for (const element of columns) {
+    if (element.TableLikeClause !== undefined) return true;
+    const def = element.ColumnDef;
+    if (!def?.colname) continue;
+    for (const constraint of def.constraints ?? []) {
+      const type = constraint.Constraint?.contype;
+      if (type === 'CONSTR_PRIMARY') return true;
+      if (type === 'CONSTR_NOTNULL' || type === 'CONSTR_IDENTITY') notNullColumns.add(def.colname);
+    }
+  }
+
+  for (const element of columns) {
+    const def = element.ColumnDef;
+    if (def?.colname) {
+      // Column-level UNIQUE on a column that is also NOT NULL.
+      const unique = (def.constraints ?? []).some((c) => c.Constraint?.contype === 'CONSTR_UNIQUE');
+      if (unique && notNullColumns.has(def.colname)) return true;
+      continue;
+    }
+    const constraint = element.Constraint;
+    if (!constraint) continue;
+    if (constraint.contype === 'CONSTR_PRIMARY') return true;
+    if (constraint.contype === 'CONSTR_UNIQUE') {
+      const keys = (constraint.keys ?? []).map((k) => k.String?.sval);
+      if (keys.length > 0 && keys.every((k) => typeof k === 'string' && notNullColumns.has(k))) return true;
+    }
+  }
+  return false;
 }
 
 export function checkProdFootguns(stmt: ParsedStatement): CheckResult[] {
@@ -75,10 +125,36 @@ export function checkProdFootguns(stmt: ParsedStatement): CheckResult[] {
       for (const c of cmds) {
         const sub = c.AlterTableCmd?.subtype;
 
-        // REPLICA IDENTITY: only FULL is the bomb. DEFAULT/NOTHING/USING INDEX are fine.
+        // REPLICA IDENTITY: FULL amplifies WAL and NOTHING breaks published UPDATE/DELETE.
+        // DEFAULT and USING INDEX are fine.
         if (sub === 'AT_ReplicaIdentity') {
           const def = c.AlterTableCmd?.def as { ReplicaIdentityStmt?: { identity_type?: string } } | undefined;
           // identity_type values: 'd' (default), 'n' (nothing), 'f' (full), 'i' (index)
+          // NOTHING: CheckCmdReplicaIdentity (execReplication.c) raises "cannot update/delete from
+          // table ... because it does not have a replica identity and publishes updates/deletes"
+          // when a publication covers the table. AT_ReplicaIdentity is AccessExclusiveLock in
+          // AlterTableGetLockLevel (tablecmds.c, REL_17_STABLE and REL_18_STABLE).
+          if (def?.ReplicaIdentityStmt?.identity_type === 'n') {
+            results.push({
+              statement: stmt.sql,
+              statementPreview: makePreview(stmt.sql),
+              tableName,
+              lockMode: LockMode.ACCESS_EXCLUSIVE,
+              blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+              risk: RiskLevel.MEDIUM,
+              message: `ALTER TABLE "${tableName}" REPLICA IDENTITY NOTHING: if this table is in a publication that publishes updates or deletes, every UPDATE and DELETE on it fails, and CDC consumers (Debezium, pglogical) receive no row key. Brief ACCESS EXCLUSIVE.`,
+              ruleId: 'replica-identity-nothing',
+              safeRewrite: {
+                description: 'Give the table a real replica identity: its primary key (the default) or a unique non-null index.',
+                steps: [
+                  `-- Prefer the primary key (the default if one exists)`,
+                  `ALTER TABLE ${tableName} REPLICA IDENTITY DEFAULT;`,
+                  `-- Or a specific unique non-null index`,
+                  `ALTER TABLE ${tableName} REPLICA IDENTITY USING INDEX <unique_non_null_index>;`,
+                ],
+              },
+            });
+          }
           if (def?.ReplicaIdentityStmt?.identity_type === 'f') {
             results.push({
               statement: stmt.sql,
@@ -192,6 +268,46 @@ export function checkProdFootguns(stmt: ParsedStatement): CheckResult[] {
           });
         }
       }
+      break;
+    }
+
+    // CREATE TABLE with no primary key and no usable unique key: the table has no replica
+    // identity, so a publication that publishes updates or deletes rejects UPDATE/DELETE, CDC
+    // consumers get no row key, and pg_repack needs a PK or unique index. LOW because it is
+    // sometimes intentional. Not reported for temp and unlogged tables (never replicated),
+    // partitions (the key lives on the parent), CREATE TABLE ... (LIKE ...) (the copied keys
+    // are unknown), or when a later statement in the same file adds a key (handled by the
+    // analyzer, which sees the whole file).
+    case 'CreateStmt': {
+      const node = stmt.node as {
+        relation?: TableRef & { relpersistence?: string };
+        tableElts?: unknown[];
+        partbound?: unknown;
+      };
+      if (node.partbound !== undefined) break;
+      const persistence = node.relation?.relpersistence;
+      if (persistence === 't' || persistence === 'u') break;
+      if (createTableHasUsableKey(node.tableElts ?? [])) break;
+      const tableName = tableNameOf(node.relation);
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName,
+        lockMode: LockMode.ACCESS_SHARE,
+        blocks: getBlockedOperations(LockMode.ACCESS_SHARE),
+        risk: RiskLevel.LOW,
+        message: `CREATE TABLE "${tableName}" has no PRIMARY KEY or unique NOT NULL key: logical replication of UPDATE and DELETE, CDC tools and online repack tools need a replica identity.`,
+        ruleId: 'create-table-no-primary-key',
+        appliesToNewTables: true,
+        safeRewrite: {
+          description: 'Add a primary key, or a unique index on NOT NULL columns usable as the replica identity.',
+          steps: [
+            `-- Declare the key when creating the table:`,
+            `--   CREATE TABLE ${tableName} (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, ...);`,
+            `-- Or, if the table is intentionally keyless, add: -- pgfence-ignore: create-table-no-primary-key`,
+          ],
+        },
+      });
       break;
     }
 

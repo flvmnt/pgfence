@@ -1394,7 +1394,7 @@ describe('telemetry end to end through the CLI', () => {
       // Run 1: nothing on this machine yet. stdout must still be pure JSON.
       const first = await execPromise(cliCommand(`analyze --output json "${fixture}"`), { env, cwd });
       const parsedFirst = JSON.parse(first.stdout) as { version: string; results: unknown[] };
-      expect(parsedFirst.version).toBe('1.1');
+      expect(parsedFirst.version).toBe('1.2');
       expect(first.stderr).toBe('');
 
       // The first run is the notice run, so it records nothing. Mark the notice as shown
@@ -1407,7 +1407,7 @@ describe('telemetry end to end through the CLI', () => {
       // Run 2: telemetry fully active. stdout must still be pure JSON.
       const second = await execPromise(cliCommand(`analyze --output json "${fixture}"`), { env, cwd });
       const parsedSecond = JSON.parse(second.stdout) as { version: string };
-      expect(parsedSecond.version).toBe('1.1');
+      expect(parsedSecond.version).toBe('1.2');
       expect(second.stderr).toBe('');
       expect(spoolEvents(root)).toHaveLength(1);
 
@@ -1456,7 +1456,7 @@ describe('telemetry end to end through the CLI', () => {
       // This is the regression that would silently break every CI consumer: one stray
       // byte of notice on stdout and every --output json pipeline fails to parse.
       const parsed = JSON.parse(stdout) as { version: string };
-      expect(parsed.version).toBe('1.1');
+      expect(parsed.version).toBe('1.2');
       expect(stdout).not.toContain('pgfence collects');
 
       expect(stderr).toBe(NOTICE);

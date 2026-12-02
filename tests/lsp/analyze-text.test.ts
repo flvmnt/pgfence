@@ -169,6 +169,29 @@ ALTER TABLE fresh ADD COLUMN name text NOT NULL;`;
     expect(check).toBeDefined();
   });
 
+  it('should not let a newly-created table hide TRUNCATE of an existing table', async () => {
+    const sql = `CREATE TABLE fresh (id bigint);
+TRUNCATE fresh, users;`;
+    const result = await analyzeText({
+      content: sql,
+      filePath: 'migrations/001.sql',
+      config: defaultConfig,
+    });
+    const truncates = result.checks.filter(c => c.ruleId === 'truncate');
+    expect(truncates.map(c => c.tableName)).toEqual(['users']);
+  });
+
+  it('should not let a quoted created table hide checks on the unquoted table', async () => {
+    const sql = `CREATE TABLE "Users" (id bigint);
+ALTER TABLE users ALTER COLUMN name TYPE text;`;
+    const result = await analyzeText({
+      content: sql,
+      filePath: 'migrations/001.sql',
+      config: defaultConfig,
+    });
+    expect(result.checks.find(c => c.ruleId === 'alter-column-type')).toBeDefined();
+  });
+
   it('should respect inline pgfence-ignore directives', async () => {
     const sql = `-- pgfence-ignore: create-index-not-concurrent
 CREATE INDEX idx ON users (email);`;
@@ -246,7 +269,7 @@ CREATE INDEX idx ON b (col);`;
   it('should detect safe SQL with no issues', async () => {
     const sql = `SET lock_timeout = '2s';
 SET statement_timeout = '30s';
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON users (email);`;
+CREATE INDEX CONCURRENTLY idx ON users (email);`;
     const result = await analyzeText({
       content: sql,
       filePath: 'migrations/001.sql',
@@ -443,5 +466,23 @@ CREATE INDEX idx ON users (x);`;
     expect(check).toBeDefined();
     expect(check!.risk).toBe(RiskLevel.CRITICAL);
     expect(check!.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
+  });
+
+  it('does not suppress findings after CREATE TABLE IF NOT EXISTS', async () => {
+    const result = await analyzeText({
+      content: 'CREATE TABLE IF NOT EXISTS big (id bigint, v text);\nCREATE INDEX idx_big_v ON big (v);\n',
+      filePath: 'migrations/001.sql',
+      config: defaultConfig,
+    });
+    expect(result.checks.find((c) => c.ruleId === 'create-index-not-concurrent')).toBeDefined();
+  });
+
+  it('still suppresses findings after a plain CREATE TABLE', async () => {
+    const result = await analyzeText({
+      content: 'CREATE TABLE fresh (id bigint, v text);\nCREATE INDEX idx_fresh_v ON fresh (v);\n',
+      filePath: 'migrations/001.sql',
+      config: defaultConfig,
+    });
+    expect(result.checks.find((c) => c.ruleId === 'create-index-not-concurrent')).toBeUndefined();
   });
 });

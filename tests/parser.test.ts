@@ -60,4 +60,41 @@ describe('parser', () => {
         expect(stmts[0].startOffset).toBe(0);
         expect(stmts[0].endOffset).toBe(sql.length);
     });
+
+  it('does not apply a trailing same-line ignore comment to the next statement', async () => {
+    const stmts = await parseSQL(
+      'CREATE INDEX idx_a ON t (x); -- pgfence-ignore\nDROP TABLE users;\n',
+    );
+    expect(stmts).toHaveLength(2);
+    expect(stmts[1].nodeType).toBe('DropStmt');
+    expect(stmts[1].ignoredRules).toBeUndefined();
+  });
+
+  it('still applies an ignore comment on its own line to the next statement', async () => {
+    const stmts = await parseSQL(
+      'CREATE INDEX idx_a ON t (x); -- unrelated note\n-- pgfence-ignore: drop-table\nDROP TABLE users;\n',
+    );
+    expect(stmts[1].ignoredRules).toEqual(['drop-table']);
+  });
+
+  // libpg-query 18 starts a statement at its first token; pgfence rebuilds the
+  // range from the end of the previous semicolon so leading comments (and the
+  // ignore directives in them) stay attached to the statement they precede.
+  it('keeps leading comments inside the statement range', async () => {
+    const sql = "SET lock_timeout = '2s';\n-- note; with a semicolon\n/* block ; */\n-- pgfence-ignore\nDROP TABLE users;\n";
+    const stmts = await parseSQL(sql);
+    expect(stmts).toHaveLength(2);
+    expect(stmts[0].startOffset).toBe(0);
+    expect(sql.slice(stmts[0].startOffset, stmts[0].endOffset)).toBe("SET lock_timeout = '2s'");
+    expect(sql.slice(stmts[1].startOffset, stmts[1].endOffset).trim()).toBe(
+      '-- note; with a semicolon\n/* block ; */\n-- pgfence-ignore\nDROP TABLE users',
+    );
+    expect(stmts[1].ignoredRules).toEqual(['*']);
+  });
+
+  it('computes statement offsets in characters for multibyte input', async () => {
+    const sql = "COMMENT ON TABLE t IS 'caf\u00e9';\n  SELECT 1;";
+    const stmts = await parseSQL(sql);
+    expect(sql.slice(stmts[1].startOffset, stmts[1].endOffset).trim()).toBe('SELECT 1');
+  });
 });

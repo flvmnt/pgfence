@@ -89,7 +89,8 @@ Safe Rewrites:
      • ALTER TABLE users VALIDATE CONSTRAINT ...;
 
   2. CREATE INDEX → use CONCURRENTLY:
-     • CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_users_email ON users(email);
+     • CREATE INDEX CONCURRENTLY idx_users_email ON users(email);
+     • -- retrying after a failed build: DROP INDEX CONCURRENTLY IF EXISTS idx_users_email; first
 
 === Coverage ===
 Analyzed 2 SQL statements. 0 dynamic statements not analyzable. Coverage: 100%
@@ -130,6 +131,12 @@ Version-sensitive behavior:
 - `REINDEX CONCURRENTLY` available on PG 12+
 - `RENAME COLUMN` is instant on PG 14+
 - `DETACH PARTITION CONCURRENTLY` available on PG 14+
+- `ADD COLUMN ... GENERATED ALWAYS AS (...) VIRTUAL` (PG 18, and the default generated-column kind there) never rewrites the table; `STORED` always does
+- `ADD CONSTRAINT ... NOT NULL ... NOT VALID`, `NOT ENFORCED` constraints and `ALTER CONSTRAINT ... [NOT] ENFORCED` are PG 18 syntax
+
+### SQL parser
+
+pgfence parses SQL with [libpg-query](https://github.com/pganalyze/libpg-query-node) 18, which embeds the PostgreSQL 18 grammar. Migrations written for older servers parse as before. Syntax that is newer than PostgreSQL 18 (for example the PG19 `REPACK` command) is reported as unanalyzable rather than skipped silently, and `--min-pg-version` controls which lock and rewrite behaviors are assumed, not which syntax is accepted.
 
 ## Known Limitations
 
@@ -319,6 +326,69 @@ pgfence analyze --ci --max-risk medium migrations/*.sql
 
 When CI blocks, pgfence prints one line about the hosted required check to stderr. Suppress it with `--no-cloud-hint` or `PGFENCE_CLOUD_HINT=0`.
 
+### Configuration file
+
+pgfence reads `.pgfence.toml` or `.pgfence.json` (TOML wins if both exist). Every key is optional, and unknown keys are ignored so a shared config keeps working across versions.
+
+**Where it looks.** `--config <path>` loads exactly that file (a missing file is an error, never a fallback to defaults). Without it, pgfence walks up from the current directory to the repository root (the directory holding `.git`) and uses the nearest config file. Without a repository root only the current directory is searched, so a stray file in a home or temp directory is never picked up. Only one file is the config file: parents are not merged in, use `extends` for that.
+
+**Precedence, highest first:**
+
+1. Command-line flags (`--max-risk`, `--disable-rules`, ...).
+2. The config file, with its `extends` bases already folded in.
+3. Built-in defaults.
+
+Path-valued keys (`snapshot`, `stats-file`, `baseline`) are relative to the file that declares them. `exclude` patterns are relative to the config file you loaded. `plugins` paths stay relative to the current directory.
+
+**`extends`** builds one config on another, so an organization can keep a shared base and let each repository tighten or relax it:
+
+```toml
+# services/api/.pgfence.toml
+extends = "../../pgfence.base.toml"   # or a list: ["../../a.toml", "../../b.toml"]
+max-risk = "medium"
+```
+
+- Only relative paths are accepted, and each target must resolve inside the repository root (or, with no repository, the config file's directory). Absolute paths, URLs and package names are rejected, and cycles are an error.
+- Merge rules, the same at every level: a scalar set in the child replaces the base's value; an array (`exclude`, `disable-rules`, `enable-rules`, `plugins`) set in the child **replaces** the base's array, it is not concatenated; the `rules` severity table is merged per rule ID with the child winning. With a list, later entries override earlier ones, and the file doing the extending overrides all of them.
+
+**`assume-in-transaction`** (also `--assume-in-transaction`): set this when your migration runner wraps each migration in a transaction (most ORMs do by default). The transaction-aware checks then treat every statement as running inside one: `CREATE INDEX CONCURRENTLY` and other statements that cannot run in a transaction become `concurrent-in-transaction` errors, `NOT VALID` plus `VALIDATE CONSTRAINT` in one file is flagged as `not-valid-validate-same-tx`, and `--fix` will not add `CONCURRENTLY`. A file that declares itself non-transactional (for example TypeORM `transaction = false`) still wins over this setting.
+
+```toml
+assume-in-transaction = true
+```
+
+### Per-rule severity
+
+The `rules` table sets the severity of individual rules by exact ID, or switches a rule off:
+
+```toml
+[rules]   # keep this table last in a TOML file
+create-index-not-concurrent = "off"
+prefer-timestamptz = "low"
+missing-statement-timeout = "high"
+```
+
+```json
+{ "rules": { "create-index-not-concurrent": "off", "prefer-timestamptz": "low" } }
+```
+
+Valid values are `off`, `safe`, `low`, `medium`, `high` and `critical`.
+
+- For a statement rule the level replaces the rule's base risk. Size-aware scoring (`--db-url`, `--stats-file`) still applies on top of the level you set.
+- Policy rules (`missing-lock-timeout`, `wide-lock-window`, ...) only have `error` and `warning`: `safe`, `low` and `medium` make them a warning, `high` and `critical` make them an error. Errors are what fail `--ci`.
+- Unknown rule IDs are an error that lists every valid ID and suggests the closest one. Wildcards and prefixes are rejected, so a rule is only ever lowered or turned off when it is named. Plugin rules are named with their `plugin:` ID.
+- Every active override is echoed in the report ("Rules switched off by config: ...", "Rule severities changed by config: ..."), so a rule that was turned down is visible in the output, not just in the config. CLI flags such as `--disable-rules` do not discard the table.
+
+### Excluding files
+
+`exclude` skips migration files by glob, relative to the config file:
+
+```toml
+exclude = ["migrations/legacy/", "**/generated/**", "seed.sql"]
+```
+
+`*` matches within one path segment, `**` across directories, `?` one character, `[abc]` a class, `{a,b}` alternation. A pattern with no `/` matches at any depth, and a trailing `/` (or naming a directory) excludes everything below it. Patterns are matched in linear time (no pattern can stall a run), and a pattern longer than 512 characters or with braces that expand to more than 64 alternatives is rejected as a config error. Excluded files are listed in the report. If every file you passed is excluded, pgfence says so and exits 0: that is a deliberate, visible outcome, unlike a run that reads files and finds no SQL, which still fails.
+
 ### Suppressing warnings
 
 Add an inline comment immediately before a statement to suppress checks for it:
@@ -342,8 +412,62 @@ The directive applies to the single statement immediately following the comment.
 | `-- pgfence-ignore: <ruleId>` | Suppress one specific rule |
 | `-- pgfence-ignore: <ruleId>, <ruleId>` | Suppress multiple specific rules |
 | `-- pgfence: ignore <ruleId>` | Legacy syntax, still supported |
+| `-- pgfence-ignore-file` | Suppress every rule for the whole file |
+| `-- pgfence-ignore-file: <ruleId>, <ruleId>` | Suppress the named rules for the whole file |
 
 Use `--output json` to see `ruleId` values for any check you want to suppress.
+
+**Reasons and expiry.** Any ignore can end with a reason and an expiry date:
+
+```sql
+-- pgfence-ignore: drop-column -- reason: backfilled already, expires: 2027-01-31
+ALTER TABLE users DROP COLUMN legacy_flag;
+```
+
+- `reason: ...` is free text and is carried into the JSON report next to the suppressed finding. Text after a bare `--` with no key is also taken as the reason.
+- `expires: YYYY-MM-DD` keeps the ignore active through the end of that day (UTC). The next day it **stops suppressing**, the finding is reported again, and the report says which ignore expired. An expiry that is not a real `YYYY-MM-DD` date is treated the same way: the ignore is not applied and the report says why. An ignore the tool cannot understand never becomes a permanent exemption.
+
+**File-level ignore.** `-- pgfence-ignore-file` (also accepted as `// pgfence-ignore-file` or `/* pgfence-ignore-file */`, so it works at the top of an ORM migration's source) covers the whole file, takes the same optional rule list, reason and expiry, and can sit anywhere in the file (put it at the top). It suppresses statement findings and file-level policy findings such as `missing-lock-timeout`. It never hides a statement pgfence could not analyze: that stays UNKNOWN, in the report and in the coverage line.
+
+**Unused and expired ignores are reported.** An ignore that suppressed nothing (a typo in the rule ID, a statement that no longer triggers the rule, an ignore left behind after a fix) is listed as a warning with its line, so ignores do not rot into silent holes. It does not fail the run. An ignore for a rule that is switched off in this run (`disable-rules`, `--enable-rules`, or `off` in the `rules` table) is not reported, because the comment is not wrong.
+
+**Suppressed findings are always counted.** Whatever was suppressed by an inline ignore, a file-level ignore or a baseline, the report says so with a line such as `7 findings suppressed (3 by inline ignore, 1 by pgfence-ignore-file, 3 by baseline pgfence-baseline.json).`, and `--output json` carries the details under `governance` and `results[].suppressed`. The coverage line is unchanged.
+
+### Adopting pgfence on an existing codebase: baselines
+
+A baseline records the findings you already have, so CI only fails on new ones:
+
+```bash
+# 1. Record every current finding (exit 0, no CI gating on this run)
+pgfence analyze --write-baseline pgfence-baseline.json migrations/*.sql
+
+# 2. Commit pgfence-baseline.json, then gate on everything that is not in it
+pgfence analyze --ci --baseline pgfence-baseline.json migrations/*.sql
+```
+
+You can also set `baseline = "pgfence-baseline.json"` in the config file.
+
+- A finding is identified by its rule ID, the file path, the normalized statement text (comments and whitespace removed, case-insensitive outside quotes) and its occurrence number within the file. Inserting lines above a statement, reformatting it or editing comments does not change its identity, so the baseline does not churn. Editing the statement itself, moving it to another file, or adding a second identical copy makes it a new finding.
+- Each baseline entry's `fingerprint` is the same value that `--output json`, SARIF and GitLab report as the finding's `fingerprint`, so an entry can be matched to a report line directly. (The path is hashed relative to the directory the baseline file sits in, which is the directory you run pgfence from in the usual setup.) The baseline file format is versioned: a file written by an older pre-release build is rejected with a message telling you to regenerate it.
+- File paths in the baseline are relative to the baseline file, so it works from any working directory and on any OS. The file has no timestamps and is sorted, so diffs are clean.
+- Findings in the baseline are suppressed and counted. Findings that are not in it are reported as usual.
+- Baseline entries that no longer match anything (the statement was fixed or changed) are listed so you can regenerate the file. Only entries for files analyzed in this run are considered, so a partial run does not call the rest stale.
+- A baseline never covers statements pgfence could not analyze (dynamic SQL, parse failures). Those stay UNKNOWN and keep counting against coverage.
+- Policy violations such as `missing-lock-timeout` are baselined like any other finding.
+
+### Analyzing only changed files
+
+```bash
+pgfence analyze --ci --changed-since origin/main migrations/*.sql
+```
+
+From the files you pass, `--changed-since <ref>` keeps only those that differ from the merge base of `<ref>` and `HEAD`: committed branch changes, staged and unstaged edits, and untracked files that are not ignored (deleted files are skipped). Using the merge base means commits that landed on the base branch after you branched are not counted as your changes. The report says how many files were analyzed out of how many were considered, and if none changed pgfence says so and exits 0.
+
+A file is skipped only when git can vouch for it: it must exist, be tracked, and be identical to the merge base. Gitignored files, files outside the repository and paths that do not exist are always analyzed (a missing path then fails exactly as it does without the flag).
+
+`--write-baseline` cannot be combined with `--changed-since` (exit 2): the baseline would cover only the changed files, so write it from a full run.
+
+It fails loudly instead of analyzing nothing: if git is missing, the directory is not a repository, or the ref does not resolve, pgfence exits 2 with the reason. In CI, check out full history (for example `actions/checkout` with `fetch-depth: 0`), because a shallow clone cannot be diffed against a base branch.
 
 ## What It Catches
 
@@ -356,15 +480,28 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 1 | `ADD COLUMN ... NOT NULL` (no DEFAULT) | ACCESS EXCLUSIVE | HIGH | Add nullable, backfill, SET NOT NULL |
 | 2 | `ADD COLUMN ... DEFAULT <volatile>` | ACCESS EXCLUSIVE | HIGH | Add without default, backfill in batches |
 | 3 | `ADD COLUMN ... DEFAULT <constant or stable expression>` | ACCESS EXCLUSIVE (instant) | LOW | Safe on PG11+ (metadata-only) |
-| 4 | `ADD COLUMN ... GENERATED STORED` | ACCESS EXCLUSIVE | HIGH | Add regular column + trigger + backfill |
+| 4 | `ADD COLUMN ... GENERATED STORED` | ACCESS EXCLUSIVE | HIGH | Add regular column + trigger + backfill (on PG18+, a `VIRTUAL` column needs no rewrite) |
+| | `ADD COLUMN ... GENERATED ... VIRTUAL` (PG18, also the default kind) | ACCESS EXCLUSIVE (instant) | none | Metadata-only, no table rewrite |
 | 5 | `CREATE INDEX` (non-concurrent) | SHARE | MEDIUM | `CREATE INDEX CONCURRENTLY` |
+| | `CREATE INDEX CONCURRENTLY IF NOT EXISTS` | SHARE UPDATE EXCLUSIVE | MEDIUM | `DROP INDEX CONCURRENTLY IF EXISTS` first: a failed build leaves an INVALID index and `IF NOT EXISTS` silently skips it |
+| | `CREATE INDEX` on a known partitioned table (non-`ONLY`, or `CONCURRENTLY`; `ON ONLY` on a table of unknown partitioning is reported as `create-index-not-concurrent`) | SHARE on the parent and every partition | HIGH | `CREATE INDEX ... ON ONLY parent`, `CONCURRENTLY` per partition, then `ALTER INDEX ... ATTACH PARTITION` |
 | 6 | `DROP INDEX` (non-concurrent) | ACCESS EXCLUSIVE | MEDIUM | `DROP INDEX CONCURRENTLY` |
 | 7 | `ALTER COLUMN TYPE` (text/varchar widening, schema verified) | ACCESS EXCLUSIVE | LOW | Metadata-only, no table rewrite |
+| | `ALTER COLUMN TYPE numeric(P2,S)` from `numeric(P,S)`, P2 >= P (schema verified) | ACCESS EXCLUSIVE | LOW | Metadata-only; a scale change or a precision decrease is HIGH (rewrite) |
+| | `ALTER COLUMN TYPE text/varchar` from `character(n)` | ACCESS EXCLUSIVE | HIGH | The bpchar cast strips padding, so the table is rewritten: expand/contract |
 | | `ALTER COLUMN TYPE varchar(N)` (schema unknown) | ACCESS EXCLUSIVE | HIGH | Provide a schema snapshot to prove widening |
 | | `ALTER COLUMN TYPE` (cross-family) | ACCESS EXCLUSIVE | HIGH | Expand/contract pattern |
+| | `ALTER COLUMN TYPE ... USING <expr>` (anything but the bare column) | ACCESS EXCLUSIVE | HIGH | USING changes the contents, so the table is always rewritten: expand/contract |
 | 8 | `ALTER COLUMN SET NOT NULL` | ACCESS EXCLUSIVE | MEDIUM | CHECK constraint NOT VALID + validate |
+| | `ALTER COLUMN SET NOT NULL` after a validated `CHECK (col IS NOT NULL)` earlier in the run (PG12+) | ACCESS EXCLUSIVE (brief) | LOW | Scan is skipped: this is the recommended recipe's last step |
 | 9 | `ADD CONSTRAINT ... FOREIGN KEY` | SHARE ROW EXCLUSIVE | HIGH | NOT VALID + VALIDATE CONSTRAINT |
 | 10 | `ADD CONSTRAINT ... CHECK` | ACCESS EXCLUSIVE | MEDIUM | NOT VALID + VALIDATE CONSTRAINT |
+| | `ADD COLUMN ... CHECK (...)` (inline CHECK on a new column) | ACCESS EXCLUSIVE | MEDIUM | Add the column, then `ADD CONSTRAINT ... CHECK ... NOT VALID` + `VALIDATE CONSTRAINT` |
+| | `ADD CONSTRAINT ... CHECK / FOREIGN KEY ... NOT ENFORCED` (PG18) | ACCESS EXCLUSIVE (brief) / SHARE ROW EXCLUSIVE | LOW | No scan; rows are not checked until enforced |
+| | `ADD CONSTRAINT ... NOT NULL col` (PG18) | ACCESS EXCLUSIVE | MEDIUM | `NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
+| | `ADD CONSTRAINT ... NOT NULL col NOT VALID` (PG18) | ACCESS EXCLUSIVE (brief) | LOW | Validate later with `VALIDATE CONSTRAINT` |
+| | `ALTER CONSTRAINT ... ENFORCED` (PG18) | ACCESS EXCLUSIVE (+ SHARE ROW EXCLUSIVE on the referenced table), scans every row | HIGH | Drop and re-add as `NOT VALID`, then `VALIDATE CONSTRAINT` |
+| | `ALTER CONSTRAINT ... NOT ENFORCED / [NOT] DEFERRABLE / [NO] INHERIT` | ACCESS EXCLUSIVE (brief) | LOW | Metadata-only; use `lock_timeout` |
 | 11 | `ADD CONSTRAINT ... UNIQUE` | ACCESS EXCLUSIVE | HIGH | CONCURRENTLY unique index + USING INDEX |
 | | `ADD CONSTRAINT ... UNIQUE USING INDEX` | ACCESS EXCLUSIVE | LOW | Brief metadata operation, attaches pre-built index |
 | 12 | `ADD CONSTRAINT ... EXCLUDE` | ACCESS EXCLUSIVE | HIGH | No concurrent alternative; use lock_timeout |
@@ -376,8 +513,9 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 17 | `RENAME COLUMN` | ACCESS EXCLUSIVE | LOW | Instant on PG14+ |
 | 18 | `RENAME TABLE` | ACCESS EXCLUSIVE | HIGH | Rename + create view for backwards compat |
 | 19 | `VACUUM FULL` | ACCESS EXCLUSIVE | HIGH | Use pg_repack |
-| 20 | `ALTER TYPE ... ADD VALUE` (PG < 12) | ACCESS EXCLUSIVE | MEDIUM | Upgrade to PG12+ for instant enum adds |
+| 20 | `ALTER TYPE ... ADD VALUE` (PG < 12) | EXCLUSIVE (type object only) | MEDIUM | Cannot run inside a transaction block on PG < 12: run it in its own non-transactional migration |
 | | `ALTER TYPE ... ADD VALUE` (PG12+) | EXCLUSIVE (instant) | LOW | Safe; cannot run inside transaction |
+| | `ALTER TYPE ... RENAME VALUE` | EXCLUSIVE on the type object (metadata-only) | MEDIUM | Ship code that accepts both labels, rename, then drop the old label from code |
 | 21 | `ATTACH PARTITION` (PG < 12) | ACCESS EXCLUSIVE | HIGH | Create matching CHECK constraint first |
 | | `ATTACH PARTITION` (PG12+) | SHARE UPDATE EXCLUSIVE on parent, ACCESS EXCLUSIVE on partition | HIGH | CHECK constraint helps skip validation scan |
 | 22 | `DETACH PARTITION` (non-concurrent) | ACCESS EXCLUSIVE | HIGH | `DETACH PARTITION CONCURRENTLY` (PG14+) |
@@ -388,7 +526,7 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 24c | `REINDEX SCHEMA/DATABASE` (non-concurrent) | ACCESS EXCLUSIVE | CRITICAL | `REINDEX CONCURRENTLY` (PG12+) |
 | 25 | `CREATE TRIGGER` | SHARE ROW EXCLUSIVE | MEDIUM | Use `lock_timeout` to bound lock wait |
 | 26 | `DROP TRIGGER` | ACCESS EXCLUSIVE | MEDIUM | Use `lock_timeout` to bound lock wait |
-| 27 | `ENABLE/DISABLE TRIGGER` | SHARE ROW EXCLUSIVE | LOW | Blocks concurrent DDL only |
+| 27 | `ENABLE/DISABLE TRIGGER` (including `ENABLE REPLICA TRIGGER` and `ENABLE ALWAYS TRIGGER`) | SHARE ROW EXCLUSIVE | LOW | Blocks writes and concurrent DDL on the table |
 | 28 | `SET LOGGED/UNLOGGED` | ACCESS EXCLUSIVE | HIGH | Full table rewrite; no non-blocking alternative |
 
 ### Data Type Best Practices
@@ -411,9 +549,9 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 37 | `ALTER DOMAIN ADD CONSTRAINT` | SHARE | HIGH | Validates against all tables using domain |
 | 38 | `CREATE DOMAIN` with constraint | ACCESS SHARE | LOW | Use table-level CHECK constraints instead |
 
-### Production footguns no other linter catches today
+### Production footguns
 
-These ship in v0.6 and are not flagged by Eugene, Squawk, pgrubic, or strong_migrations:
+These ship in v0.6. Some overlap with other linters: `CLUSTER` is also flagged by pgrubic (US025) and Squawk (`prefer-repack`), `CREATE TYPE ... AS ENUM` by Eugene (W13) and pgrubic (GN006), and table inheritance by pgrubic (GN001). To our knowledge the RLS, `CREATE POLICY` and `REPLICA IDENTITY FULL` checks are not on by default in Eugene, Squawk (its `ban-*` equivalents are opt-in), pgrubic or strong_migrations. Check each tool's current rule list before relying on this.
 
 | # | Pattern | Lock Mode | Risk | Safe Alternative |
 |---|---------|-----------|------|------------------|
@@ -425,6 +563,40 @@ These ship in v0.6 and are not flagged by Eugene, Squawk, pgrubic, or strong_mig
 | 48 | `CREATE POLICY` | ACCESS EXCLUSIVE (brief) | MEDIUM | Inert until RLS is enabled; verify ordering with `ALTER TABLE ENABLE ROW LEVEL SECURITY` |
 | 49 | `CREATE TYPE ... AS ENUM` | n/a | LOW | Postgres has no `ALTER TYPE ... DROP VALUE`; prefer lookup table or CHECK constraint for evolving sets |
 
+### Generated columns, defaults, identity, drops, renames and replication
+
+| # | Pattern | Lock Mode | Risk | Safe Alternative |
+|---|---------|-----------|------|------------------|
+| 60 | `ALTER COLUMN ... SET EXPRESSION AS (...)` (PG17+, `alter-column-set-expression`) | ACCESS EXCLUSIVE | HIGH | Rewrites the table for a STORED generated column; add a new column, backfill, swap (a PG18 VIRTUAL column does not rewrite) |
+| 61 | `ALTER COLUMN ... DROP EXPRESSION` (`alter-column-drop-expression`) | ACCESS EXCLUSIVE (brief) | LOW | No rewrite; set `lock_timeout`, make writers supply the value first |
+| 62 | `ALTER COLUMN ... SET DEFAULT` / `DROP DEFAULT` (`alter-column-default`) | ACCESS EXCLUSIVE (brief) | LOW (MEDIUM for DROP DEFAULT on a NOT NULL column proven by `--snapshot`) | Catalog-only; set `lock_timeout`, deploy writers first |
+| 63 | `ALTER COLUMN ... ADD GENERATED` / `SET GENERATED` / `DROP IDENTITY` (`alter-column-identity`) | ACCESS EXCLUSIVE (brief) | LOW (MEDIUM for DROP IDENTITY) | No rewrite (column must already be NOT NULL); the new sequence starts at 1, so align it with existing data |
+| 64 | `DROP ... CASCADE` on views, types, domains, extensions, functions, indexes and more (`drop-cascade`) | ACCESS EXCLUSIVE on every dependent | HIGH | Never CASCADE in a migration; drop dependents explicitly, then the object. `DROP INDEX CONCURRENTLY ... CASCADE` is rejected by PostgreSQL and reported as a failing statement |
+| 65 | `DROP VIEW` / `MATERIALIZED VIEW` / `SEQUENCE` / `TYPE` / `DOMAIN` / `EXTENSION` / `FUNCTION` (`drop-object`) | ACCESS EXCLUSIVE on the object | MEDIUM | Remove all uses first, drop in a later release; objects created earlier in the same file are not reported |
+| 66 | `ALTER ... SET SCHEMA` (`set-schema`) | ACCESS EXCLUSIVE | HIGH | Expand and contract: keep the old path working until callers have moved |
+| 67 | `ALTER INDEX` / `VIEW` / `SEQUENCE` / `TYPE` / `FUNCTION` / `TRIGGER` / `POLICY ... RENAME`, `RENAME CONSTRAINT` (`rename-object`) | ACCESS EXCLUSIVE (SHARE UPDATE EXCLUSIVE for `ALTER INDEX` on PG12+, ACCESS EXCLUSIVE on the index before PG12) | MEDIUM | Compatibility hazard: introduce the new name, migrate callers, retire the old name |
+| 68 | `REPLICA IDENTITY NOTHING` (`replica-identity-nothing`) | ACCESS EXCLUSIVE (brief) | MEDIUM | Use the primary key (`DEFAULT`) or `USING INDEX` on a unique NOT NULL index |
+| 69 | `CREATE TABLE` without a primary key or unique NOT NULL key (`create-table-no-primary-key`) | none | LOW | Declare a key; not reported for temp, unlogged, partition and `LIKE` tables or when the same file adds a key later |
+
+### Session, server, storage and statement-shape checks
+
+Added in 0.9. Several of these are not table-lock hazards (server settings, durability, naming, security); they report the least restrictive lock mode and block nothing, and say so in the message.
+
+| Rule | Pattern | Lock Mode | Risk | Safe Alternative |
+|------|---------|-----------|------|------------------|
+| `lock-table` | `LOCK TABLE t [IN mode MODE] [NOWAIT]` | Mode from the statement (ACCESS EXCLUSIVE when none is given) | HIGH for ACCESS EXCLUSIVE, EXCLUSIVE, SHARE ROW EXCLUSIVE; MEDIUM for SHARE or any mode with NOWAIT; LOW for weaker modes | Remove it (DDL takes the lock it needs), or the weakest self-conflicting mode with `lock_timeout` and `NOWAIT` |
+| `alter-system` | `ALTER SYSTEM SET / RESET` | none (cluster-wide setting) | HIGH | Set parameters in infrastructure config or with `SET LOCAL` |
+| `alter-database-role-set` | `ALTER DATABASE / ROLE / USER ... SET / RESET` | none (new-session defaults) | MEDIUM | Per-session `SET LOCAL`, or manage defaults in provisioning |
+| `create-unlogged-table` | `CREATE UNLOGGED TABLE`, `CREATE UNLOGGED MATERIALIZED VIEW`, `SELECT ... INTO UNLOGGED` | none | MEDIUM | Use a logged table unless the data is disposable |
+| `set-tablespace-all` | `ALTER TABLE / INDEX / MATERIALIZED VIEW ALL IN TABLESPACE ... SET TABLESPACE` | ACCESS EXCLUSIVE on every matching relation at once | CRITICAL | Move relations one at a time, or `pg_repack --tablespace` |
+| `drop-tablespace` | `DROP TABLESPACE` | none on tables | MEDIUM | Separate ops procedure |
+| `autovacuum-disabled` | `SET (autovacuum_enabled = false)`, `toast.autovacuum_enabled`, `CREATE TABLE ... WITH (autovacuum_enabled = false)` | SHARE UPDATE EXCLUSIVE (ALTER) | MEDIUM | Tune scale factors and thresholds instead of disabling |
+| `security-definer-search-path` | `CREATE FUNCTION / PROCEDURE ... SECURITY DEFINER` without `SET search_path` (MEDIUM), or a `search_path` that does not end in `pg_temp`, including an empty one (LOW) | none | MEDIUM / LOW | `SET search_path = pg_catalog, public, pg_temp`, schema-qualify, revoke `PUBLIC` execute |
+| `identifier-too-long` | Identifiers longer than 63 bytes (UTF-8 bytes, not characters), which PostgreSQL silently truncates | none | LOW | Shorten the name |
+| `merge-alter-table` | Repeated ALTER TABLE on one table: consecutive `ALTER TABLE` statements that each scan or rewrite (`SET NOT NULL`, type change, validated `CHECK`, rewriting `ADD COLUMN`, `SET LOGGED`) | ACCESS EXCLUSIVE | LOW | One `ALTER TABLE t action1, action2;` |
+
+`MERGE ... WHEN MATCHED THEN DELETE` with an always-true `ON` condition and no `AND` condition is reported as `delete-without-where`, and the matching unconditional `UPDATE` as `update-in-migration`, the same as `DELETE` and `UPDATE` without `WHERE`. A `MERGE` that joins on real columns is not flagged.
+
 ### Transaction & Policy Checks
 
 | # | Pattern | Severity |
@@ -433,6 +605,8 @@ These ship in v0.6 and are not flagged by Eugene, Squawk, pgrubic, or strong_mig
 | 40 | Multiple ACCESS EXCLUSIVE statements compounding | warning |
 | 41 | `CREATE INDEX CONCURRENTLY` inside transaction | error |
 | 42 | Bulk `UPDATE` without `WHERE` in migration | warning |
+| | `non-transactional-in-transaction`: `VACUUM`, `ALTER SYSTEM`, `CREATE/DROP DATABASE`, `CREATE/DROP TABLESPACE`, `ALTER DATABASE ... SET TABLESPACE`, `CLUSTER` without a table, `REINDEX SCHEMA/DATABASE/SYSTEM` inside a transaction | error |
+| | `lock-held-across-long-operation`: lock held across long operation: ACCESS EXCLUSIVE / SHARE ROW EXCLUSIVE lock followed by a backfill, index build or VALIDATE in the same transaction | HIGH |
 
 ## Policy Checks
 
@@ -443,8 +617,10 @@ Beyond DDL analysis, pgfence enforces operational best practices:
 - **Missing `SET application_name`**: enables `pg_stat_activity` visibility
 - **Missing `SET idle_in_transaction_session_timeout`**: prevents orphaned locks
 - **`CREATE INDEX CONCURRENTLY` inside transaction**: will fail at runtime
+- **Other non-transactional statements inside a transaction** (`VACUUM`, `ALTER SYSTEM`, `CREATE/DROP DATABASE`, `CREATE/DROP TABLESPACE`, `CLUSTER` without a table, `REINDEX SCHEMA/DATABASE/SYSTEM`): will fail at runtime (`non-transactional-in-transaction`)
 - **NOT VALID + VALIDATE in same transaction**: defeats the purpose of NOT VALID
 - **Multiple ACCESS EXCLUSIVE statements**: compounding lock duration
+- **Lock held across long operation** (`lock-held-across-long-operation`): a table lock, even from a metadata-only `ADD COLUMN`, stays held until the transaction ends, so a following backfill, `CREATE INDEX` or `VALIDATE CONSTRAINT` in the same transaction blocks the table for its whole duration. Applies to explicit `BEGIN`/`COMMIT` and to runners that wrap each migration in one transaction (TypeORM, Knex, Drizzle, Kysely, goose, dbmate, sql-migrate, and Prisma before 7.4; the Prisma version is read from the nearest `package.json` or set with `--prisma-version` / `prisma-version` in config, and an unknown version is not assumed transactional)
 - **Bulk `UPDATE` without `WHERE`**: should run out-of-band in batches
 - **Inline ignore**: `-- pgfence: ignore <ruleId>` to suppress specific checks
 - **Visibility logic**: skips warnings for tables created in the same migration
@@ -523,11 +699,15 @@ Upload pgfence findings to GitHub Code Scanning for inline PR annotations:
     sarif_file: pgfence.sarif
 ```
 
+The SARIF run carries the coverage summary in `runs[0].properties.coverageSummary`, and, when anything was suppressed, baselined, excluded, skipped by `--changed-since` or overridden by the `rules` severity table, the same summary that `--output json` reports under `governance` in `runs[0].properties.governance`. The key is absent when none of those features is in use.
+
 ### GitLab Code Quality
 
 Upload pgfence findings to GitLab's Code Quality widget:
 
 The GitLab reporter emits finding entries, extraction warnings, and a coverage summary entry so unanalyzable SQL still stays visible in CI.
+
+The GitLab Code Quality format is a bare array with no run-level field, so the governance notes (suppressions, baselines, excludes, severity overrides) are written to stderr, not into the artifact. Capture stderr in the job log, or use `--output json` or `--output sarif` when the artifact itself must record them.
 
 ```yaml
 # .gitlab-ci.yml
@@ -538,6 +718,16 @@ pgfence:
     reports:
       codequality: gl-code-quality-report.json
 ```
+
+### Locations, fingerprints, and rule links in machine output
+
+JSON, SARIF, and GitLab output share the same finding identity:
+
+- **Location**: each statement finding carries the 1-based line and column of the statement in the original migration file. For TypeORM, Knex, Kysely, and Sequelize migrations that is the position inside the query string (exact for plain string and template literals, otherwise the query call). JSON exposes it as `location`, SARIF as `region`, GitLab as `lines.begin` and `lines.end`.
+- **Fingerprint**: a SHA-256 hash of the rule id, the file path, the normalized statement text (comments and whitespace removed, keywords and unquoted identifiers lower-cased), and an occurrence index. It does not include the line number, so adding lines above a finding does not turn it into a "new" finding. JSON `fingerprint`, SARIF `partialFingerprints["pgfence/v1"]`, and GitLab `fingerprint` carry the same value, and so do baseline entries.
+- **Rule links**: JSON findings carry `docsUrl`, and SARIF rules carry `helpUri`, a title, a full description, a default level, and tags.
+
+The JSON `version` field is `1.2`. Changes since `1.1` are additive: `fingerprint`, `docsUrl`, `location`, and, on policy violations, `statement`; the top-level `governance` object (present only when something was suppressed, excluded, skipped by `--changed-since` or overridden by the `rules` table; `trace` adds `notApplied` for config keys it does not apply); and `results[].suppressed`, the findings hidden by an inline ignore, a file-level ignore or a baseline.
 
 ## Trace Mode (Verified Analysis)
 
@@ -565,6 +755,8 @@ Each statement gets a verification status:
 - **Mismatch**: static prediction was wrong (trace result takes precedence)
 - **Trace-only**: trace found something static analysis missed (e.g., table rewrite)
 - **Static-only**: policy/best-practice check that trace cannot verify
+
+Trace prints the same suppressed-and-skipped notes as `analyze` (severity overrides from the `rules` table, inline ignores, `assume-in-transaction`), on stdout for `cli` and `github`, as a `governance` key for `json`, and on stderr for `sarif` and `gitlab`. Trace does not apply the config `exclude` list or the `baseline` file: it traces every file you pass and reports every finding, and if either is set in the config the notes say so.
 
 Requires Docker. Use `pgfence analyze` for static-only analysis without Docker.
 

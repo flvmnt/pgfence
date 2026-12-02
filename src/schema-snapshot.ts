@@ -37,6 +37,12 @@ export interface TableSnapshot {
   columns: ColumnSnapshot[];
   constraints: ConstraintSnapshot[];
   indexes: IndexSnapshot[];
+  /**
+   * True when the table is a partitioned parent (pg_class.relkind = 'p'), false
+   * for an ordinary table. Absent in snapshots taken before this field existed,
+   * which rules must read as "unknown", never as "not partitioned".
+   */
+  isPartitioned?: boolean;
 }
 
 export interface DomainSnapshot {
@@ -226,6 +232,19 @@ export async function fetchSchemaSnapshot(dbUrl: string): Promise<SchemaSnapshot
       ORDER BY n.nspname, t.typname
     `);
 
+    // Partitioned parents (relkind 'p'). information_schema.columns lists them
+    // alongside ordinary tables, so they need their own flag.
+    const partitionedResult = await pool.query(`
+      SELECT n.nspname AS schema_name, c.relname AS table_name
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind = 'p'
+        AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+    `);
+    const partitionedKeys = new Set<string>(
+      partitionedResult.rows.map((row) => `${row.schema_name}.${row.table_name}`),
+    );
+
     // Build table map
     const tableMap = new Map<string, TableSnapshot>();
 
@@ -238,6 +257,7 @@ export async function fetchSchemaSnapshot(dbUrl: string): Promise<SchemaSnapshot
           columns: [],
           constraints: [],
           indexes: [],
+          isPartitioned: partitionedKeys.has(key),
         });
       }
       tableMap.get(key)!.columns.push({

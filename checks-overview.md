@@ -6,15 +6,19 @@ This tracked reference keeps the shipped open-source rule families easy to audit
 
 ### ADD COLUMN checks
 
-`ADD COLUMN checks` cover the common footguns around `NOT NULL`, generated columns, volatile defaults, and metadata-only cases that are safe on modern PostgreSQL versions.
+`ADD COLUMN checks` cover the common footguns around `NOT NULL`, generated columns (`STORED` rewrites the table, PostgreSQL 18 `VIRTUAL` does not), volatile defaults, and metadata-only cases that are safe on modern PostgreSQL versions.
 
 ### ADD CONSTRAINT checks
 
-`ADD CONSTRAINT checks` cover foreign keys, unique constraints, check constraints, exclusion constraints, primary key rewrites, `NOT VALID`, and `VALIDATE CONSTRAINT` rollouts.
+`ADD CONSTRAINT checks` cover foreign keys, unique constraints, check constraints, exclusion constraints, primary key rewrites, `NOT VALID`, PostgreSQL 18 `NOT NULL ... NOT VALID` and `NOT ENFORCED` constraints, and `VALIDATE CONSTRAINT` rollouts.
+
+### ALTER CONSTRAINT checks
+
+`ALTER CONSTRAINT checks` cover PostgreSQL 18 `ALTER CONSTRAINT ... ENFORCED` (ACCESS EXCLUSIVE plus a full validation scan), `NOT ENFORCED`, deferrability changes, and not-null `INHERIT` changes.
 
 ### ALTER COLUMN checks
 
-`ALTER COLUMN checks` cover type changes, `SET NOT NULL`, `DROP NOT NULL`, `SET DEFAULT`, and cases where schema snapshots can turn a heuristic warning into a more definitive result.
+`ALTER COLUMN checks` cover type changes, `SET NOT NULL`, `DROP NOT NULL`, `SET DEFAULT` and `DROP DEFAULT`, `SET EXPRESSION` and `DROP EXPRESSION` on generated columns, identity changes, and cases where schema snapshots can turn a heuristic warning into a more definitive result.
 
 ### ALTER TYPE ... ADD VALUE (enum)
 
@@ -30,7 +34,7 @@ This tracked reference keeps the shipped open-source rule families easy to audit
 
 ### Destructive operation checks
 
-`Destructive operation checks` cover `DROP TABLE`, `DROP SCHEMA`, `DROP COLUMN`, `TRUNCATE`, dangerous `DELETE`, and similar operations where the migration is intentionally destructive or easy to misuse.
+`Destructive operation checks` cover `DROP TABLE`, `DROP SCHEMA`, `DROP COLUMN`, `TRUNCATE`, dangerous `DELETE`, `DROP ... CASCADE`, drops of views, sequences, types, domains, extensions and functions, and similar operations where the migration is intentionally destructive or easy to misuse.
 
 ### Partition operations (ATTACH/DETACH)
 
@@ -50,11 +54,35 @@ This tracked reference keeps the shipped open-source rule families easy to audit
 
 ### RENAME checks
 
-`RENAME checks` cover column, table, and schema rename operations, including version-sensitive guidance where a rename is instant but still disruptive at the application layer.
+`RENAME checks` cover column, table, and schema rename operations, including version-sensitive guidance where a rename is instant but still disruptive at the application layer. Renames of indexes, views, sequences, types, functions, triggers, policies and constraints, and `SET SCHEMA` moves, are reported as compatibility hazards.
 
 ### Trigger operations
 
 `Trigger operations` cover trigger creation, replacement, enable or disable flows, and the lock implications around modifying trigger state on a live table.
+
+### Session and server level statements
+
+`Session and server level statements` cover explicit `LOCK TABLE`, `ALTER SYSTEM`, `ALTER DATABASE` and `ALTER ROLE` setting changes, `ALTER ... ALL IN TABLESPACE`, `DROP TABLESPACE`, and the list of statements PostgreSQL refuses to run inside a transaction block.
+
+### Table durability and storage settings
+
+`Table durability and storage settings` cover `CREATE UNLOGGED TABLE` and disabling autovacuum with `autovacuum_enabled = false`.
+
+### SECURITY DEFINER search_path
+
+`SECURITY DEFINER search_path` covers functions and procedures that run with owner privileges without a pinned `search_path`.
+
+### Identifiers longer than 63 bytes
+
+`Identifiers longer than 63 bytes` covers names that PostgreSQL silently truncates, measured in UTF-8 bytes.
+
+### MERGE statements
+
+`MERGE statements` cover `MERGE ... WHEN MATCHED THEN DELETE` with an always-true `ON` condition, treated like `DELETE` without `WHERE`.
+
+### Repeated ALTER TABLE on one table
+
+`Repeated ALTER TABLE on one table` covers consecutive `ALTER TABLE` statements whose table scans or rewrites PostgreSQL would share if they were one statement.
 
 ## Policy Checks
 

@@ -77,6 +77,9 @@ export async function extractKyselySQLFromSource(
   // no call exists would contradict that warning and inflate the unanalyzable count the
   // coverage line is computed from.
   let foundQuery = false;
+  const params = upFn.params as TSNode[] | undefined;
+  const dbParam = params?.[0];
+  const dbName = dbParam?.type === 'Identifier' ? (dbParam.name as string) : 'db';
 
   walkNodeWithContext(upFn, {
     enter(node: TSNode) {
@@ -115,6 +118,21 @@ export async function extractKyselySQLFromSource(
             unanalyzable: true,
           });
         }
+        return;
+      }
+
+      const dataMethod = getQueryBuilderDataMethod(node, dbName);
+      if (dataMethod !== null) {
+        // db.deleteFrom('users').execute(): DML pgfence cannot see.
+        foundQuery = true;
+        const loc = node.loc?.start ?? { line: 0, column: 0 };
+        warnings.push({
+          filePath,
+          line: loc.line,
+          column: loc.column,
+          message: `Kysely query builder call detected (${dbName}.${dataMethod}): pgfence can only analyze sql\`\` templates and schema builder calls`,
+          unanalyzable: true,
+        });
         return;
       }
 
@@ -259,6 +277,22 @@ function findUpFunction(ast: TSNode): TSNode | null {
 }
 
 /** `sql\`...\`.execute(db)`: callee is a MemberExpression whose object is a `sql` tagged template. */
+// Kysely instance methods that write data or run arbitrary queries.
+const KYSELY_DATA_METHODS = new Set([
+  'deleteFrom', 'updateTable', 'insertInto', 'replaceInto', 'mergeInto',
+  'executeQuery',
+]);
+
+function getQueryBuilderDataMethod(node: TSNode, dbName: string): string | null {
+  const callee = node.callee as TSNode;
+  if (callee?.type !== 'MemberExpression') return null;
+  const obj = callee.object as TSNode;
+  const prop = callee.property as TSNode;
+  if (obj?.type !== 'Identifier' || (obj.name as string) !== dbName) return null;
+  if (prop?.type !== 'Identifier' || !KYSELY_DATA_METHODS.has(prop.name as string)) return null;
+  return prop.name as string;
+}
+
 function isSqlExecuteCall(node: TSNode): boolean {
   const callee = node.callee as TSNode;
   if (callee?.type !== 'MemberExpression') return false;

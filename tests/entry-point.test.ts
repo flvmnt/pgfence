@@ -772,7 +772,7 @@ describe.skipIf(!hasBuiltCli)('zero-analysis gate', () => {
       // because `> pgfence-report.json` is a documented job and a truncated artifact
       // fails its consumer for a reason that has nothing to do with pgfence.
       const parsed = parseJson<JsonReport>(run.stdout, 'json zero-analysis');
-      expect(parsed.version).toBe('1.1');
+      expect(parsed.version).toBe('1.2');
       expect(parsed.coverage.analyzedNothing).toBe(true);
       expect(parsed.coverage.totalStatements).toBe(0);
       expect(parsed.coverage.coveragePercent).toBeNull();
@@ -829,7 +829,7 @@ describe.skipIf(!hasBuiltCli)('zero-analysis gate', () => {
       const sarifRun = parsed.runs[0];
       expect(sarifRun.results.some((r) => r.ruleId === 'pgfence-no-statements' && r.level === 'error')).toBe(true);
       expect(sarifRun.tool.driver.rules.some(
-        (r) => r.id === 'pgfence-no-statements' && r.helpUri === 'https://pgfence.com/docs/ci-cd#nothing-analyzed',
+        (r) => r.id === 'pgfence-no-statements' && r.helpUri === 'https://pgfence.com/docs/ci-cd/#nothing-analyzed',
       )).toBe(true);
       expect(sarifRun.properties.coverageSummary.analyzedNothing).toBe(true);
       expect(sarifRun.properties.coverageSummary.coveragePercent).toBeNull();

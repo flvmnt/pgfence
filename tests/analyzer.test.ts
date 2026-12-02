@@ -951,6 +951,61 @@ DROP TABLE old_data;`;
     expect(notNullCheck!.tableName).toBe('shared');
   });
 
+  it('should not let a newly-created table hide TRUNCATE of an existing table in the same statement', async () => {
+    const results = await analyze([fixture('new-table-truncate-mixed.sql')], defaultConfig);
+    const truncates = results[0].checks.filter((c) => c.ruleId === 'truncate');
+    expect(truncates.map((c) => c.tableName)).toEqual(['users']);
+    expect(results[0].maxRisk).toBe(RiskLevel.CRITICAL);
+  });
+
+  it('should treat quoted and unquoted table names as distinct for new-table suppression', async () => {
+    const results = await analyze([fixture('new-table-quoted-case.sql')], defaultConfig);
+    const typeCheck = results[0].checks.find((c) => c.ruleId === 'alter-column-type');
+    expect(typeCheck).toBeDefined();
+    expect(typeCheck!.tableName).toBe('users');
+  });
+
+  it('should flag ADD COLUMN with inline UNIQUE or PRIMARY KEY (index build under ACCESS EXCLUSIVE)', async () => {
+    const results = await analyze([fixture('add-column-inline-unique.sql')], defaultConfig);
+    const checks = results[0].checks.filter((c) => c.ruleId === 'add-column-inline-unique');
+    expect(checks.map((c) => c.tableName)).toEqual(['users', 'accounts']);
+    for (const check of checks) {
+      expect(check.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
+      expect(check.risk).toBe(RiskLevel.HIGH);
+      expect(check.safeRewrite?.steps.join('\n')).toContain('CONCURRENTLY');
+    }
+    expect(checks[0].safeRewrite?.steps.join('\n')).toContain('UNIQUE USING INDEX');
+    expect(checks[1].safeRewrite?.steps.join('\n')).toContain('PRIMARY KEY USING INDEX');
+  });
+
+  it('should flag SET TABLESPACE and SET ACCESS METHOD as ACCESS EXCLUSIVE data moves', async () => {
+    const results = await analyze([fixture('set-tablespace-access-method.sql')], defaultConfig);
+    const checks = results[0].checks;
+    const tablespace = checks.find((c) => c.ruleId === 'set-tablespace');
+    const accessMethod = checks.find((c) => c.ruleId === 'set-access-method');
+    expect(tablespace).toBeDefined();
+    expect(tablespace!.tableName).toBe('users');
+    expect(tablespace!.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
+    expect(tablespace!.risk).toBe(RiskLevel.HIGH);
+    expect(accessMethod).toBeDefined();
+    expect(accessMethod!.tableName).toBe('events');
+    expect(accessMethod!.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
+  });
+
+  it('should report SHARE UPDATE EXCLUSIVE (not ACCESS EXCLUSIVE) for DROP INDEX CONCURRENTLY without IF EXISTS', async () => {
+    const sql = `DROP INDEX CONCURRENTLY idx_a;
+SET lock_timeout = '2s';
+SET statement_timeout = '5min';
+`;
+    await withTempSqlFile('pgfence-drop-index-concurrently-lock', sql, async (tmpFile) => {
+      const results = await analyze([tmpFile], defaultConfig);
+      const robust = results[0].checks.find((c) => c.ruleId === 'prefer-robust-drop-index');
+      expect(robust).toBeDefined();
+      expect(robust!.lockMode).toBe(LockMode.SHARE_UPDATE_EXCLUSIVE);
+      expect(results[0].policyViolations.find((v) => v.message.includes('AFTER the first ACCESS EXCLUSIVE'))).toBeUndefined();
+    });
+  });
+
   // --- P1: ADD COLUMN json ---
 
   it('should detect ADD COLUMN with json type and suggest jsonb', async () => {
@@ -1209,7 +1264,7 @@ ALTER TABLE users ADD COLUMN seq_id bigint GENERATED ALWAYS AS IDENTITY;`;
     const highRisk = checks.find((c) => c.statement.includes('status TYPE integer'));
     expect(highRisk).toBeDefined();
     expect(highRisk!.risk).toBe(RiskLevel.HIGH);
-    expect(highRisk!.message).toContain('rewrites the entire table');
+    expect(highRisk!.message).toContain('likely rewrites the entire table');
     expect(highRisk!.safeRewrite).toBeDefined();
     expect(highRisk!.safeRewrite!.steps.every((step) => step.trim().startsWith('--'))).toBe(true);
   });
@@ -1285,7 +1340,10 @@ ALTER TABLE users ADD COLUMN seq_id bigint GENERATED ALWAYS AS IDENTITY;`;
     const checks = results[0].checks.filter((c) => c.ruleId === 'alter-enum-add-value');
     expect(checks.length).toBeGreaterThanOrEqual(1);
     expect(checks[0].risk).toBe(RiskLevel.MEDIUM);
-    expect(checks[0].lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
+    // pg_enum.c AddEnumLabel takes ExclusiveLock on the type on every version (REL9_6 to REL_18);
+    // the PG < 12 hazard is the transaction-block restriction, not a stronger lock.
+    expect(checks[0].lockMode).toBe(LockMode.EXCLUSIVE);
+    expect(checks[0].message).toContain('transaction block');
     expect(checks[0].safeRewrite).toBeDefined();
   });
 
@@ -1610,27 +1668,51 @@ VACUUM FULL jobs, logs;`;
     expect(tooLong).toBeDefined();
   });
 
-  // --- Gap 8: Cross-file migration state ---
+  // --- Cross-file migration state ---
+  // New-table suppression is per file: each migration is applied at a different time to a
+  // database where earlier migrations already ran, so a table created in an earlier file is
+  // not "new" for a later file. Suppressing across files hid real index/constraint hazards.
 
-  it('should suppress warnings for tables created in earlier migration files', async () => {
+  it('does NOT suppress warnings for tables created in earlier migration files of the batch', async () => {
     const results = await analyze([
       fixture('cross-file-001-create.sql'),
       fixture('cross-file-002-alter.sql'),
     ], defaultConfig);
     expect(results).toHaveLength(2);
-    // Second file operates on new_users which was created in file 1
-    const file2Checks = results[1].checks.filter(
-      (c) => c.tableName === 'new_users' && !c.appliesToNewTables,
-    );
-    expect(file2Checks).toHaveLength(0);
+    const idx = results[1].checks.find((c) => c.ruleId === 'create-index-not-concurrent');
+    expect(idx).toBeDefined();
+    expect(idx?.tableName).toBe('new_users');
   });
 
-  it('should NOT suppress warnings when files are analyzed individually', async () => {
-    const results = await analyze([fixture('cross-file-002-alter.sql')], defaultConfig);
-    const checks = results[0].checks.filter(
-      (c) => c.tableName === 'new_users' && !c.appliesToNewTables,
-    );
-    expect(checks.length).toBeGreaterThan(0);
+  it('reports the same findings for a file whether analyzed alone or after the file that created the table', async () => {
+    const alone = await analyze([fixture('cross-file-002-alter.sql')], defaultConfig);
+    const batch = await analyze([
+      fixture('cross-file-001-create.sql'),
+      fixture('cross-file-002-alter.sql'),
+    ], defaultConfig);
+    expect(batch[1].checks.map((c) => c.ruleId)).toEqual(alone[0].checks.map((c) => c.ruleId));
+  });
+
+  it('still suppresses warnings for a table created earlier in the SAME file', async () => {
+    await withTempSqlFile('samefile', 'CREATE TABLE fresh (id bigint, v text);\nCREATE INDEX idx_fresh_v ON fresh (v);\n', async (file) => {
+      const results = await analyze([file], defaultConfig);
+      expect(results[0].checks.find((c) => c.ruleId === 'create-index-not-concurrent')).toBeUndefined();
+    });
+  });
+
+  it('does not treat CREATE TABLE IF NOT EXISTS as proof that the table is new', async () => {
+    // The table may already exist (and hold data): the later index must still be reported.
+    await withTempSqlFile('ifnotexists', 'CREATE TABLE IF NOT EXISTS big (id bigint, v text);\nCREATE INDEX idx_big_v ON big (v);\n', async (file) => {
+      const results = await analyze([file], defaultConfig);
+      expect(results[0].checks.find((c) => c.ruleId === 'create-index-not-concurrent')).toBeDefined();
+    });
+  });
+
+  it('still suppresses findings after a plain CREATE TABLE in the same file', async () => {
+    await withTempSqlFile('plaincreate', 'CREATE TABLE fresh2 (id bigint, v text);\nALTER TABLE fresh2 ALTER COLUMN v SET NOT NULL;\n', async (file) => {
+      const results = await analyze([file], defaultConfig);
+      expect(results[0].checks.find((c) => c.ruleId === 'alter-column-set-not-null')).toBeUndefined();
+    });
   });
 
   // --- Gap 9: Per-rule enable/disable config ---
@@ -1788,6 +1870,36 @@ describe('parseTimeoutString', () => {
 // --- Gap 12: Transaction State Machine ---
 
 describe('TransactionState', () => {
+  it('COMMIT AND CHAIN keeps a transaction open', () => {
+    const state = createTransactionState();
+    processTransactionStmt(state, 'TRANS_STMT_BEGIN');
+    processTransactionStmt(state, 'TRANS_STMT_COMMIT', undefined, true);
+    expect(state.active).toBe(true);
+    processTransactionStmt(state, 'TRANS_STMT_COMMIT');
+    expect(state.active).toBe(false);
+  });
+
+  it('PREPARE TRANSACTION ends the current transaction', () => {
+    const state = createTransactionState();
+    processTransactionStmt(state, 'TRANS_STMT_BEGIN');
+    processTransactionStmt(state, 'TRANS_STMT_PREPARE');
+    expect(state.active).toBe(false);
+  });
+
+  it('flags CREATE INDEX CONCURRENTLY after COMMIT AND CHAIN', async () => {
+    const sql = `SET lock_timeout = '2s';
+SET statement_timeout = '5min';
+BEGIN;
+COMMIT AND CHAIN;
+CREATE INDEX CONCURRENTLY idx_a ON t (x);
+COMMIT;
+`;
+    await withTempSqlFile('pgfence-commit-and-chain', sql, async (tmpFile) => {
+      const results = await analyze([tmpFile], defaultConfig);
+      expect(results[0].policyViolations.find((v) => v.ruleId === 'concurrent-in-transaction')).toBeDefined();
+    });
+  });
+
   it('should track basic transaction lifecycle', () => {
     const state = createTransactionState();
     expect(state.active).toBe(false);
@@ -2422,7 +2534,7 @@ COMMIT;
     );
     expect(pg11[0].checks.find((c) => c.ruleId === 'alter-enum-no-ordering')).toBeDefined();
     expect(pg14[0].checks.find((c) => c.ruleId === 'alter-enum-no-ordering')).toBeDefined();
-    expect(pg11[0].checks.find((c) => c.ruleId === 'alter-enum-no-ordering')!.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
+    expect(pg11[0].checks.find((c) => c.ruleId === 'alter-enum-no-ordering')!.lockMode).toBe(LockMode.EXCLUSIVE);
     expect(pg14[0].checks.find((c) => c.ruleId === 'alter-enum-no-ordering')!.lockMode).toBe(LockMode.EXCLUSIVE);
   });
 
@@ -2435,7 +2547,7 @@ COMMIT;
   });
 });
 
-describe('production footguns no other linter catches', () => {
+describe('production footguns', () => {
   it('should flag CLUSTER as HIGH with ACCESS EXCLUSIVE', async () => {
     const results = await analyze([fixture('prod-footguns.sql')], defaultConfig);
     const check = results[0].checks.find((c) => c.ruleId === 'cluster');

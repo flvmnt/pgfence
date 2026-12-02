@@ -27,6 +27,7 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { concurrentIndexRetryNote } from './create-index.js';
 
 interface ConstraintDef {
   contype: string;
@@ -34,6 +35,8 @@ interface ConstraintDef {
   indexname?: string;
   skip_validation?: boolean;
   initially_valid?: boolean;
+  /** PG18 parse trees: absent means NOT ENFORCED for CHECK and FOREIGN KEY. */
+  is_enforced?: boolean;
   pktable?: { schemaname?: string; relname: string };
   fk_attrs?: Array<{ String: { sval: string } }>;
   keys?: Array<{ String: { sval: string } }>;
@@ -140,8 +143,9 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
             safeRewrite: {
               description: 'Create a covering index on the FK columns before adding the constraint',
               steps: [
-                `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${quoteIdentifier(safeIndexName)} ON ${safeTableName} (${safeFkCols});`,
+                `CREATE INDEX CONCURRENTLY ${quoteIdentifier(safeIndexName)} ON ${safeTableName} (${safeFkCols});`,
                 `-- Run CONCURRENTLY outside a transaction (cannot be used inside BEGIN/COMMIT).`,
+                concurrentIndexRetryNote(quoteIdentifier(safeIndexName)),
               ],
             },
           } : {
@@ -181,6 +185,9 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
 
       case 'CONSTR_CHECK': {
         if (constraint.skip_validation === true) {
+          // PG18 NOT ENFORCED CHECK also skips the scan (it is never checked on
+          // write either). VALIDATE CONSTRAINT is not allowed on it.
+          const notEnforced = constraint.is_enforced !== true;
           results.push({
             statement: stmt.sql,
             statementPreview: makePreview(stmt.sql),
@@ -188,7 +195,9 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
             lockMode: LockMode.ACCESS_EXCLUSIVE,
             blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
             risk: RiskLevel.LOW,
-            message: `ADD CHECK "${conName}" NOT VALID: brief ACCESS EXCLUSIVE metadata operation, validation is deferred`,
+            message: notEnforced
+              ? `ADD CHECK "${conName}" NOT ENFORCED: brief ACCESS EXCLUSIVE metadata operation, existing rows are not scanned and new writes are not checked`
+              : `ADD CHECK "${conName}" NOT VALID: brief ACCESS EXCLUSIVE metadata operation, validation is deferred`,
             ruleId: 'add-constraint-check-not-valid',
           });
           break;
@@ -207,6 +216,52 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
             steps: [
               `ALTER TABLE ${tableName} ADD CONSTRAINT ${conName} CHECK (...) NOT VALID;`,
               `ALTER TABLE ${tableName} VALIDATE CONSTRAINT ${conName};`,
+            ],
+          },
+        });
+        break;
+      }
+
+      // PG18 `ADD CONSTRAINT [name] NOT NULL col [NOT VALID]`. Lock is
+      // AccessExclusiveLock (AlterTableGetLockLevel default branch for
+      // AT_AddConstraint). ATAddCheckNNConstraint calls set_attnotnull(...,
+      // queue_validation = !skip_validation): without NOT VALID the table is
+      // scanned under that lock (verify_new_notnull); with NOT VALID only the
+      // catalog changes. VALIDATE CONSTRAINT then scans under SHARE UPDATE
+      // EXCLUSIVE (QueueNNConstraintValidation). REL_18_STABLE tablecmds.c.
+      case 'CONSTR_NOTNULL': {
+        const column = constraint.keys?.[0]?.String?.sval ?? '<column>';
+        const quotedTable = tableName ? quoteIdentifier(tableName) : '<table>';
+        const quotedColumn = quoteIdentifier(column);
+        if (constraint.skip_validation === true) {
+          results.push({
+            statement: stmt.sql,
+            statementPreview: makePreview(stmt.sql),
+            tableName,
+            lockMode: LockMode.ACCESS_EXCLUSIVE,
+            blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+            risk: RiskLevel.LOW,
+            message: `ADD NOT NULL "${conName}" on "${column}" NOT VALID: brief ACCESS EXCLUSIVE metadata operation, existing rows are checked later by VALIDATE CONSTRAINT`,
+            ruleId: 'add-constraint-not-null-not-valid',
+          });
+          break;
+        }
+        const namePart = constraint.conname ? ` ${quoteIdentifier(constraint.conname)}` : '';
+        const validateName = constraint.conname ? quoteIdentifier(constraint.conname) : '<constraint_name>';
+        results.push({
+          statement: stmt.sql,
+          statementPreview: makePreview(stmt.sql),
+          tableName,
+          lockMode: LockMode.ACCESS_EXCLUSIVE,
+          blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+          risk: RiskLevel.MEDIUM,
+          message: `ADD NOT NULL "${conName}" on "${column}" without NOT VALID: scans the entire table under ACCESS EXCLUSIVE lock, blocking reads and writes`,
+          ruleId: 'add-constraint-not-null-no-not-valid',
+          safeRewrite: {
+            description: 'Add the not-null constraint as NOT VALID (PostgreSQL 18), then validate it separately',
+            steps: [
+              `ALTER TABLE ${quotedTable} ADD CONSTRAINT${namePart || ' <constraint_name>'} NOT NULL ${quotedColumn} NOT VALID;`,
+              `ALTER TABLE ${quotedTable} VALIDATE CONSTRAINT ${validateName};`,
             ],
           },
         });

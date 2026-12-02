@@ -10,8 +10,16 @@ import { parseSQL } from '../parser.js';
 import type { ParsedStatement } from '../parser.js';
 import { applyRules, filterByRulesConfig, adjustRisk, detectFormat, RISK_ORDER } from '../analyzer.js';
 import { checkPolicies } from '../rules/policy.js';
-import { getStatementTableKey } from '../table-ref.js';
+import { checkMergeAlterTable } from '../rules/merge-alter-table.js';
+import { applyCheckSeverityOverrides, applyPolicySeverityOverrides } from '../severity.js';
+import { checkLockHeldAcrossLongOperation } from '../rules/lock-held-across-long-operation.js';
+import { resolveImplicitTransaction } from '../prisma-version.js';
+import { collectCreatedTypes } from '../created-types.js';
+import { findActiveDirective, scanFileIgnores } from '../ignores.js';
+import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from '../table-ref.js';
+import { createdObjectKeys, keyAddedLater, lastKeyAddedAt } from '../object-ref.js';
 import { loadSnapshot, loadSnapshotFile } from '../schema-snapshot.js';
+import { createAnalysisContext, recordStatement } from '../analysis-context.js';
 import { loadPlugins, runPluginPolicies, runPluginRules } from '../plugins.js';
 import { RiskLevel } from '../types.js';
 import type {
@@ -24,6 +32,8 @@ import type {
   TableStats,
 } from '../types.js';
 import type { SchemaLookup } from '../schema-snapshot.js';
+import { createLineIndex, locateStatements, toSourceLocation } from '../source-location.js';
+import type { SourceRange } from '../source-location.js';
 
 export interface AnalyzeTextOptions {
   /** In-memory file content */
@@ -36,12 +46,7 @@ export interface AnalyzeTextOptions {
   tableStats?: TableStats[];
 }
 
-export interface SourceRange {
-  /** Byte offset of this result's start in the original content */
-  startOffset: number;
-  /** Byte offset of this result's end in the original content */
-  endOffset: number;
-}
+export type { SourceRange };
 
 export interface AnalyzeTextResult {
   checks: CheckResult[];
@@ -80,7 +85,8 @@ async function extractSQLFromContent(
     if (sql.charCodeAt(0) === 0xfeff) {
       sql = sql.slice(1);
     }
-    return { sql, warnings: [] };
+    const { extractRawSQLFromText } = await import('../extractors/raw-sql.js');
+    return extractRawSQLFromText(sql);
   }
 
   switch (format) {
@@ -146,7 +152,7 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   try {
     extraction = await extractSQLFromContent(content, filePath, format);
     sql = extraction.sql;
-    autoCommit = extraction.autoCommit;
+    autoCommit = extraction.autoCommit ?? (config.assumeInTransaction ? false : undefined);
     extractedSourceRanges = extraction.sourceRanges;
     result.extractionWarnings.push(...extraction.warnings);
   } catch (err) {
@@ -165,23 +171,16 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
 
   // Parse SQL
   const stmts: ParsedStatement[] = [];
-  const statementSourceRanges: SourceRange[] = [];
   try {
-    const parsed = await parseSQL(sql);
-    stmts.push(...parsed);
-    for (const [index, stmt] of parsed.entries()) {
-      statementSourceRanges.push(sourceRangeForStatement(stmt, index, extractedSourceRanges));
-    }
+    stmts.push(...(await parseSQL(sql)));
   } catch (err) {
     if (extraction.statements && extraction.statements.length > 1) {
       for (const [index, piece] of extraction.statements.entries()) {
         if (!piece.trim()) continue;
         try {
           const parsedPiece = await parseSQL(piece);
+          for (const parsed of parsedPiece) parsed.sourcePieceIndex = index;
           stmts.push(...parsedPiece);
-          for (const stmt of parsedPiece) {
-            statementSourceRanges.push(sourceRangeForStatement(stmt, index, extractedSourceRanges));
-          }
         } catch (pieceErr) {
           const message = pieceErr instanceof Error ? pieceErr.message : String(pieceErr);
           const sourceRange = extractedSourceRanges?.[index];
@@ -214,6 +213,14 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
 
   result.statementCount = stmts.length;
 
+  // Same mapping the CLI uses for line/column, so editor and CLI never disagree.
+  const statementSources = locateStatements(extraction, stmts);
+  const statementSourceRanges: SourceRange[] = statementSources.map((source) => source.range);
+  const lineIndex = createLineIndex(extraction.sourceText ?? extraction.sql);
+  const statementLocations = statementSources.map((source) =>
+    toSourceLocation(lineIndex, source.start, source.end),
+  );
+
   const schemaLookup: SchemaLookup | undefined = config.snapshotFile
     ? loadSnapshot(await loadSnapshotFile(config.snapshotFile))
     : undefined;
@@ -221,64 +228,90 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
     ? await loadPlugins(config.plugins)
     : { rules: [], policies: [] };
 
+  const analysisContext = createAnalysisContext();
+
   // Track tables created in this migration
   const createdTables = new Set<string>();
   const writtenTables = new Set<string>();
-  const constrainedDomains = collectConstrainedDomains(stmts);
-  const knownCustomTypes = new Set<string>();
+  const createdObjects = new Set<string>();
+  const keyAddedAt = lastKeyAddedAt(stmts);
+  const snapshotConstrained = new Set<string>();
+  const snapshotKnown = new Set<string>();
   for (const domain of schemaLookup?.getDomains() ?? []) {
     const exact = `${domain.schemaName}.${domain.domainName}`.toLowerCase();
     const bare = domain.domainName.toLowerCase();
-    knownCustomTypes.add(exact);
-    knownCustomTypes.add(bare);
+    snapshotKnown.add(exact);
+    snapshotKnown.add(bare);
     if (domain.hasConstraint) {
-      constrainedDomains.add(exact);
-      constrainedDomains.add(bare);
+      snapshotConstrained.add(exact);
+      snapshotConstrained.add(bare);
     }
   }
+  const createdTypes = collectCreatedTypes(stmts, {
+    knownTypes: snapshotKnown,
+    constrainedDomains: snapshotConstrained,
+  });
+  const constrainedDomains = new Set<string>([...createdTypes.constrainedDomains, ...snapshotConstrained]);
+  const knownCustomTypes = new Set<string>([...createdTypes.knownTypes, ...snapshotKnown]);
   const ruleConfig: PgfenceConfig = (constrainedDomains.size > 0 || knownCustomTypes.size > 0)
     ? { ...config, constrainedDomains, knownCustomTypes }
     : config;
   let unanalyzableParsedStatementCount = 0;
 
+  // Cross-statement rules (a finding is attached to one statement of the run)
+  const fileLevelChecks = checkMergeAlterTable(stmts);
+
   // Apply statement-level rules
   for (const [stmtIndex, stmt] of stmts.entries()) {
     const stmtTableKey = getStatementTableKey(stmt);
-    if (stmt.nodeType === 'CreateStmt' && stmtTableKey) {
-      createdTables.add(stmtTableKey);
+    const visibilityKeys = getVisibilityTableKeys(stmt);
+    for (const key of createdObjectKeys(stmt)) createdObjects.add(key);
+    // CREATE TABLE IF NOT EXISTS is a no-op when the table already exists, so it does
+    // not prove the table is new: later statements on it keep their findings.
+    if (stmt.nodeType === 'CreateStmt' && (stmt.node as { if_not_exists?: boolean }).if_not_exists !== true) {
+      for (const key of visibilityKeys) {
+        createdTables.add(key);
+      }
     }
-    if (stmtTableKey && isDataModifyingStatement(stmt)) {
-      writtenTables.add(stmtTableKey);
+    if (isDataModifyingStatement(stmt)) {
+      for (const key of visibilityKeys) {
+        writtenTables.add(key);
+      }
     }
 
     // Flag DO blocks/functions as unanalyzable
     if (stmt.nodeType === 'DoStmt' || stmt.nodeType === 'CreateFunctionStmt' || stmt.nodeType === 'CreateProcedureStmt') {
-      // Compute actual line from statement offset
-      let warnLine = 1;
-      for (let j = 0; j < stmt.startOffset && j < sql.length; j++) {
-        if (sql.charCodeAt(j) === 10) warnLine++;
-      }
+      // Line of the statement's first real token, not the whitespace and comments before it
+      const warnLocation = statementLocations[stmtIndex];
       result.extractionWarnings.push({
         message: 'Unanalyzable dynamic SQL block detected, manual review required',
         filePath,
-        line: warnLine,
+        line: warnLocation.startLine,
         column: 0,
         unanalyzable: true,
       });
       unanalyzableParsedStatementCount++;
-      continue;
+      if (stmt.nodeType === 'DoStmt') continue;
     }
 
-    const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup);
-    if (plugins.rules.length > 0) {
+    const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup, createdObjects, analysisContext);
+    builtInChecks.push(...(fileLevelChecks.get(stmt) ?? []));
+    recordStatement(analysisContext, stmt);
+    if (plugins.rules.length > 0 && stmt.nodeType !== 'CreateFunctionStmt') {
       builtInChecks.push(...runPluginRules(plugins.rules, stmt, ruleConfig, result.extractionWarnings, filePath));
     }
-    const rawChecks = filterByRulesConfig(builtInChecks, config.rules);
+    const rawChecks = applyCheckSeverityOverrides(
+      filterByRulesConfig(builtInChecks, config.rules),
+      config.severityOverrides,
+    );
     for (const check of rawChecks) {
       // Inline ignore directives
       if (stmt.ignoredRules?.includes('*') || stmt.ignoredRules?.includes(check.ruleId)) continue;
+      // A keyless CREATE TABLE is fine when the same file adds a primary key (or replica identity) afterwards.
+      if (check.ruleId === 'create-table-no-primary-key' && keyAddedLater(keyAddedAt, check.tableName, stmtIndex)) continue;
       // Visibility: skip for newly-created tables
-      if (stmtTableKey && createdTables.has(stmtTableKey) && !writtenTables.has(stmtTableKey) && !check.appliesToNewTables) continue;
+      const visibilityKey = getCheckVisibilityKey(stmt, check.tableName);
+      if (visibilityKey && createdTables.has(visibilityKey) && !writtenTables.has(visibilityKey) && !check.appliesToNewTables) continue;
       if (stmtTableKey && check.tableName) {
         const checkTable = check.tableName.toLowerCase();
         if (stmtTableKey === checkTable || stmtTableKey.endsWith(`.${checkTable}`)) {
@@ -286,6 +319,7 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
         }
       }
 
+      check.location ??= statementLocations[stmtIndex];
       result.checks.push(check);
       result.sourceRanges.push(statementSourceRanges[stmtIndex]);
     }
@@ -302,8 +336,27 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   if (plugins.policies.length > 0) {
     builtInPolicies.push(...runPluginPolicies(plugins.policies, stmts, config, result.extractionWarnings, filePath));
   }
-  const policies = filterByRulesConfig(builtInPolicies, config.rules);
+  const policies = applyPolicySeverityOverrides(
+    filterByRulesConfig(builtInPolicies, config.rules),
+    config.severityOverrides,
+  );
   result.policyViolations = policies;
+
+  // After the policy pass on purpose: the finding is attached to the long statement,
+  // which must not be treated as an ACCESS EXCLUSIVE statement by lock_timeout ordering.
+  for (const finding of checkLockHeldAcrossLongOperation(stmts, {
+    autoCommit,
+    implicitTransaction: await resolveImplicitTransaction(format, filePath, config.prismaVersion),
+  })) {
+    // Same severity overrides and inline ignores as every other check (matches the CLI).
+    const [check] = applyCheckSeverityOverrides(filterByRulesConfig([finding.check], config.rules), config.severityOverrides);
+    if (!check) continue;
+    const longStmt = stmts[finding.statementIndex];
+    if (longStmt?.ignoredRules?.includes('*') || longStmt?.ignoredRules?.includes(check.ruleId)) continue;
+    check.location ??= statementLocations[finding.statementIndex];
+    result.checks.push(check);
+    result.sourceRanges.push(statementSourceRanges[finding.statementIndex]);
+  }
   // Map statement-level policies to their actual statement byte offsets;
   // file-level policies (no statementIndex) get null.
   result.policySourceRanges = policies.map((v) => {
@@ -314,6 +367,27 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
     }
     return null;
   });
+
+  // File-level `pgfence-ignore-file` comments, the same handling as the CLI. Only
+  // checks and policy violations are dropped (extraction warnings, i.e. UNKNOWN
+  // statements, are never suppressed), and the parallel source-range arrays stay
+  // aligned. Baselines are deliberately NOT applied here: a baseline is a CLI/CI
+  // concept (it needs a file on disk and a base directory), not an editor one.
+  const fileIgnores = scanFileIgnores(extraction.sourceText ?? extraction.sql);
+  if (fileIgnores.length > 0) {
+    const keptChecks: number[] = [];
+    result.checks.forEach((check, index) => {
+      if (!findActiveDirective(fileIgnores, check.ruleId)) keptChecks.push(index);
+    });
+    result.sourceRanges = keptChecks.map((index) => result.sourceRanges[index]);
+    result.checks = keptChecks.map((index) => result.checks[index]);
+    const keptPolicies: number[] = [];
+    result.policyViolations.forEach((violation, index) => {
+      if (!findActiveDirective(fileIgnores, violation.ruleId)) keptPolicies.push(index);
+    });
+    result.policySourceRanges = keptPolicies.map((index) => result.policySourceRanges[index]);
+    result.policyViolations = keptPolicies.map((index) => result.policyViolations[index]);
+  }
 
   // Adjust risk with table stats
   const effectiveTableStats = tableStats ?? config.tableStats;
@@ -367,47 +441,12 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
   return result;
 }
 
-function sourceRangeForStatement(
-  stmt: ParsedStatement,
-  index: number,
-  extractedSourceRanges?: SourceRange[],
-): SourceRange {
-  if (extractedSourceRanges) {
-    return (
-      extractedSourceRanges[index] ??
-      extractedSourceRanges[extractedSourceRanges.length - 1] ??
-      { startOffset: stmt.startOffset, endOffset: stmt.endOffset }
-    );
-  }
-  return { startOffset: stmt.startOffset, endOffset: stmt.endOffset };
-}
-
 function lineFromOffset(content: string, offset: number): number {
   let line = 1;
   for (let i = 0; i < offset && i < content.length; i++) {
     if (content.charCodeAt(i) === 10) line++;
   }
   return line;
-}
-
-function collectConstrainedDomains(stmts: ParsedStatement[]): Set<string> {
-  const domains = new Set<string>();
-  for (const stmt of stmts) {
-    if (stmt.nodeType !== 'CreateDomainStmt') continue;
-    const node = stmt.node as {
-      domainname?: Array<{ String?: { sval?: string } }>;
-      constraints?: Array<{ Constraint?: { contype?: string } }>;
-    };
-    const hasConstraint = (node.constraints ?? []).some((constraint) => constraint.Constraint?.contype != null);
-    if (!hasConstraint) continue;
-    const names = (node.domainname ?? [])
-      .map((part) => part.String?.sval)
-      .filter((part): part is string => Boolean(part));
-    if (names.length === 0) continue;
-    domains.add(names.join('.').toLowerCase());
-    domains.add(names[names.length - 1].toLowerCase());
-  }
-  return domains;
 }
 
 function isDataModifyingStatement(stmt: ParsedStatement): boolean {

@@ -4,7 +4,12 @@
  * Detects:
  * - CREATE TRIGGER: MEDIUM risk, SHARE ROW EXCLUSIVE on target table
  * - DROP TRIGGER: MEDIUM risk, ACCESS EXCLUSIVE on target table
- * - ENABLE/DISABLE TRIGGER: LOW risk, SHARE ROW EXCLUSIVE
+ * - ENABLE/DISABLE TRIGGER (including ENABLE REPLICA TRIGGER and ENABLE ALWAYS TRIGGER):
+ *   LOW risk, SHARE ROW EXCLUSIVE
+ *
+ * Citation: tablecmds.c AlterTableGetLockLevel() groups AT_EnableTrig, AT_EnableAlwaysTrig,
+ * AT_EnableReplicaTrig, AT_EnableTrigAll, AT_EnableTrigUser and the AT_DisableTrig* variants
+ * under one `cmd_lockmode = ShareRowExclusiveLock` ("affect write operations only").
  */
 
 import type { ParsedStatement } from '../parser.js';
@@ -88,7 +93,13 @@ export function checkTrigger(stmt: ParsedStatement): CheckResult[] {
         const sub = cmd.AlterTableCmd?.subtype;
         const trigName = cmd.AlterTableCmd?.name ?? 'ALL';
 
-        if (sub === 'AT_EnableTrig' || sub === 'AT_EnableTrigAll' || sub === 'AT_EnableTrigUser') {
+        if (
+          sub === 'AT_EnableTrig' || sub === 'AT_EnableTrigAll' || sub === 'AT_EnableTrigUser' ||
+          sub === 'AT_EnableReplicaTrig' || sub === 'AT_EnableAlwaysTrig'
+        ) {
+          const variant = sub === 'AT_EnableReplicaTrig' ? 'ENABLE REPLICA TRIGGER'
+            : sub === 'AT_EnableAlwaysTrig' ? 'ENABLE ALWAYS TRIGGER'
+            : 'ENABLE TRIGGER';
           results.push({
             statement: stmt.sql,
             statementPreview: makePreview(stmt.sql),
@@ -96,7 +107,7 @@ export function checkTrigger(stmt: ParsedStatement): CheckResult[] {
             lockMode: LockMode.SHARE_ROW_EXCLUSIVE,
             blocks: getBlockedOperations(LockMode.SHARE_ROW_EXCLUSIVE),
             risk: RiskLevel.LOW,
-            message: `ENABLE TRIGGER "${trigName}" on "${tableName}": acquires SHARE ROW EXCLUSIVE lock`,
+            message: `${variant} "${trigName}" on "${tableName}": acquires SHARE ROW EXCLUSIVE lock`,
             ruleId: 'enable-disable-trigger',
           });
         } else if (sub === 'AT_DisableTrig' || sub === 'AT_DisableTrigAll' || sub === 'AT_DisableTrigUser') {

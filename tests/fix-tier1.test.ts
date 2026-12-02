@@ -72,7 +72,7 @@ describe('Tier 1 --fix: create-index-not-concurrent', () => {
     expect(finding?.status).toBe('fixed');
 
     const newContent = await readFile(filePath, 'utf8');
-    expect(newContent).toMatch(/CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_users_email ON users \(email\);/);
+    expect(newContent).toMatch(/CREATE INDEX CONCURRENTLY idx_users_email ON users \(email\);/);
     expectNoDoubledSemicolons(newContent);
 
     const after = await analyze([filePath], baseConfig);
@@ -96,7 +96,7 @@ describe('Tier 1 --fix: create-index-not-concurrent', () => {
     // Exact line match: no leftover orphaned ";" and the following statement
     // (which the fix must not touch) is still intact right after it.
     expect(newContent).toContain(
-      'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_status ON orders (status);\nALTER TABLE orders ADD COLUMN region text;',
+      'CREATE INDEX CONCURRENTLY idx_orders_status ON orders (status);\nALTER TABLE orders ADD COLUMN region text;',
     );
 
     const after = await analyze([filePath], baseConfig);
@@ -142,7 +142,7 @@ describe('Tier 1 --fix: duplicate statement text', () => {
 
     const newContent = await readFile(filePath, 'utf8');
     expectNoDoubledSemicolons(newContent);
-    const fixedOccurrences = newContent.match(/CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_dup ON t \(a\);/g) ?? [];
+    const fixedOccurrences = newContent.match(/CREATE INDEX CONCURRENTLY idx_dup ON t \(a\);/g) ?? [];
     expect(fixedOccurrences).toHaveLength(2);
 
     const after = await analyze([filePath], baseConfig);
@@ -265,6 +265,20 @@ describe('Tier 1 --fix: refuses to add CONCURRENTLY inside an explicit transacti
     expect(unchanged).not.toMatch(/CONCURRENTLY/);
   });
 
+  it('skips create-index-not-concurrent after COMMIT AND CHAIN (still inside a transaction)', async () => {
+    const filePath = await tempSqlFile(
+      `${SAFE_HEADER}BEGIN;\nCOMMIT AND CHAIN;\nCREATE INDEX idx_users_email ON users (email);\nCOMMIT;\n`,
+    );
+
+    const before = await analyze([filePath], baseConfig);
+    const report = await applyFixesToFile(filePath, before[0], baseConfig, { split: false });
+    const finding = report.tier1.find((f) => f.ruleId === 'create-index-not-concurrent');
+    expect(finding?.status).toBe('skipped');
+
+    const unchanged = await readFile(filePath, 'utf8');
+    expect(unchanged).not.toMatch(/CONCURRENTLY/);
+  });
+
   it('skips drop-index-not-concurrent when the statement is wrapped in BEGIN/COMMIT', async () => {
     const filePath = await tempSqlFile(
       `${SAFE_HEADER}BEGIN;\nDROP INDEX idx_users_email;\nCOMMIT;\n`,
@@ -292,7 +306,22 @@ describe('Tier 1 --fix: refuses to add CONCURRENTLY inside an explicit transacti
     expect(finding?.status).toBe('fixed');
 
     const newContent = await readFile(filePath, 'utf8');
-    expect(newContent).toMatch(/CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_users_email ON users \(email\);/);
+    expect(newContent).toMatch(/CREATE INDEX CONCURRENTLY idx_users_email ON users \(email\);/);
+  });
+});
+
+describe('Tier 1 --fix: assume-in-transaction', () => {
+  it('refuses to add CONCURRENTLY when the runner is assumed to wrap the file in a transaction', async () => {
+    const filePath = await tempSqlFile(`${SAFE_HEADER}CREATE INDEX idx_users_email ON users (email);\n`);
+    const config = { ...baseConfig, assumeInTransaction: true };
+
+    const before = await analyze([filePath], config);
+    const report = await applyFixesToFile(filePath, before[0], config, { split: false });
+    expect(report.modified).toBe(false);
+    const finding = report.tier1.find((f) => f.ruleId === 'create-index-not-concurrent');
+    expect(finding?.status).toBe('skipped');
+    expect(finding?.reason).toMatch(/assume-in-transaction/);
+    expect(await readFile(filePath, 'utf8')).not.toMatch(/CONCURRENTLY/);
   });
 });
 

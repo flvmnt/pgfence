@@ -8,17 +8,22 @@
  * - ADD COLUMN with type json instead of jsonb (common mistake)
  * - ADD COLUMN with serial/bigserial instead of IDENTITY (deprecated pseudo-type)
  * - ADD COLUMN with GENERATED ALWAYS AS ... STORED (table rewrite)
+ * - ADD COLUMN with an inline CHECK (full-table validation scan under ACCESS EXCLUSIVE)
  *
- * Default detection strategy:
- * - A_Const and TypeCast(A_Const) are constant fast defaults
- * - Known stable functions and SQL value functions are stable fast defaults
- * - Everything else is volatile and rewrite-causing
+ * Default detection strategy (see default-volatility.ts):
+ * - PG11+ takes the fast default path for any non-volatile default expression
+ * - Literals and immutable expressions over literals (ARRAY[], decode(..), 1 + 1)
+ *   are constant, known stable functions (now(), CURRENT_USER) are stable
+ * - Everything not provably non-volatile is treated as volatile and rewrite-causing
  */
 
 import type { ParsedStatement } from '../parser.js';
 import type { CheckResult, PgfenceConfig } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { constrainedDomainKeys, isBuiltinTypeParts, knownTypeLookupKeys, typeNameParts } from '../created-types.js';
+import { concurrentIndexRetryNote } from './create-index.js';
+import { classifyDefaultExpression as classifyDefault } from './default-volatility.js';
 
 interface TypeName {
   names: Array<{ String: { sval: string } }>;
@@ -36,8 +41,12 @@ interface AlterTableCmd {
         constraints?: Array<{
           Constraint: {
             contype: string;
+            conname?: string;
+            skip_validation?: boolean;
             raw_expr?: Record<string, unknown>;
             generated_when?: string;
+            /** PG18+: 's' = STORED, 'v' = VIRTUAL. Absent on PG17 and older parse trees (STORED only). */
+            generated_kind?: string;
           };
         }>;
       };
@@ -129,9 +138,24 @@ export function checkAddColumn(
     );
     const hasDefault = !!defaultConstraint;
     const defaultExpr = defaultConstraint?.Constraint.raw_expr;
-    const foreignKeyConstraint = constraints.find(
+    const foreignKeyIndex = constraints.findIndex(
       (con) => con.Constraint.contype === 'CONSTR_FOREIGN',
-    )?.Constraint as ForeignKeyConstraint | undefined;
+    );
+    const foreignKeyConstraint = foreignKeyIndex >= 0
+      ? constraints[foreignKeyIndex].Constraint as ForeignKeyConstraint
+      : undefined;
+    // PG18 column-level `REFERENCES ... NOT ENFORCED` arrives as a separate
+    // CONSTR_ATTR_NOT_ENFORCED entry right after the foreign key (attribute
+    // entries apply to the constraint they follow). A NOT ENFORCED foreign key
+    // never validates existing rows, same as NOT VALID for scan purposes.
+    let foreignKeyNotEnforced = false;
+    if (foreignKeyIndex >= 0) {
+      for (let i = foreignKeyIndex + 1; i < constraints.length; i++) {
+        const attr = constraints[i].Constraint.contype;
+        if (!attr.startsWith('CONSTR_ATTR_')) break;
+        if (attr === 'CONSTR_ATTR_NOT_ENFORCED') foreignKeyNotEnforced = true;
+      }
+    }
     const hasIdentity = constraints.some(
       (con) => con.Constraint.contype === 'CONSTR_IDENTITY',
     );
@@ -158,6 +182,8 @@ export function checkAddColumn(
       const safeConstraintName = quoteIdentifier(constraintName);
       const safeTypeName = getTypeName(colDef.typeName) || '<type>';
 
+      const skipsValidation = foreignKeyConstraint.skip_validation === true || foreignKeyNotEnforced;
+
       results.push({
         statement: stmt.sql,
         statementPreview: makePreview(stmt.sql),
@@ -165,20 +191,21 @@ export function checkAddColumn(
         affectedTableNames: refStatsKey ? [refStatsKey] : undefined,
         lockMode: LockMode.ACCESS_EXCLUSIVE,
         blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
-        risk: foreignKeyConstraint.skip_validation === true ? RiskLevel.LOW : RiskLevel.HIGH,
-        message: foreignKeyConstraint.skip_validation === true
-          ? `ADD COLUMN "${colDef.colname}" with REFERENCES ${refTable}(${referencedList}) NOT VALID: acquires ACCESS EXCLUSIVE lock on "${tableName}" and defers referenced-table validation`
+        risk: skipsValidation ? RiskLevel.LOW : RiskLevel.HIGH,
+        message: skipsValidation
+          ? `ADD COLUMN "${colDef.colname}" with REFERENCES ${refTable}(${referencedList}) ${foreignKeyNotEnforced ? 'NOT ENFORCED' : 'NOT VALID'}: acquires ACCESS EXCLUSIVE lock on "${tableName}" and defers referenced-table validation`
           : `ADD COLUMN "${colDef.colname}" with REFERENCES ${refTable}(${referencedList}) without NOT VALID: acquires ACCESS EXCLUSIVE lock on "${tableName}" and also takes SHARE ROW EXCLUSIVE lock on ${refTable}`,
-        ruleId: foreignKeyConstraint.skip_validation === true
+        ruleId: skipsValidation
           ? 'add-column-inline-foreign-key-not-valid'
           : 'add-column-inline-foreign-key',
         safeRewrite: {
           description: 'Add the column first, then add the foreign key as NOT VALID and validate separately',
           steps: [
             `ALTER TABLE ${safeTableName} ADD COLUMN IF NOT EXISTS ${safeColumnName} ${safeTypeName};`,
-            `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${quoteIdentifier(`idx_${sanitizeIdentifierFragment(tableName ?? 'tbl')}_${sanitizeIdentifierFragment(columnList)}`)} ON ${safeTableName} (${safeColumnList});`,
+            `CREATE INDEX CONCURRENTLY ${quoteIdentifier(`idx_${sanitizeIdentifierFragment(tableName ?? 'tbl')}_${sanitizeIdentifierFragment(columnList)}`)} ON ${safeTableName} (${safeColumnList});`,
             `ALTER TABLE ${safeTableName} ADD CONSTRAINT ${safeConstraintName} FOREIGN KEY (${safeColumnList}) REFERENCES ${refTable}(${safeReferencedList}) NOT VALID;`,
             `ALTER TABLE ${safeTableName} VALIDATE CONSTRAINT ${safeConstraintName};`,
+            concurrentIndexRetryNote(quoteIdentifier(`idx_${sanitizeIdentifierFragment(tableName ?? 'tbl')}_${sanitizeIdentifierFragment(columnList)}`)),
           ],
         },
       });
@@ -203,6 +230,112 @@ export function checkAddColumn(
         },
       });
     }
+
+    // Inline UNIQUE / PRIMARY KEY: builds a unique btree index over every row
+    // while the ADD COLUMN holds ACCESS EXCLUSIVE. PRIMARY KEY also implies
+    // NOT NULL, so without a DEFAULT it fails on any non-empty table.
+    const inlineUnique = constraints.find(
+      (con) => con.Constraint.contype === 'CONSTR_UNIQUE' || con.Constraint.contype === 'CONSTR_PRIMARY',
+    );
+    if (inlineUnique) {
+      const isPrimary = inlineUnique.Constraint.contype === 'CONSTR_PRIMARY';
+      const kind = isPrimary ? 'PRIMARY KEY' : 'UNIQUE';
+      // What the DEFAULT (if any) does to the index build. A constant or stable DEFAULT
+      // gives every existing row the same value, so a unique index over more than one row
+      // fails with a duplicate key. A volatile DEFAULT gives distinct values (and a rewrite,
+      // reported separately). Either way the DEFAULT also satisfies the PRIMARY KEY's
+      // implied NOT NULL, so that failure only applies when there is no DEFAULT.
+      const uniqueDefaultKind = hasDefault && defaultExpr ? classifyDefault(defaultExpr) : null;
+      const defaultNote = uniqueDefaultKind === 'constant' || uniqueDefaultKind === 'stable'
+        ? `; every existing row gets the same DEFAULT value, so the unique index build fails on any table with more than one row`
+        : uniqueDefaultKind === 'volatile'
+          ? `; the DEFAULT supplies the values, including the implied NOT NULL`
+          : '';
+      const safeTableName = tableName ? quoteIdentifier(tableName) : '<table>';
+      const safeColumnName = quoteIdentifier(colDef.colname);
+      const tableFragment = sanitizeIdentifierFragment(tableName ?? 'tbl');
+      const columnFragment = sanitizeIdentifierFragment(colDef.colname);
+      const indexName = quoteIdentifier(`${isPrimary ? 'pk' : 'uq'}_${tableFragment}_${columnFragment}_idx`);
+      const constraintName = quoteIdentifier(`${isPrimary ? 'pk' : 'uq'}_${tableFragment}_${columnFragment}`);
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName,
+        lockMode: LockMode.ACCESS_EXCLUSIVE,
+        blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+        risk: RiskLevel.HIGH,
+        message: isPrimary
+          ? `ADD COLUMN "${colDef.colname}" with inline PRIMARY KEY: builds a unique index over the whole table under ACCESS EXCLUSIVE lock${hasDefault ? defaultNote : ', and the implied NOT NULL fails on non-empty tables'}`
+          : `ADD COLUMN "${colDef.colname}" with inline UNIQUE: builds a unique index over the whole table under ACCESS EXCLUSIVE lock${defaultNote}`,
+        ruleId: 'add-column-inline-unique',
+        safeRewrite: {
+          description: `Add the column without the constraint, build the unique index concurrently, then attach the ${kind} constraint using the index`,
+          steps: [
+            `ALTER TABLE ${safeTableName} ADD COLUMN IF NOT EXISTS ${safeColumnName} ${getTypeName(colDef.typeName) || '<type>'};`,
+            ...(isPrimary ? [`-- Backfill unique non-null values out-of-band in batches, then enforce NOT NULL via CHECK ... NOT VALID + VALIDATE.`] : []),
+            `CREATE UNIQUE INDEX CONCURRENTLY ${indexName} ON ${safeTableName} (${safeColumnName});`,
+            `ALTER TABLE ${safeTableName} ADD CONSTRAINT ${constraintName} ${kind} USING INDEX ${indexName};`,
+            concurrentIndexRetryNote(indexName),
+          ],
+        },
+      });
+    }
+
+    // Inline CHECK: parse_utilcmd.c collects column-level CHECKs into
+    // ckconstraints and emits them as AT_AddConstraint; for ALTER TABLE
+    // transformCheckConstraints runs with skipValidation = false, and a column
+    // constraint cannot be written NOT VALID. tablecmds.c
+    // ATAddCheckConstraint() therefore queues each one in tab->constraints and
+    // ATRewriteTable() sets needscan for CONSTR_CHECK, so the whole table is
+    // scanned while ACCESS EXCLUSIVE is held (REL_17_STABLE). A PG18
+    // `CHECK (...) NOT ENFORCED` (a following CONSTR_ATTR_NOT_ENFORCED entry) is
+    // never validated, so it is not reported.
+    const inlineChecks: string[] = [];
+    constraints.forEach((con, index) => {
+      if (con.Constraint.contype !== 'CONSTR_CHECK' || con.Constraint.skip_validation === true) return;
+      let notEnforced = false;
+      for (let i = index + 1; i < constraints.length; i++) {
+        const attr = constraints[i].Constraint.contype;
+        if (!attr.startsWith('CONSTR_ATTR_')) break;
+        if (attr === 'CONSTR_ATTR_NOT_ENFORCED') notEnforced = true;
+      }
+      if (!notEnforced) {
+        inlineChecks.push(con.Constraint.conname ?? `${tableName ?? 'tbl'}_${colDef.colname}_check`);
+      }
+    });
+    if (inlineChecks.length > 0) {
+      const safeTableName = tableName ? quoteIdentifier(tableName) : '<table>';
+      const safeColumnName = quoteIdentifier(colDef.colname);
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName,
+        lockMode: LockMode.ACCESS_EXCLUSIVE,
+        blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+        risk: RiskLevel.MEDIUM,
+        message: `ADD COLUMN "${colDef.colname}" with inline CHECK ${inlineChecks.map((name) => `"${name}"`).join(', ')} without NOT VALID: acquires ACCESS EXCLUSIVE lock and scans the entire table to validate the constraint, blocking reads and writes`,
+        ruleId: 'add-column-inline-check',
+        safeRewrite: {
+          description: 'Add the column without the CHECK, then add the CHECK as NOT VALID and validate it separately',
+          steps: [
+            `ALTER TABLE ${safeTableName} ADD COLUMN IF NOT EXISTS ${safeColumnName} ${getTypeName(colDef.typeName) || '<type>'};`,
+            `ALTER TABLE ${safeTableName} ADD CONSTRAINT ${quoteIdentifier(inlineChecks[0])} CHECK (<expression>) NOT VALID;`,
+            `ALTER TABLE ${safeTableName} VALIDATE CONSTRAINT ${quoteIdentifier(inlineChecks[0])};`,
+          ],
+        },
+      });
+    }
+
+    const typeParts = typeNameParts(colDef.typeName);
+    const isConstrainedDomain = constrainedDomainKeys(typeParts).some((key) => config.constrainedDomains?.has(key));
+
+    // Other findings on this same ADD COLUMN that still build an index or scan the table.
+    // A constant or stable DEFAULT is metadata-only by itself, but the statement as a whole
+    // is not instant while one of these is present, so that finding must not say it is.
+    const scanCompanions: string[] = [];
+    if (inlineUnique) scanCompanions.push('add-column-inline-unique');
+    if (inlineChecks.length > 0) scanCompanions.push('add-column-inline-check');
+    if (isConstrainedDomain) scanCompanions.push('add-column-constrained-domain');
 
     // Case 1: NOT NULL without DEFAULT → HIGH
     if (hasNotNull && !hasDefault) {
@@ -251,16 +384,26 @@ export function checkAddColumn(
           lockMode: LockMode.ACCESS_EXCLUSIVE,
           blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
           risk: RiskLevel.LOW,
-          message: defaultKind === 'constant'
-            ? `ADD COLUMN "${colDef.colname}" with constant DEFAULT: instant metadata-only on PG11+ (ACCESS EXCLUSIVE lock is brief)${notNullNote}`
-            : `ADD COLUMN "${colDef.colname}" with stable DEFAULT: instant metadata-only on PG11+ (ACCESS EXCLUSIVE lock is brief)${notNullNote}`,
+          message: scanCompanions.length > 0
+            ? `ADD COLUMN "${colDef.colname}" with ${defaultKind} DEFAULT: the DEFAULT itself is stored as metadata only on PG11+ (no rewrite for the default), but this statement is not instant because it still builds an index or scans the table under ACCESS EXCLUSIVE lock, see ${scanCompanions.join(', ')}${notNullNote}`
+            : defaultKind === 'constant'
+              ? `ADD COLUMN "${colDef.colname}" with constant DEFAULT: instant metadata-only on PG11+ (ACCESS EXCLUSIVE lock is brief)${notNullNote}`
+              : `ADD COLUMN "${colDef.colname}" with stable DEFAULT: instant metadata-only on PG11+ (ACCESS EXCLUSIVE lock is brief)${notNullNote}`,
           ruleId: defaultKind === 'constant' ? 'add-column-constant-default' : 'add-column-stable-default',
-          safeRewrite: {
-            description: 'Safe: instant metadata-only on Postgres 11+',
-            steps: [
-              `-- This is safe on Postgres 11+: the DEFAULT is stored metadata-only.`,
-            ],
-          },
+          safeRewrite: scanCompanions.length > 0
+            ? {
+                description: 'The DEFAULT is metadata-only on Postgres 11+; the remaining work is in the other finding(s) on this statement',
+                steps: [
+                  `-- The DEFAULT itself is stored metadata-only on Postgres 11+.`,
+                  `-- Follow the safe rewrite of ${scanCompanions.join(', ')} for the index build or scan that remains.`,
+                ],
+              }
+            : {
+                description: 'Safe: instant metadata-only on Postgres 11+',
+                steps: [
+                  `-- This is safe on Postgres 11+: the DEFAULT is stored metadata-only.`,
+                ],
+              },
         });
       } else if (defaultKind === 'volatile') {
         // Volatile default causes a table rewrite.
@@ -331,8 +474,6 @@ export function checkAddColumn(
     // Type-specific checks on ADD COLUMN
     const typeName = getTypeName(colDef.typeName);
 
-    const typeKeys = typeLookupKeys(colDef.typeName);
-    const isConstrainedDomain = typeKeys.some((key) => config.constrainedDomains?.has(key));
     if (isConstrainedDomain) {
       results.push({
         statement: stmt.sql,
@@ -351,7 +492,7 @@ export function checkAddColumn(
           ],
         },
       });
-    } else if (isPotentialCustomType(colDef.typeName) && !typeKeys.some((key) => config.knownCustomTypes?.has(key))) {
+    } else if (isPotentialCustomType(colDef.typeName) && !knownTypeLookupKeys(typeParts).some((key) => config.knownCustomTypes?.has(key))) {
       results.push({
         statement: stmt.sql,
         statementPreview: makePreview(stmt.sql),
@@ -408,11 +549,22 @@ export function checkAddColumn(
       });
     }
 
-    // ADD COLUMN with GENERATED ALWAYS AS ... STORED - table rewrite
-    const hasStoredGenerated = constraints.some(
+    // ADD COLUMN with GENERATED ALWAYS AS (expr): the kind decides the cost.
+    //
+    // STORED rewrites the table to compute and store the value. VIRTUAL
+    // (PostgreSQL 18, and the default kind when the keyword is omitted) stores
+    // nothing: ATExecAddColumn only sets AT_REWRITE_DEFAULT_VAL when
+    // `colDef->generated != ATTRIBUTE_GENERATED_VIRTUAL` (REL_18_STABLE
+    // src/backend/commands/tablecmds.c). VIRTUAL is PG18-only syntax, so
+    // a VIRTUAL statement can only ever run on a server that does not rewrite.
+    // A parse tree without generated_kind (libpg-query 17 and older) can only be
+    // STORED, so an absent kind is treated as STORED: never silently pass a
+    // potential rewrite.
+    const generated = constraints.find(
       (con) => con.Constraint.contype === 'CONSTR_GENERATED',
     );
-    if (hasStoredGenerated) {
+    if (generated && generated.Constraint.generated_kind !== 'v') {
+      const virtualAvailable = config.minPostgresVersion >= 18;
       results.push({
         statement: stmt.sql,
         statementPreview: makePreview(stmt.sql),
@@ -422,15 +574,26 @@ export function checkAddColumn(
         risk: RiskLevel.HIGH,
         message: `ADD COLUMN "${colDef.colname}" with GENERATED ALWAYS AS ... STORED: causes a full table rewrite under ACCESS EXCLUSIVE lock`,
         ruleId: 'add-column-stored-generated',
-        safeRewrite: {
-          description: 'Add a regular column, create a trigger to compute the value, backfill in batches',
-          steps: [
-            `-- 1. Add a regular column:`,
-            `ALTER TABLE ${tableName} ADD COLUMN ${colDef.colname} <type>;`,
-            `-- 2. Create a trigger to compute the value for new rows`,
-            `-- 3. Backfill existing rows out-of-band in batches`,
-          ],
-        },
+        safeRewrite: virtualAvailable
+          ? {
+              description: 'On PostgreSQL 18+, use a VIRTUAL generated column (no rewrite, computed on read), or add a regular column, compute it with a trigger, and backfill in batches',
+              steps: [
+                `-- Option A (PG18+, computed at read time, cannot be indexed directly):`,
+                `ALTER TABLE ${tableName} ADD COLUMN ${colDef.colname} <type> GENERATED ALWAYS AS (<expression>) VIRTUAL;`,
+                `-- Option B (value must be stored):`,
+                `ALTER TABLE ${tableName} ADD COLUMN ${colDef.colname} <type>;`,
+                `-- Create a trigger to compute the value for new rows, then backfill existing rows out-of-band in batches`,
+              ],
+            }
+          : {
+              description: 'Add a regular column, create a trigger to compute the value, backfill in batches',
+              steps: [
+                `-- 1. Add a regular column:`,
+                `ALTER TABLE ${tableName} ADD COLUMN ${colDef.colname} <type>;`,
+                `-- 2. Create a trigger to compute the value for new rows`,
+                `-- 3. Backfill existing rows out-of-band in batches`,
+              ],
+            },
       });
     }
   }
@@ -448,98 +611,8 @@ function getTypeName(tn?: TypeName): string {
   return tn.names[tn.names.length - 1]?.String?.sval ?? '';
 }
 
-function typeLookupKeys(tn?: TypeName): string[] {
-  const parts = (tn?.names ?? [])
-    .map((part) => part.String?.sval)
-    .filter((part): part is string => Boolean(part));
-  if (parts.length === 0) return [];
-  const exact = parts.join('.').toLowerCase();
-  const bare = parts[parts.length - 1].toLowerCase();
-  return exact === bare ? [bare] : [exact, bare];
-}
-
 function isPotentialCustomType(tn?: TypeName): boolean {
-  const parts = (tn?.names ?? [])
-    .map((part) => part.String?.sval)
-    .filter((part): part is string => Boolean(part));
+  const parts = typeNameParts(tn);
   if (parts.length === 0) return false;
-  if (parts.length > 1 && (parts[0] === 'pg_catalog' || parts[0] === 'information_schema')) return false;
-  return !BUILTIN_TYPE_NAMES.has(parts[parts.length - 1].toLowerCase());
+  return !isBuiltinTypeParts(parts);
 }
-
-const BUILTIN_TYPE_NAMES = new Set([
-  'bool',
-  'boolean',
-  'bpchar',
-  'bytea',
-  'char',
-  'date',
-  'float4',
-  'float8',
-  'inet',
-  'int',
-  'int2',
-  'int4',
-  'int8',
-  'integer',
-  'json',
-  'jsonb',
-  'numeric',
-  'serial',
-  'serial2',
-  'serial4',
-  'serial8',
-  'bigserial',
-  'smallserial',
-  'smallint',
-  'bigint',
-  'text',
-  'time',
-  'timetz',
-  'timestamp',
-  'timestamptz',
-  'uuid',
-  'varbit',
-  'varchar',
-]);
-
-/**
- * Classify default expressions for PG11+ fast-default behavior.
- */
-function classifyDefault(expr: Record<string, unknown>): 'constant' | 'stable' | 'volatile' {
-  // Direct A_Const
-  if ('A_Const' in expr) return 'constant';
-
-  // TypeCast wrapping A_Const
-  if ('TypeCast' in expr) {
-    const cast = expr.TypeCast as { arg?: Record<string, unknown> };
-    if (cast.arg && 'A_Const' in cast.arg) return 'constant';
-  }
-
-  if ('FuncCall' in expr) {
-    const call = expr.FuncCall as { funcname?: Array<{ String?: { sval?: string } }> };
-    const functionName = call.funcname?.map((part) => part.String?.sval).filter(Boolean).join('.').toLowerCase();
-    if (functionName && STABLE_DEFAULT_FUNCTIONS.has(functionName)) return 'stable';
-  }
-
-  if ('SQLValueFunction' in expr) {
-    const sqlValue = expr.SQLValueFunction as { op?: string };
-    if (sqlValue.op && STABLE_SQL_VALUE_FUNCTIONS.has(sqlValue.op)) return 'stable';
-  }
-
-  return 'volatile';
-}
-
-const STABLE_DEFAULT_FUNCTIONS = new Set([
-  'now',
-  'transaction_timestamp',
-  'statement_timestamp',
-]);
-
-const STABLE_SQL_VALUE_FUNCTIONS = new Set([
-  'SVFOP_CURRENT_DATE',
-  'SVFOP_CURRENT_TIME',
-  'SVFOP_CURRENT_TIME_N',
-  'SVFOP_CURRENT_TIMESTAMP',
-  'SVFOP_CURRENT_TIMESTAMP_N',
-]);

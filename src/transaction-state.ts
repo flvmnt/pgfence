@@ -50,6 +50,7 @@ export function processTransactionStmt(
   state: TransactionState,
   kind: string,
   savepointName?: string,
+  chain = false,
 ): TransactionState {
   switch (kind) {
     case 'TRANS_STMT_BEGIN':
@@ -63,6 +64,9 @@ export function processTransactionStmt(
 
     case 'TRANS_STMT_COMMIT':
     case 'TRANS_STMT_ROLLBACK':
+    case 'TRANS_STMT_PREPARE': {
+      // PREPARE TRANSACTION ends the session's current transaction like COMMIT does.
+      const wasActive = state.active;
       state.depth = Math.max(0, state.depth - 1);
       if (state.depth === 0) {
         state.active = false;
@@ -72,7 +76,14 @@ export function processTransactionStmt(
         state.savepointSnapshots.clear();
         state.accessExclusiveTables.clear();
       }
+      // COMMIT/ROLLBACK AND CHAIN (PG12+) immediately opens a new transaction,
+      // so anything after it still runs inside a transaction block.
+      if (chain && wasActive && kind !== 'TRANS_STMT_PREPARE') {
+        state.depth = 1;
+        state.active = true;
+      }
       break;
+    }
 
     case 'TRANS_STMT_SAVEPOINT':
       if (savepointName) {

@@ -10,15 +10,27 @@
  * - DELETE without WHERE (ROW EXCLUSIVE, HIGH)
  * - VACUUM FULL (ACCESS EXCLUSIVE, HIGH)
  * - SET LOGGED/UNLOGGED (ACCESS EXCLUSIVE, HIGH) - full table rewrite
- * - DROP CONSTRAINT (ACCESS EXCLUSIVE, MEDIUM)
+ * - SET TABLESPACE (ACCESS EXCLUSIVE, HIGH) - copies the relation's data files
+ * - SET ACCESS METHOD (ACCESS EXCLUSIVE, HIGH) - full table rewrite
+ * - DROP CONSTRAINT (ACCESS EXCLUSIVE, MEDIUM; LOW when the analysis context shows it is a CHECK added earlier)
+ *
+ * DROP CONSTRAINT lock: AlterTableGetLockLevel (tablecmds.c, REL_17_STABLE) lists AT_DropConstraint
+ * with AccessExclusiveLock ("as DROP INDEX"). For a CHECK, ATExecDropConstraint only deletes the
+ * pg_constraint row: no table scan and no rewrite, so the lock is held briefly. pgfence can tell a
+ * constraint is a CHECK only from an earlier statement in the same run (the null-proving CHECKs
+ * tracked in the analysis context, which includes the helper CHECK of the recommended SET NOT NULL
+ * recipe); a bare name could be a foreign key, unique or primary key constraint, so everything else
+ * stays MEDIUM.
  */
 
 import type { ParsedStatement } from '../parser.js';
 import type { CheckResult } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import type { AnalysisContext } from '../analysis-context.js';
+import { relationContextKey } from '../analysis-context.js';
 
-export function checkDestructive(stmt: ParsedStatement): CheckResult[] {
+export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContext): CheckResult[] {
   const results: CheckResult[] = [];
 
   switch (stmt.nodeType) {
@@ -26,6 +38,7 @@ export function checkDestructive(stmt: ParsedStatement): CheckResult[] {
       const alterNode = stmt.node as {
         relation: { relname: string };
         cmds: Array<{ AlterTableCmd: { subtype: string; name?: string } }>;
+        objtype?: string;
       };
       const tableName = alterNode.relation?.relname ?? null;
       for (const cmd of alterNode.cmds ?? []) {
@@ -49,6 +62,35 @@ export function checkDestructive(stmt: ParsedStatement): CheckResult[] {
                 `SET lock_timeout = '2s';`,
                 `ALTER TABLE ${tableName} ${action};`,
                 `-- Retry in a loop if lock_timeout expires.`,
+              ],
+            },
+          });
+        }
+        if (subtype === 'AT_SetTableSpace' || subtype === 'AT_SetAccessMethod') {
+          const isTablespace = subtype === 'AT_SetTableSpace';
+          const target = cmd.AlterTableCmd.name ?? 'DEFAULT';
+          const action = isTablespace ? `SET TABLESPACE ${target}` : `SET ACCESS METHOD ${target}`;
+          const objectKeyword = alterNode.objtype === 'OBJECT_INDEX'
+            ? 'INDEX'
+            : alterNode.objtype === 'OBJECT_MATVIEW' ? 'MATERIALIZED VIEW' : 'TABLE';
+          results.push({
+            statement: stmt.sql,
+            statementPreview: makePreview(stmt.sql),
+            tableName,
+            lockMode: LockMode.ACCESS_EXCLUSIVE,
+            blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+            risk: RiskLevel.HIGH,
+            message: isTablespace
+              ? `${action} on "${tableName}": copies every data file of the relation to the new tablespace while holding ACCESS EXCLUSIVE lock`
+              : `${action} on "${tableName}": rewrites the entire table while holding ACCESS EXCLUSIVE lock`,
+            ruleId: isTablespace ? 'set-tablespace' : 'set-access-method',
+            safeRewrite: {
+              description: `${isTablespace ? 'SET TABLESPACE' : 'SET ACCESS METHOD'} holds ACCESS EXCLUSIVE for the whole copy. Use an online tool or schedule a maintenance window.`,
+              steps: [
+                `-- There is no non-blocking form. For large relations use pg_repack (--tablespace for moves)`,
+                `-- or run in a maintenance window with a short lock_timeout and retry:`,
+                `SET lock_timeout = '2s';`,
+                `ALTER ${objectKeyword} ${tableName} ${action};`,
               ],
             },
           });
@@ -77,14 +119,19 @@ export function checkDestructive(stmt: ParsedStatement): CheckResult[] {
         }
         if (subtype === 'AT_DropConstraint') {
           const constraintName = cmd.AlterTableCmd.name ?? '<unknown>';
+          const relationKey = relationContextKey(alterNode.relation);
+          const knownCheck = relationKey !== null
+            && context?.notNullChecks.get(relationKey)?.has(constraintName.toLowerCase()) === true;
           results.push({
             statement: stmt.sql,
             statementPreview: makePreview(stmt.sql),
             tableName,
             lockMode: LockMode.ACCESS_EXCLUSIVE,
             blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
-            risk: RiskLevel.MEDIUM,
-            message: `DROP CONSTRAINT "${constraintName}" on "${tableName}": acquires ACCESS EXCLUSIVE lock`,
+            risk: knownCheck ? RiskLevel.LOW : RiskLevel.MEDIUM,
+            message: knownCheck
+              ? `DROP CONSTRAINT "${constraintName}" on "${tableName}": drops a CHECK constraint added earlier in this run, a catalog-only change with no table scan or rewrite, but ACCESS EXCLUSIVE queues behind every running transaction. If it is the helper CHECK of a SET NOT NULL recipe whose SET NOT NULL already ran, the column stays protected by NOT NULL`
+              : `DROP CONSTRAINT "${constraintName}" on "${tableName}": acquires ACCESS EXCLUSIVE lock`,
             ruleId: 'drop-constraint',
           });
         }

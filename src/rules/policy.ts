@@ -20,6 +20,24 @@ import type { PgfenceConfig, PolicyViolation } from '../types.js';
 import type { LockMode } from '../types.js';
 import { createTransactionState, processTransactionStmt, recordLock } from '../transaction-state.js';
 import { isAlwaysTrueWhereClause } from './destructive.js';
+import { getLockStmtMode, getNonTransactionalOperation } from './session-and-server.js';
+import { mergeJoinIsTautology, unconditionalMatchedCommand } from './merge-statements.js';
+import type { MergeNode } from './merge-statements.js';
+import { findActiveDirective } from '../ignores.js';
+import type { IgnoreDirective } from '../ignores.js';
+
+/** A violation that an inline ignore comment suppressed, reported through `onSuppressed`. */
+export interface PolicySuppression {
+  ruleId: string;
+  /** Statement carrying the ignore comment. */
+  stmt?: ParsedStatement;
+  statementIndex?: number;
+  /** True for a file-level policy (missing lock_timeout and the like), which has no statement of its own. */
+  fileLevel: boolean;
+  /** The directive that suppressed it, when it can be identified. */
+  directive?: IgnoreDirective;
+}
+import { classifyDefaultExpression } from './default-volatility.js';
 
 /**
  * Parse a Postgres timeout string to milliseconds.
@@ -77,10 +95,27 @@ function isSetToValue(kind?: string): boolean {
 export function checkPolicies(
   stmts: ParsedStatement[],
   config: PgfenceConfig,
-  options?: { autoCommit?: boolean; accessExclusiveStatements?: Set<string> },
+  options?: {
+    autoCommit?: boolean;
+    accessExclusiveStatements?: Set<string>;
+    /** Called for each violation an ignore comment suppresses, so it is counted, not dropped. */
+    onSuppressed?: (suppression: PolicySuppression) => void;
+  },
 ): PolicyViolation[] {
   const violations: PolicyViolation[] = [];
   const migrationWrappedInTransaction = options?.autoCommit === false;
+
+  const stmtIgnored = (stmt: ParsedStatement, ruleId: string, statementIndex: number): boolean => {
+    if (!isIgnored(stmt, ruleId)) return false;
+    options?.onSuppressed?.({
+      ruleId,
+      stmt,
+      statementIndex,
+      fileLevel: false,
+      directive: findActiveDirective(stmt.ignoreDirectives, ruleId),
+    });
+    return true;
+  };
 
   // Index-based tracking for ordering validation (Gap 2)
   const lockTimeoutState = { active: false, index: -1 };
@@ -167,7 +202,7 @@ export function checkPolicies(
 
     // Gap 12: Transaction state machine (replaces simple txDepth counter)
     if (stmt.nodeType === 'TransactionStmt') {
-      const node = stmt.node as { kind: string; savepoint_name?: string; options?: Array<{ DefElem?: { defname: string; arg?: { String?: { sval: string } } } }> };
+      const node = stmt.node as { kind: string; chain?: boolean; savepoint_name?: string; options?: Array<{ DefElem?: { defname: string; arg?: { String?: { sval: string } } } }> };
       const savepointName = node.savepoint_name ??
         node.options?.find((o) => o.DefElem?.defname === 'savepoint_name')?.DefElem?.arg?.String?.sval;
 
@@ -176,10 +211,13 @@ export function checkPolicies(
       }
 
       const wasActive = txState.active;
-      processTransactionStmt(txState, node.kind, savepointName);
+      processTransactionStmt(txState, node.kind, savepointName, node.chain === true);
 
-      // Reset per-transaction state on commit/rollback
-      if (wasActive && !txState.active) {
+      // Reset per-transaction state on commit/rollback (including AND CHAIN,
+      // which ends the transaction before opening a fresh one)
+      const endedTransaction = node.kind === 'TRANS_STMT_COMMIT' || node.kind === 'TRANS_STMT_ROLLBACK' ||
+        node.kind === 'TRANS_STMT_PREPARE';
+      if (wasActive && (!txState.active || endedTransaction)) {
         hasAccessExclusive = false;
         accessExclusiveStmt = null;
         notValidConstraintsInTx.clear();
@@ -206,7 +244,7 @@ export function checkPolicies(
       // each statement auto-commits and locks don't compound across statements.
       if (!options?.autoCommit) {
         if (hasAccessExclusive) {
-          if (!isIgnored(stmt, 'statement-after-access-exclusive')) {
+          if (!stmtIgnored(stmt, 'statement-after-access-exclusive', i)) {
             violations.push({
               ruleId: 'statement-after-access-exclusive',
               message: `Multiple statements holding ACCESS EXCLUSIVE lock in same transaction: "${makePreview(stmt.sql, 60)}" runs while ACCESS EXCLUSIVE is already held from "${accessExclusiveStmt}". This compounds the lock duration, blocking all reads and writes for the entire transaction.`,
@@ -229,7 +267,7 @@ export function checkPolicies(
       if (tableName && lockMode) {
         const result = recordLock(txState, tableName, lockMode);
         if (result.wideLockWindow) {
-          if (!isIgnored(stmt, 'wide-lock-window')) {
+          if (!stmtIgnored(stmt, 'wide-lock-window', i)) {
             violations.push({
               ruleId: 'wide-lock-window',
               message: `Wide lock window: ACCESS EXCLUSIVE locks held on multiple tables ("${result.previousTable}" and "${tableName}") in the same transaction. This multiplies the blast radius of lock contention.`,
@@ -266,7 +304,7 @@ export function checkPolicies(
         if (c.subtype === 'AT_ValidateConstraint' && c.name) {
           const key = `${tbl}.${c.name}`;
           if (notValidConstraintsInTx.has(key)) {
-            if (!isIgnored(stmt, 'not-valid-validate-same-tx')) {
+            if (!stmtIgnored(stmt, 'not-valid-validate-same-tx', i)) {
               violations.push({
                 ruleId: 'not-valid-validate-same-tx',
                 message: `NOT VALID + VALIDATE CONSTRAINT "${c.name}" in same transaction: this defeats the purpose of NOT VALID because the table scan runs while the ADD CONSTRAINT lock is still held`,
@@ -283,7 +321,7 @@ export function checkPolicies(
     // Operations that require autocommit must not run inside explicit transactions.
     if (statementRunsInTransaction) {
       const autocommitOnlyOp = getAutocommitOnlyOperation(stmt, config.minPostgresVersion);
-      if (autocommitOnlyOp && !isIgnored(stmt, 'concurrent-in-transaction')) {
+      if (autocommitOnlyOp && !stmtIgnored(stmt, 'concurrent-in-transaction', i)) {
         violations.push({
           ruleId: 'concurrent-in-transaction',
           message: `${autocommitOnlyOp} inside a transaction: this will fail at runtime`,
@@ -291,6 +329,39 @@ export function checkPolicies(
           severity: 'error',
           statementIndex: i,
         });
+      }
+    }
+
+    // Statements PostgreSQL refuses to run inside a transaction block (VACUUM, ALTER SYSTEM,
+    // CREATE/DROP DATABASE and TABLESPACE, multi-table CLUSTER, REINDEX SCHEMA/DATABASE/SYSTEM, ...).
+    // The CONCURRENTLY forms are reported by concurrent-in-transaction above.
+    if (statementRunsInTransaction) {
+      const nonTransactionalOp = getNonTransactionalOperation(stmt);
+      if (nonTransactionalOp && !isIgnored(stmt, 'non-transactional-in-transaction')) {
+        violations.push({
+          ruleId: 'non-transactional-in-transaction',
+          message: `${nonTransactionalOp} inside a transaction: PostgreSQL refuses to run it in a transaction block, so this migration will fail at runtime`,
+          suggestion: 'Move the statement to its own migration that runs outside BEGIN/COMMIT, or mark that migration as non-transactional in your migration runner',
+          severity: 'error',
+          statementIndex: i,
+        });
+      }
+    }
+
+    // MERGE with an always-true ON condition and an unconditional WHEN MATCHED THEN UPDATE touches
+    // every matched row, like UPDATE without WHERE.
+    if (stmt.nodeType === 'MergeStmt') {
+      const mergeNode = stmt.node as MergeNode;
+      if (unconditionalMatchedCommand(mergeNode) === 'CMD_UPDATE' && mergeJoinIsTautology(mergeNode)) {
+        if (!isIgnored(stmt, 'update-in-migration')) {
+          violations.push({
+            ruleId: 'update-in-migration',
+            message: 'MERGE with an always-true ON condition and an unconditional WHEN MATCHED THEN UPDATE in migration: this still updates every matched row and should run out-of-band in batches',
+            suggestion: 'Move data backfill to an out-of-band job using batched UPDATE with FOR UPDATE SKIP LOCKED',
+            severity: 'warning',
+            statementIndex: i,
+          });
+        }
       }
     }
 
@@ -302,7 +373,7 @@ export function checkPolicies(
         ? isAlwaysTrueWhereClause(updateNode.whereClause)
         : false;
       if (!hasWhere || hasTautologicalWhere) {
-        if (!isIgnored(stmt, 'update-in-migration')) {
+        if (!stmtIgnored(stmt, 'update-in-migration', i)) {
           violations.push({
             ruleId: 'update-in-migration',
             message: hasTautologicalWhere
@@ -324,10 +395,23 @@ export function checkPolicies(
       fileIgnoredRules.add(rule);
     }
   }
+  // Only called once the violation would otherwise be emitted, so a suppression is
+  // reported exactly when it hid something.
+  const fileIgnored = (ruleId: string): boolean => {
+    if (!fileIgnoredRules.has(ruleId) && !fileIgnoredRules.has('*')) return false;
+    options?.onSuppressed?.({
+      ruleId,
+      stmt: stmts[0],
+      statementIndex: 0,
+      fileLevel: true,
+      directive: findActiveDirective(stmts[0]?.ignoreDirectives, ruleId),
+    });
+    return true;
+  };
 
   // Unclosed transaction: BEGIN without matching COMMIT or ROLLBACK
   if (hadExplicitBegin && txState.active && !options?.autoCommit &&
-    !fileIgnoredRules.has('unclosed-transaction') && !fileIgnoredRules.has('*')) {
+    !fileIgnored('unclosed-transaction')) {
     violations.push({
       ruleId: 'unclosed-transaction',
       message: 'BEGIN without matching COMMIT or ROLLBACK: the transaction is left open at the end of the migration file',
@@ -338,7 +422,7 @@ export function checkPolicies(
 
   // Gap 2: lock_timeout ordering validation
   if (lockTimeoutState.active && lockTimeoutState.index >= 0 && firstDangerousIndex >= 0 && firstDangerousIndex < lockTimeoutState.index
-    && !fileIgnoredRules.has('lock-timeout-after-dangerous-statement') && !fileIgnoredRules.has('*')) {
+    && !fileIgnored('lock-timeout-after-dangerous-statement')) {
     violations.push({
       ruleId: 'lock-timeout-after-dangerous-statement',
       message: `SET lock_timeout appears AFTER the first ACCESS EXCLUSIVE statement ("${firstDangerousSql}"): the dangerous DDL runs without timeout protection`,
@@ -348,7 +432,7 @@ export function checkPolicies(
   }
 
   // Check required policies
-  if (config.requireLockTimeout && !lockTimeoutState.active && !fileIgnoredRules.has('missing-lock-timeout') && !fileIgnoredRules.has('*')) {
+  if (config.requireLockTimeout && !lockTimeoutState.active && !fileIgnored('missing-lock-timeout')) {
     violations.push({
       ruleId: 'missing-lock-timeout',
       message: 'Missing SET lock_timeout: without this, an ACCESS EXCLUSIVE lock will queue behind running queries and every new query queues behind it, causing a lock queue death spiral',
@@ -357,7 +441,7 @@ export function checkPolicies(
     });
   }
 
-  if (config.requireStatementTimeout && !statementTimeoutState.active && !fileIgnoredRules.has('missing-statement-timeout') && !fileIgnoredRules.has('*')) {
+  if (config.requireStatementTimeout && !statementTimeoutState.active && !fileIgnored('missing-statement-timeout')) {
     violations.push({
       ruleId: 'missing-statement-timeout',
       message: 'Missing SET statement_timeout: long-running operations can block other queries indefinitely',
@@ -366,7 +450,7 @@ export function checkPolicies(
     });
   }
 
-  if (!hasApplicationName && !fileIgnoredRules.has('missing-application-name') && !fileIgnoredRules.has('*')) {
+  if (!hasApplicationName && !fileIgnored('missing-application-name')) {
     violations.push({
       ruleId: 'missing-application-name',
       message: 'Missing SET application_name: makes it harder to identify migration locks in pg_stat_activity',
@@ -375,7 +459,7 @@ export function checkPolicies(
     });
   }
 
-  if (!hasIdleTimeout && !fileIgnoredRules.has('missing-idle-timeout') && !fileIgnoredRules.has('*')) {
+  if (!hasIdleTimeout && !fileIgnored('missing-idle-timeout')) {
     violations.push({
       ruleId: 'missing-idle-timeout',
       message: 'Missing SET idle_in_transaction_session_timeout: orphaned connections with open transactions can hold locks indefinitely',
@@ -447,7 +531,8 @@ function isAccessExclusiveStatement(stmt: ParsedStatement): boolean {
         // ENABLE/DISABLE TRIGGER takes SHARE ROW EXCLUSIVE - skip
         if (sub === 'AT_EnableTrig' || sub === 'AT_DisableTrig' ||
           sub === 'AT_EnableTrigAll' || sub === 'AT_DisableTrigAll' ||
-          sub === 'AT_EnableTrigUser' || sub === 'AT_DisableTrigUser') continue;
+          sub === 'AT_EnableTrigUser' || sub === 'AT_DisableTrigUser' ||
+          sub === 'AT_EnableReplicaTrig' || sub === 'AT_EnableAlwaysTrig') continue;
         // DETACH PARTITION CONCURRENTLY takes SHARE UPDATE EXCLUSIVE - skip
         if (sub === 'AT_DetachPartition' && cmd.AlterTableCmd.def?.PartitionCmd?.concurrent === true) continue;
         // These subtypes hold ACCESS EXCLUSIVE for significant duration
@@ -456,6 +541,7 @@ function isAccessExclusiveStatement(stmt: ParsedStatement): boolean {
           sub === 'AT_DropConstraint' ||
           sub === 'AT_AttachPartition' || sub === 'AT_DetachPartition' ||
           sub === 'AT_SetLogged' || sub === 'AT_SetUnLogged' ||
+          sub === 'AT_SetTableSpace' || sub === 'AT_SetAccessMethod' ||
           sub === 'AT_EnableRowSecurity' || sub === 'AT_DisableRowSecurity' ||
           sub === 'AT_ForceRowSecurity' || sub === 'AT_NoForceRowSecurity') {
           return true;
@@ -471,6 +557,12 @@ function isAccessExclusiveStatement(stmt: ParsedStatement): boolean {
     case 'TruncateStmt':
       return true;
     case 'RenameStmt':
+      return true;
+    case 'LockStmt':
+      // Explicit LOCK TABLE (the default mode is ACCESS EXCLUSIVE) holds the lock until commit.
+      return getLockStmtMode(stmt) === 'ACCESS EXCLUSIVE';
+    case 'AlterTableMoveAllStmt':
+      // ALTER ... ALL IN TABLESPACE ... SET TABLESPACE locks every matching relation ACCESS EXCLUSIVE.
       return true;
     case 'CreateTrigStmt':
       // CREATE TRIGGER takes SHARE ROW EXCLUSIVE, not ACCESS EXCLUSIVE
@@ -495,7 +587,7 @@ function isIgnored(stmt: ParsedStatement, ruleId: string): boolean {
   return stmt.ignoredRules?.includes('*') === true || stmt.ignoredRules?.includes(ruleId) === true;
 }
 
-function isAddColumnRewriteRisk(cmd: {
+export function isAddColumnRewriteRisk(cmd: {
   subtype: string;
   def?: {
     ColumnDef?: {
@@ -503,6 +595,7 @@ function isAddColumnRewriteRisk(cmd: {
         Constraint?: {
           contype?: string;
           raw_expr?: Record<string, unknown>;
+          generated_kind?: string;
         };
       }>;
     };
@@ -510,7 +603,9 @@ function isAddColumnRewriteRisk(cmd: {
 }): boolean {
   if (cmd.subtype !== 'AT_AddColumn') return false;
   const constraints = cmd.def?.ColumnDef?.constraints ?? [];
-  if (constraints.some((con) => con.Constraint?.contype === 'CONSTR_GENERATED')) return true;
+  // STORED generated columns rewrite the table; PG18 VIRTUAL ones do not
+  // (generated_kind 'v'). An absent kind (older parse trees) can only be STORED.
+  if (constraints.some((con) => con.Constraint?.contype === 'CONSTR_GENERATED' && con.Constraint.generated_kind !== 'v')) return true;
   if (constraints.some((con) => con.Constraint?.contype === 'CONSTR_IDENTITY')) return true;
   const hasNotNull = constraints.some((con) => con.Constraint?.contype === 'CONSTR_NOTNULL');
   const defaultConstraint = constraints.find((con) => con.Constraint?.contype === 'CONSTR_DEFAULT');
@@ -520,36 +615,8 @@ function isAddColumnRewriteRisk(cmd: {
 }
 
 function isFastDefault(expr: Record<string, unknown>): boolean {
-  if ('A_Const' in expr) return true;
-  if ('TypeCast' in expr) {
-    const cast = expr.TypeCast as { arg?: Record<string, unknown> };
-    if (cast.arg != null && 'A_Const' in cast.arg) return true;
-  }
-  if ('FuncCall' in expr) {
-    const call = expr.FuncCall as { funcname?: Array<{ String?: { sval?: string } }> };
-    const functionName = call.funcname?.map((part) => part.String?.sval).filter(Boolean).join('.').toLowerCase();
-    return functionName != null && STABLE_DEFAULT_FUNCTIONS.has(functionName);
-  }
-  if ('SQLValueFunction' in expr) {
-    const sqlValue = expr.SQLValueFunction as { op?: string };
-    return sqlValue.op != null && STABLE_SQL_VALUE_FUNCTIONS.has(sqlValue.op);
-  }
-  return false;
+  return classifyDefaultExpression(expr) !== 'volatile';
 }
-
-const STABLE_DEFAULT_FUNCTIONS = new Set([
-  'now',
-  'transaction_timestamp',
-  'statement_timestamp',
-]);
-
-const STABLE_SQL_VALUE_FUNCTIONS = new Set([
-  'SVFOP_CURRENT_DATE',
-  'SVFOP_CURRENT_TIME',
-  'SVFOP_CURRENT_TIME_N',
-  'SVFOP_CURRENT_TIMESTAMP',
-  'SVFOP_CURRENT_TIMESTAMP_N',
-]);
 
 /**
  * Extract the primary table name from a statement (for lock tracking).
@@ -598,6 +665,10 @@ function getStatementTable(stmt: ParsedStatement): string | null {
       const n = stmt.node as { relation?: { relname?: string } };
       return n.relation?.relname?.toLowerCase() ?? null;
     }
+    case 'LockStmt': {
+      const n = stmt.node as { relations?: Array<{ RangeVar?: { relname?: string } }> };
+      return n.relations?.[0]?.RangeVar?.relname?.toLowerCase() ?? null;
+    }
     default:
       return null;
   }
@@ -632,6 +703,8 @@ function getStatementLockMode(stmt: ParsedStatement): LockMode | null {
       return 'ACCESS EXCLUSIVE' as LockMode;
     case 'CreateTrigStmt':
       return 'SHARE ROW EXCLUSIVE' as LockMode;
+    case 'LockStmt':
+      return getLockStmtMode(stmt);
     default:
       return null;
   }

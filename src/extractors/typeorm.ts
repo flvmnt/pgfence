@@ -147,6 +147,22 @@ export async function extractTypeORMSQLFromSource(
           return;
         }
 
+        // EntityManager data APIs (queryRunner.manager.delete(), manager.createQueryBuilder(), ...)
+        // run SQL pgfence cannot see. Surface them instead of silently skipping.
+        const managerMethod = getManagerDataMethod(node, queryRunnerNames, managerNames);
+        if (managerMethod !== null) {
+          foundQuery = true;
+          const loc = node.loc?.start ?? { line: 0, column: 0 };
+          warnings.push({
+            filePath,
+            line: loc.line,
+            column: loc.column,
+            message: `TypeORM EntityManager API detected (manager.${managerMethod}) -- pgfence can only analyze ${upInfo.paramName}.query() raw SQL calls`,
+            unanalyzable: true,
+          });
+          return;
+        }
+
         // Check for queryRunner.query() calls
         if (isQueryRunnerQuery(node, queryRunnerNames, managerNames) || isQueryFunctionCall(node, queryFunctionNames)) {
           foundQuery = true;
@@ -288,6 +304,37 @@ function isQueryRunnerQuery(node: TSNode, queryRunnerNames: Set<string>, manager
     }
   }
   return false;
+}
+
+// EntityManager methods that issue SQL (writes, or hand back a builder/repository
+// whose later calls issue SQL). Read-only finders are deliberately not listed.
+const TYPEORM_MANAGER_DATA_METHODS = new Set([
+  'insert', 'update', 'upsert', 'delete', 'softDelete', 'restore',
+  'save', 'remove', 'softRemove', 'recover', 'increment', 'decrement', 'clear',
+  'createQueryBuilder', 'getRepository', 'getTreeRepository', 'withRepository',
+  'getCustomRepository',
+]);
+
+function getManagerDataMethod(node: TSNode, queryRunnerNames: Set<string>, managerNames: Set<string>): string | null {
+  const callee = node.callee as TSNode;
+  if (callee?.type !== 'MemberExpression') return null;
+  const prop = callee.property as TSNode;
+  if (prop?.type !== 'Identifier') return null;
+  const method = prop.name as string;
+  if (!TYPEORM_MANAGER_DATA_METHODS.has(method)) return null;
+  const obj = callee.object as TSNode;
+  // manager.delete(), where manager aliases queryRunner.manager
+  if (obj?.type === 'Identifier' && managerNames.has(obj.name as string)) return method;
+  // queryRunner.manager.delete()
+  if (obj?.type === 'MemberExpression') {
+    const innerObj = obj.object as TSNode;
+    const innerProp = obj.property as TSNode;
+    if (innerObj?.type === 'Identifier' && queryRunnerNames.has(innerObj.name as string) &&
+        innerProp?.type === 'Identifier' && (innerProp.name as string) === 'manager') {
+      return method;
+    }
+  }
+  return null;
 }
 
 function isQueryFunctionCall(node: TSNode, queryFunctionNames: Set<string>): boolean {

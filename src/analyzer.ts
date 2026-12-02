@@ -16,6 +16,7 @@ import type { ParsedStatement } from './parser.js';
 import { checkAddColumn } from './rules/add-column.js';
 import { checkCreateIndex } from './rules/create-index.js';
 import { checkAlterColumn } from './rules/alter-column.js';
+import { checkAlterConstraint } from './rules/alter-constraint.js';
 import { checkAddConstraint, checkCreateTableConstraints, checkDomainConstraint } from './rules/add-constraint.js';
 import { checkDestructive } from './rules/destructive.js';
 import { checkRenameColumn } from './rules/rename-column.js';
@@ -27,15 +28,38 @@ import { checkRefreshMatView } from './rules/refresh-matview.js';
 import { checkTrigger } from './rules/trigger.js';
 import { checkPartition } from './rules/partition.js';
 import { checkProdFootguns } from './rules/prod-footguns.js';
+import { checkDropObject } from './rules/drop-object.js';
+import { checkRenameObject } from './rules/rename-object.js';
+import { createdObjectKeys, keyAddedLater, lastKeyAddedAt } from './object-ref.js';
 import { checkPolicies } from './rules/policy.js';
+import { checkSessionAndServer } from './rules/session-and-server.js';
+import { checkTableStorage } from './rules/table-storage.js';
+import { checkFunctionSecurity } from './rules/function-security.js';
+import { checkIdentifierLength } from './rules/identifier-length.js';
+import { checkMerge } from './rules/merge-statements.js';
+import { checkMergeAlterTable } from './rules/merge-alter-table.js';
+import { checkLockHeldAcrossLongOperation } from './rules/lock-held-across-long-operation.js';
+import { resolveImplicitTransaction } from './prisma-version.js';
+import type { PrismaVersion } from './prisma-version.js';
 import { fetchTableStats } from './db-stats.js';
 import { getAnalysisHooks } from './analysis-hooks.js';
-import { getStatementTableKey } from './table-ref.js';
+import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from './table-ref.js';
 import { loadSnapshot, loadSnapshotFile } from './schema-snapshot.js';
+import { createAnalysisContext, recordStatement, startFileContext } from './analysis-context.js';
+import type { AnalysisContext } from './analysis-context.js';
+import { collectCreatedTypes } from './created-types.js';
 import { loadPlugins, runPluginRules, runPluginPolicies } from './plugins.js';
 import type { LoadedPlugins } from './plugins.js';
+import {
+  applyCheckSeverityOverrides,
+  applyPolicySeverityOverrides,
+  validateSeverityOverrides,
+} from './severity.js';
 import type { SchemaLookup } from './schema-snapshot.js';
 import { readTextMigrationFile } from './extractors/file-guards.js';
+import { createLineIndex, locateStatements, toSourceLocation } from './source-location.js';
+import { scanFileIgnores } from './ignores.js';
+import { FileSuppressions } from './suppressions.js';
 import type {
   AnalysisResult,
   CheckResult,
@@ -101,7 +125,9 @@ export async function parseExtractedStatements(
       for (const [index, piece] of extraction.statements.entries()) {
         if (!piece.trim()) continue;
         try {
-          stmts.push(...(await parseSQL(piece)));
+          const parsedPiece = await parseSQL(piece);
+          for (const parsed of parsedPiece) parsed.sourcePieceIndex = index;
+          stmts.push(...parsedPiece);
         } catch (pieceErr) {
           const message = pieceErr instanceof Error ? pieceErr.message : String(pieceErr);
           const location = sourceLocationForExtractedStatement(extraction, index);
@@ -146,6 +172,7 @@ export async function analyze(
   if (config.plugins && config.plugins.length > 0) {
     plugins = await loadPlugins(config.plugins);
   }
+  validateSeverityOverrides(config.severityOverrides, plugins);
 
   // Fetch DB stats once if needed (--db-url takes precedence, then --stats-file)
   let tableStatsMap: Map<string, TableStats> | null = null;
@@ -184,85 +211,142 @@ export async function analyze(
 
   const results: AnalysisResult[] = [];
 
-  // Gap 8: Cross-file migration state - track tables created across files
-  // so that operations on newly-created tables in later files are suppressed.
-  const crossFileCreatedTables = new Set<string>();
-  const crossFileWrittenTables = new Set<string>();
+  // Facts established by earlier statements (partitioned tables, validated
+  // null-proving CHECKs, dropped indexes). These are facts about the database, not
+  // "this table is new" suppression, so they may persist across files in the batch.
+  const analysisContext = createAnalysisContext();
+  // Custom types / constrained domains created by earlier files of the same batch. Like the
+  // analysis context these are facts (the type exists once that migration ran), not suppression.
+  const crossFileKnownTypes = new Set<string>();
+  const crossFileConstrainedDomains = new Set<string>();
+  // package.json lookups for Prisma version detection, shared by the files of this run.
+  const prismaVersionCache = new Map<string, PrismaVersion | null>();
 
   for (const filePath of filePaths) {
+    startFileContext(analysisContext);
     // A file that cannot be READ is a hard error (the caller passed a bad path)
     // and intentionally rejects. A SOURCE parse error inside an ORM extractor is
     // handled per-file (surfaced as an unanalyzable warning) by the extractor
     // itself, so one malformed .ts/.js migration cannot abort the whole batch.
     const extraction = await extractSQL(filePath, config);
     const stmts = await parseExtractedStatements(extraction, filePath);
-    const constrainedDomains = collectConstrainedDomains(stmts);
+    // Position of every statement in the ORIGINAL file (not the extracted SQL), pointing
+    // at its first real token rather than at the whitespace or comments before it.
+    const lineIndex = createLineIndex(extraction.sourceText ?? extraction.sql);
+    const locations = locateStatements(extraction, stmts).map((source) =>
+      toSourceLocation(lineIndex, source.start, source.end),
+    );
+    // Types and domains created by this migration (or an earlier file of the same
+    // batch) are resolvable: an enum/composite/range is never a constrained domain.
+    const fileTypes = collectCreatedTypes(stmts, {
+      knownTypes: new Set<string>([...crossFileKnownTypes, ...(snapshotDomainInfo?.knownCustomTypes ?? [])]),
+      constrainedDomains: new Set<string>([
+        ...crossFileConstrainedDomains,
+        ...(snapshotDomainInfo?.constrainedDomains ?? []),
+      ]),
+    });
+    for (const domain of fileTypes.constrainedDomains) crossFileConstrainedDomains.add(domain);
+    for (const type of fileTypes.knownTypes) crossFileKnownTypes.add(type);
+    const constrainedDomains = new Set<string>(crossFileConstrainedDomains);
     for (const domain of snapshotDomainInfo?.constrainedDomains ?? []) {
       constrainedDomains.add(domain);
     }
-    const knownCustomTypes = snapshotDomainInfo?.knownCustomTypes;
+    const knownCustomTypes = (snapshotDomainInfo || crossFileKnownTypes.size > 0)
+      ? new Set<string>([...(snapshotDomainInfo?.knownCustomTypes ?? []), ...crossFileKnownTypes])
+      : undefined;
     const ruleConfig: PgfenceConfig = (constrainedDomains.size > 0 || knownCustomTypes)
       ? { ...config, constrainedDomains, knownCustomTypes }
       : config;
     let unanalyzableParsedStatementCount = 0;
 
+    // Ignore comments and baseline suppression are recorded, never silent: every suppressed
+    // finding ends up on this file's result, and so does every ignore that is not working.
+    const suppressions = new FileSuppressions(filePath, extraction.sourceRanges === undefined, config);
+    const fileIgnores = scanFileIgnores(extraction.sourceText ?? extraction.sql);
+
     // Track tables created in this migration for visibility logic (Eugene's pattern).
     // Operations on newly-created tables don't need safety warnings since
     // the table has no existing data or concurrent readers.
-    // Gap 8: merge cross-file created tables from earlier files in the batch.
-    const createdTables = new Set<string>(crossFileCreatedTables);
-    const writtenTables = new Set<string>(crossFileWrittenTables);
+    // Deliberately per-file: in CI each migration file is applied at a different time to
+    // a database where earlier migrations have already run and the table holds data, so a
+    // table created in an EARLIER file of the batch is NOT new when a later file touches it.
+    const createdTables = new Set<string>();
+    const writtenTables = new Set<string>();
+
+    // Cross-statement rules (a finding is attached to one statement of the run)
+    const fileLevelChecks = checkMergeAlterTable(stmts);
 
     // Apply statement-level rules (respecting inline ignore directives + visibility logic)
-    const checks: CheckResult[] = [];
-    for (const stmt of stmts) {
+    let checks: CheckResult[] = [];
+    // Non-table objects (views, sequences, types, functions, ...) created earlier in THIS file,
+    // so dropping them again is recognised as migration-local.
+    const createdObjects = new Set<string>();
+    const keyAddedAt = lastKeyAddedAt(stmts);
+    for (const [stmtIndex, stmt] of stmts.entries()) {
       const stmtTableKey = getStatementTableKey(stmt);
-      if (stmt.nodeType === 'CreateStmt' && stmtTableKey) {
-        createdTables.add(stmtTableKey);
-        crossFileCreatedTables.add(stmtTableKey);
+      for (const key of createdObjectKeys(stmt)) createdObjects.add(key);
+      const visibilityKeys = getVisibilityTableKeys(stmt);
+      // CREATE TABLE IF NOT EXISTS is a no-op when the table already exists, so it does
+      // not prove the table is new: later statements on it keep their findings.
+      if (stmt.nodeType === 'CreateStmt' && (stmt.node as { if_not_exists?: boolean }).if_not_exists !== true) {
+        for (const key of visibilityKeys) {
+          createdTables.add(key);
+        }
       }
-      if (stmtTableKey && isDataModifyingStatement(stmt)) {
-        writtenTables.add(stmtTableKey);
-        crossFileWrittenTables.add(stmtTableKey);
+      if (isDataModifyingStatement(stmt)) {
+        for (const key of visibilityKeys) {
+          writtenTables.add(key);
+        }
       }
 
       // Flag DO blocks, functions, and procedures as unanalyzable for coverage stats
+      // (the body is opaque). A CREATE FUNCTION statement itself is still checked below
+      // for properties visible in its header, such as SECURITY DEFINER.
       if (stmt.nodeType === 'DoStmt' || stmt.nodeType === 'CreateFunctionStmt' || stmt.nodeType === 'CreateProcedureStmt') {
-        // Compute actual line from statement offset in extracted SQL
-        const prefix = extraction.sql.slice(0, stmt.startOffset);
-        const lineNum = prefix.split('\n').length;
-        const lastNl = prefix.lastIndexOf('\n');
-        const colNum = stmt.startOffset - lastNl;
+        // Line of the statement's first real token in the original file. Extraction
+        // warnings carry 0-based columns (as the AST extractors report them).
+        const location = locations[stmtIndex];
         extraction.warnings.push({
           message: `Unanalyzable dynamic SQL block detected, manual review required`,
           filePath,
-          line: lineNum,
-          column: colNum,
+          line: location.startLine,
+          column: location.startColumn - 1,
           unanalyzable: true,
         });
         unanalyzableParsedStatementCount++;
-        continue;
+        if (stmt.nodeType === 'DoStmt') continue;
       }
 
-      const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup);
+      const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup, createdObjects, analysisContext);
+      builtInChecks.push(...(fileLevelChecks.get(stmt) ?? []));
+      recordStatement(analysisContext, stmt);
       // Gap 14: Run plugin rules alongside built-in rules
-      if (plugins.rules.length > 0) {
+      if (plugins.rules.length > 0 && stmt.nodeType !== 'CreateFunctionStmt') {
         builtInChecks.push(...runPluginRules(plugins.rules, stmt, config, extraction.warnings, filePath));
       }
-      const rawChecks = filterByRulesConfig(builtInChecks, config.rules);
+      const rawChecks = applyCheckSeverityOverrides(
+        filterByRulesConfig(builtInChecks, config.rules),
+        config.severityOverrides,
+      );
       for (const check of rawChecks) {
+        // A keyless CREATE TABLE is fine when the same file adds a primary key (or replica identity) afterwards.
+        if (check.ruleId === 'create-table-no-primary-key' && keyAddedLater(keyAddedAt, check.tableName, stmtIndex)) continue;
+        // Filter: visibility logic - skip warnings for tables created in this migration
+        // (but best-practice checks with appliesToNewTables still fire). Done before the
+        // ignore check so an ignore only counts as "used" when it hid a finding that
+        // would otherwise have been reported.
+        const visibilityKey = getCheckVisibilityKey(stmt, check.tableName);
+        if (visibilityKey && createdTables.has(visibilityKey) && !writtenTables.has(visibilityKey) && !check.appliesToNewTables) continue;
         // Filter: inline ignore directives
         // '*' = suppress all (bare -- pgfence-ignore), or match specific ruleId
-        if (stmt.ignoredRules?.includes('*') || stmt.ignoredRules?.includes(check.ruleId)) continue;
-        // Filter: visibility logic - skip warnings for tables created in this migration
-        // (but best-practice checks with appliesToNewTables still fire)
-        if (stmtTableKey && createdTables.has(stmtTableKey) && !writtenTables.has(stmtTableKey) && !check.appliesToNewTables) continue;
+        if (suppressions.suppressCheckInline(stmt, check)) continue;
         if (stmtTableKey && check.tableName) {
           const checkTable = check.tableName.toLowerCase();
           if (stmtTableKey === checkTable || stmtTableKey.endsWith(`.${checkTable}`)) {
             check.tableKey = stmtTableKey;
           }
         }
+        check.location ??= locations[stmtIndex];
         checks.push(check);
       }
     }
@@ -276,15 +360,61 @@ export async function analyze(
           .map((check) => check.statement),
       );
       const builtInPolicies = checkPolicies(stmts, config, {
-        autoCommit: extraction.autoCommit,
+        // `assume-in-transaction`: the migration runner wraps each file in a transaction.
+        // A file that says otherwise itself (TypeORM `transaction = false`) wins.
+        autoCommit: extraction.autoCommit ?? (config.assumeInTransaction ? false : undefined),
         accessExclusiveStatements,
+        onSuppressed: suppressions.policySuppressed,
       });
       // Gap 14: Run plugin policies alongside built-in policies
       if (plugins.policies.length > 0) {
         builtInPolicies.push(...runPluginPolicies(plugins.policies, stmts, config, extraction.warnings, filePath));
       }
-      policyViolations = filterByRulesConfig(builtInPolicies, config.rules);
+      policyViolations = applyPolicySeverityOverrides(
+        filterByRulesConfig(builtInPolicies, config.rules),
+        config.severityOverrides,
+      );
+      // Carry the triggering statement's text and location so fingerprints and baselines
+      // identify the violation by what it is about, not by its position in the file.
+      for (const violation of policyViolations) {
+        const stmtIndex = violation.statementIndex;
+        if (stmtIndex == null || stmtIndex < 0 || stmtIndex >= stmts.length) continue;
+        violation.statement ??= stmts[stmtIndex].sql;
+        violation.location ??= locations[stmtIndex];
+      }
+
+      // Computed after the policy pass on purpose: this finding is attached to the long
+      // statement, which must not be mistaken for an ACCESS EXCLUSIVE statement by the
+      // lock_timeout ordering policy above. It gets the same severity overrides, inline
+      // ignores and source location as every other check.
+      const lockHeldFindings = checkLockHeldAcrossLongOperation(stmts, {
+        // Same transaction assumption as the policy pass above, including assume-in-transaction.
+        autoCommit: extraction.autoCommit ?? (config.assumeInTransaction ? false : undefined),
+        implicitTransaction: await resolveImplicitTransaction(extraction.format, filePath, config.prismaVersion, prismaVersionCache),
+      });
+      for (const finding of lockHeldFindings) {
+        const [check] = applyCheckSeverityOverrides(filterByRulesConfig([finding.check], config.rules), config.severityOverrides);
+        if (!check) continue;
+        const longStmt = stmts[finding.statementIndex];
+        if (longStmt && suppressions.suppressCheckInline(longStmt, check)) continue;
+        check.location ??= locations[finding.statementIndex];
+        checks.push(check);
+      }
     }
+
+    // File-level ignore comments, then the baseline. Both only ever remove checks and
+    // policy violations; extraction warnings (UNKNOWN statements) are never suppressed.
+    checks = suppressions.applyFileIgnores(checks, 'check', fileIgnores);
+    policyViolations = suppressions.applyFileIgnores(policyViolations, 'policy', fileIgnores);
+    if (config.baseline) {
+      const baselined = suppressions.applyBaseline(checks, policyViolations, config.baseline);
+      checks = baselined.checks;
+      policyViolations = baselined.violations;
+    }
+    const ignoreDiagnostics = suppressions.diagnostics([
+      ...stmts.flatMap((stmt) => stmt.ignoreDirectives ?? []),
+      ...fileIgnores,
+    ]);
 
     // Adjust risk if DB stats available
     if (tableStatsMap) {
@@ -326,6 +456,8 @@ export async function analyze(
       extractionWarnings: extraction.warnings.length > 0 ? extraction.warnings : undefined,
       tableStats: allTableStats,
       detectedFormat: extraction.format === 'auto' ? undefined : extraction.format,
+      ...(suppressions.suppressed.length > 0 ? { suppressed: suppressions.suppressed } : {}),
+      ...(ignoreDiagnostics.length > 0 ? { ignoreDiagnostics } : {}),
     });
   }
 
@@ -334,26 +466,6 @@ export async function analyze(
   }
 
   return results;
-}
-
-function collectConstrainedDomains(stmts: ParsedStatement[]): Set<string> {
-  const domains = new Set<string>();
-  for (const stmt of stmts) {
-    if (stmt.nodeType !== 'CreateDomainStmt') continue;
-    const node = stmt.node as {
-      domainname?: Array<{ String?: { sval?: string } }>;
-      constraints?: Array<{ Constraint?: { contype?: string } }>;
-    };
-    const hasConstraint = (node.constraints ?? []).some((constraint) => constraint.Constraint?.contype != null);
-    if (!hasConstraint) continue;
-    const names = (node.domainname ?? [])
-      .map((part) => part.String?.sval)
-      .filter((part): part is string => Boolean(part));
-    if (names.length === 0) continue;
-    domains.add(names.join('.').toLowerCase());
-    domains.add(names[names.length - 1].toLowerCase());
-  }
-  return domains;
 }
 
 function collectSnapshotDomainInfo(schemaLookup: SchemaLookup): {
@@ -403,24 +515,34 @@ export function applyRules(
   stmt: ParsedStatement,
   config: PgfenceConfig,
   schemaLookup?: SchemaLookup,
+  createdObjects?: ReadonlySet<string>,
+  context?: AnalysisContext,
 ): CheckResult[] {
   const results: CheckResult[] = [];
   results.push(...checkAddColumn(stmt, config));
-  results.push(...checkCreateIndex(stmt, schemaLookup));
-  results.push(...checkAlterColumn(stmt, config, schemaLookup));
+  results.push(...checkCreateIndex(stmt, schemaLookup, context));
+  results.push(...checkAlterColumn(stmt, config, schemaLookup, context));
   results.push(...checkAddConstraint(stmt));
+  results.push(...checkAlterConstraint(stmt));
   results.push(...checkCreateTableConstraints(stmt));
-  results.push(...checkDestructive(stmt));
+  results.push(...checkDestructive(stmt, context));
   results.push(...checkRenameColumn(stmt, config));
   results.push(...checkBestPractices(stmt));
-  results.push(...checkPreferRobustStmts(stmt));
+  results.push(...checkPreferRobustStmts(stmt, context, schemaLookup));
   results.push(...checkAlterEnum(stmt, config));
   results.push(...checkReindex(stmt, config.minPostgresVersion));
   results.push(...checkRefreshMatView(stmt));
   results.push(...checkTrigger(stmt));
   results.push(...checkPartition(stmt, config));
   results.push(...checkProdFootguns(stmt));
+  results.push(...checkDropObject(stmt, createdObjects));
+  results.push(...checkRenameObject(stmt, config));
   results.push(...checkDomainConstraint(stmt));
+  results.push(...checkSessionAndServer(stmt));
+  results.push(...checkTableStorage(stmt));
+  results.push(...checkFunctionSecurity(stmt));
+  results.push(...checkIdentifierLength(stmt));
+  results.push(...checkMerge(stmt));
   return results;
 }
 

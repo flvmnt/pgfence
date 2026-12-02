@@ -8,16 +8,28 @@
  *
  * See: https://docs.gitlab.com/ci/testing/code_quality/
  *
- * Note: CheckResult does not carry line numbers, so all findings report line 1.
- * This matches the SARIF reporter's behavior (same upstream limitation).
+ * Statement findings report the line of the statement in the original migration file
+ * (the line of the query call for ORM migrations). Findings with no known position, such
+ * as file-level policy violations, report line 1. Fingerprints are shared with the JSON
+ * and SARIF outputs and do not depend on line numbers.
+ *
+ * The Code Quality format is a bare array of violations with no run-level field, so the
+ * governance summary (suppressions, baselines, excludes, severity overrides) cannot live
+ * in this artifact without inventing fields that make the report invalid. It is written to
+ * stderr by the CLI instead; capture it in the CI log or use `--output json` or
+ * `--output sarif`, which carry it in the artifact.
  */
 
-import { createHash } from 'node:crypto';
-import path from 'node:path';
-import type { AnalysisResult } from '../types.js';
+import type { AnalysisResult, SourceLocation } from '../types.js';
 import { RiskLevel } from '../types.js';
 import { countUnanalyzable, formatCoverageLine, summarizeCoverage } from './coverage.js';
 import { checksForReport } from './checks.js';
+import {
+  EXTRACTION_WARNING_RULE_ID,
+  fingerprintFile,
+  hashFingerprint,
+  normalizeReportPath,
+} from './findings.js';
 
 type GitLabSeverity = 'info' | 'minor' | 'major' | 'critical' | 'blocker';
 
@@ -28,7 +40,7 @@ interface GitLabViolation {
   severity: GitLabSeverity;
   location: {
     path: string;
-    lines: { begin: number };
+    lines: { begin: number; end?: number };
   };
 }
 
@@ -42,91 +54,68 @@ function riskToSeverity(risk: RiskLevel): GitLabSeverity {
   }
 }
 
-function fingerprint(...parts: Array<string | number>): string {
-  return createHash('sha1').update(parts.join(':')).digest('hex');
-}
-
-function normalizePath(filePath: string): string {
-  if (filePath.startsWith('/')) {
-    const relative = path.relative(process.cwd(), filePath);
-    if (!relative.startsWith('..') && !path.isAbsolute(relative)) {
-      return relative;
-    }
-  }
-  return filePath.replace(/^\.\//, '').replace(/^\//, '');
+function linesOf(location: SourceLocation | undefined): { begin: number; end?: number } {
+  if (!location) return { begin: 1 };
+  return location.endLine > location.startLine
+    ? { begin: location.startLine, end: location.endLine }
+    : { begin: location.startLine };
 }
 
 export function reportGitLab(results: AnalysisResult[]): string {
   const violations: GitLabViolation[] = [];
 
   for (const result of results) {
-    const path = normalizePath(result.filePath);
-    const fingerprintsBySeed = new Map<string, number>();
+    const filePath = normalizeReportPath(result.filePath);
+    const fingerprints = fingerprintFile(result);
 
-    const pushViolation = (
-      violation: Omit<GitLabViolation, 'fingerprint'>,
-      seed: string,
-      beginLine: number,
-    ): void => {
-      const nextOccurrence = (fingerprintsBySeed.get(seed) ?? 0) + 1;
-      fingerprintsBySeed.set(seed, nextOccurrence);
-      violations.push({
-        ...violation,
-        location: {
-          ...violation.location,
-          lines: { begin: beginLine },
-        },
-        fingerprint: fingerprint(seed, path, nextOccurrence),
-      });
-    };
-
-    let syntheticLine = 1;
-    for (const check of checksForReport(result)) {
+    for (const [index, check] of checksForReport(result).entries()) {
       const effectiveRisk = check.adjustedRisk ?? check.risk;
-      pushViolation({
+      violations.push({
         description: check.message,
         check_name: check.ruleId,
+        fingerprint: fingerprints.checks[index],
         severity: riskToSeverity(effectiveRisk),
-        location: { path, lines: { begin: 1 } },
-      }, check.ruleId, syntheticLine++);
+        location: { path: filePath, lines: linesOf(check.location) },
+      });
     }
 
-    for (const warning of result.extractionWarnings ?? []) {
-      pushViolation({
+    for (const [index, warning] of (result.extractionWarnings ?? []).entries()) {
+      violations.push({
         description: `${warning.message}${warning.unanalyzable ? ' [UNANALYZABLE]' : ''}`,
-        check_name: 'pgfence-extraction-warning',
+        check_name: EXTRACTION_WARNING_RULE_ID,
+        fingerprint: fingerprints.extractionWarnings[index],
         severity: warning.unanalyzable ? 'minor' : 'info',
-        location: { path, lines: { begin: warning.line ?? 1 } },
-      }, `${warning.filePath}:${warning.line}:${warning.column}:${warning.message}`, warning.line ?? syntheticLine++);
+        location: { path: filePath, lines: { begin: warning.line ?? 1 } },
+      });
     }
 
-    for (const v of result.policyViolations) {
-      const severity: GitLabSeverity = v.severity === 'error' ? 'critical' : 'minor';
-      const checkName = `policy-${v.ruleId}`;
-      pushViolation({
+    for (const [index, v] of result.policyViolations.entries()) {
+      violations.push({
         description: `${v.message} Fix: ${v.suggestion}`,
-        check_name: checkName,
-        severity,
-        location: { path, lines: { begin: 1 } },
-      }, checkName, syntheticLine++);
+        check_name: `policy-${v.ruleId}`,
+        fingerprint: fingerprints.policyViolations[index],
+        severity: v.severity === 'error' ? 'critical' : 'minor',
+        location: { path: filePath, lines: linesOf(v.location) },
+      });
     }
 
     // 'major', not 'info': a file that was never checked has to be able to fail a
     // realistic GitLab Code Quality threshold.
     if (result.statementCount === 0 && countUnanalyzable(result) === 0) {
-      pushViolation({
+      violations.push({
         description: '0 SQL statements found. Nothing in this file was checked.',
         check_name: 'pgfence-no-statements',
+        fingerprint: fingerprints.noStatements,
         severity: 'major',
-        location: { path, lines: { begin: 1 } },
-      }, 'pgfence-no-statements', syntheticLine++);
+        location: { path: filePath, lines: { begin: 1 } },
+      });
     }
   }
 
   const firstWarningResult = results.find((result) =>
     result.extractionWarnings?.some((warning) => typeof warning.line === 'number'),
   );
-  const firstPath = normalizePath(
+  const firstPath = normalizeReportPath(
     firstWarningResult?.filePath ?? results[0]?.filePath ?? 'pgfence-coverage',
   );
   const firstWarningLine = firstWarningResult?.extractionWarnings
@@ -137,7 +126,7 @@ export function reportGitLab(results: AnalysisResult[]): string {
     check_name: 'pgfence-coverage-summary',
     severity: coverage.analyzedNothing ? 'major' : 'info',
     location: { path: firstPath, lines: { begin: firstWarningLine ?? 1 } },
-    fingerprint: fingerprint('pgfence-coverage-summary', firstPath, 'aggregate'),
+    fingerprint: hashFingerprint('pgfence-coverage-summary', firstPath, '', 0),
   });
 
   return JSON.stringify(violations, null, 2);

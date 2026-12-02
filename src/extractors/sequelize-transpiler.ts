@@ -36,7 +36,6 @@ const SEQUELIZE_TYPE_MAP: Record<string, string> = {
   JSON: 'json',
   JSONB: 'jsonb',
   BLOB: 'bytea',
-  ARRAY: 'text[]',
   ENUM: 'text',
   HSTORE: 'hstore',
   INET: 'inet',
@@ -130,10 +129,18 @@ function resolveSequelizeType(typeNode: TSNode): string | null {
       const prop = callee.property as TSNode;
       if (prop?.type === 'Identifier') {
         const baseName = prop.name as string;
+        const args = typeNode.arguments as TSNode[];
+        // DataTypes.ARRAY(DataTypes.UUID) is uuid[]. The element type is part of
+        // the column type, so an unresolvable element type means the whole type
+        // is unresolved (never silently degraded to text[]).
+        if (baseName === 'ARRAY') {
+          if (args.length === 0) return null;
+          const element = resolveSequelizeType(args[0]);
+          return element ? `${element}[]` : null;
+        }
         const baseType = SEQUELIZE_TYPE_MAP[baseName];
         if (!baseType) return null;
 
-        const args = typeNode.arguments as TSNode[];
         if (baseName === 'STRING' && args.length > 0) {
           const len = args[0];
           if (len.type === 'Literal' && typeof len.value === 'number') {
@@ -234,6 +241,7 @@ function parseSequelizeColumnDef(
   node: TSNode,
   filePath: string,
   warnings: ExtractionWarning[],
+  warnOnUnresolvedDefault = false,
 ): string | null {
   // Simple type: DataTypes.STRING
   const simpleType = resolveSequelizeType(node);
@@ -245,6 +253,7 @@ function parseSequelizeColumnDef(
     let type = '';
     let modifiers = '';
     let unresolvedForeignKey = false;
+    let defaultNode: TSNode | null = null;
 
     for (const prop of props) {
       if (prop.type !== 'Property') continue;
@@ -264,21 +273,9 @@ function parseSequelizeColumnDef(
           }
           break;
         case 'defaultValue':
-          if (value.type === 'Literal') {
-            if (typeof value.value === 'string') modifiers += ` DEFAULT '${value.value.replace(/'/g, "''")}'`;
-            else if (typeof value.value === 'number') modifiers += ` DEFAULT ${value.value}`;
-            else if (typeof value.value === 'boolean') modifiers += ` DEFAULT ${value.value}`;
-            else if (value.value === null) modifiers += ' DEFAULT NULL';
-          } else if (value.type === 'CallExpression') {
-            const defCallee = value.callee as TSNode;
-            if (
-              defCallee?.type === 'MemberExpression' &&
-              (defCallee.property as TSNode)?.type === 'Identifier' &&
-              ((defCallee.property as TSNode).name as string) === 'literal'
-            ) {
-              modifiers += ' DEFAULT pgfence_volatile_expr()';
-            }
-          }
+          // Rendered after the loop: the column type (json vs array) decides how
+          // arrays and objects are written, and `type` may come after this key.
+          defaultNode = value;
           break;
         case 'primaryKey':
           if (value.type === 'Literal' && value.value === true) {
@@ -339,6 +336,27 @@ function parseSequelizeColumnDef(
       }
     }
 
+    if (defaultNode) {
+      const rendered = sequelizeDefaultToSql(defaultNode, type);
+      if (rendered === null) {
+        if (warnOnUnresolvedDefault) {
+          // The default decides whether ADD COLUMN is a metadata-only change or a
+          // table rewrite, so an unresolved one must not be dropped silently.
+          // Assume the worst (a non-constant default) and say so.
+          modifiers += ' DEFAULT pgfence_volatile_expr()';
+          warnings.push({
+            filePath,
+            line: defaultNode.loc?.start?.line ?? 0,
+            column: defaultNode.loc?.start?.column ?? 0,
+            message: 'Sequelize column defaultValue could not be statically resolved: assuming a non-constant DEFAULT, manual review required',
+            unanalyzable: true,
+          });
+        }
+      } else if (rendered !== CLIENT_SIDE_DEFAULT) {
+        modifiers += ` DEFAULT ${rendered}`;
+      }
+    }
+
     if (type && !unresolvedForeignKey) return type + modifiers;
 
     if (unresolvedForeignKey) {
@@ -359,8 +377,18 @@ function parseSequelizeColumnDef(
       message: 'Could not resolve Sequelize column type: cannot transpile',
       unanalyzable: true,
     });
+    return null;
   }
 
+  // A bare type that did not resolve (unknown DataTypes member, or an ARRAY whose
+  // element type could not be resolved) must not vanish silently.
+  warnings.push({
+    filePath,
+    line: node.loc?.start?.line ?? 0,
+    column: node.loc?.start?.column ?? 0,
+    message: 'Could not resolve Sequelize column type: cannot transpile',
+    unanalyzable: true,
+  });
   return null;
 }
 
@@ -391,7 +419,7 @@ function transpileAddColumn(args: TSNode[], filePath: string): TranspileResult {
     return { sql, warnings };
   }
 
-  const colDef = parseSequelizeColumnDef(args[2], filePath, warnings);
+  const colDef = parseSequelizeColumnDef(args[2], filePath, warnings, true);
   if (colDef) {
     sql.push(`ALTER TABLE "${tableName}" ADD COLUMN "${colName}" ${colDef}`);
   } else if (warnings.some((warning) => warning.unanalyzable)) {
@@ -460,27 +488,125 @@ function transpileRenameColumn(args: TSNode[], filePath: string): TranspileResul
   return { sql, warnings };
 }
 
+/** Marker: the default is generated client-side by Sequelize and never reaches SQL. */
+const CLIENT_SIDE_DEFAULT = Symbol('client-side-default');
+
+function quoteSqlString(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
 /**
- * Render a Sequelize column `defaultValue` AST node to a SQL default expression,
- * or null if it is not a statically resolvable literal. A Sequelize.literal()
- * is treated as a volatile expression placeholder so the analyzer still flags it.
+ * Statically evaluate a JS literal-ish AST node (literals, arrays, plain
+ * objects, template literals without expressions). Returns undefined when any
+ * part is not statically known.
  */
-function sequelizeDefaultToSql(value: TSNode): string | null {
-  if (value.type === 'Literal') {
-    if (typeof value.value === 'string') return `'${value.value.replace(/'/g, "''")}'`;
-    if (typeof value.value === 'number') return String(value.value);
-    if (typeof value.value === 'boolean') return String(value.value);
-    if (value.value === null) return 'NULL';
+function staticValue(node: TSNode): unknown {
+  switch (node.type) {
+    case 'Literal':
+      if (typeof node.value === 'string' || typeof node.value === 'number' || typeof node.value === 'boolean' || node.value === null) {
+        return node.value;
+      }
+      return undefined;
+    case 'TemplateLiteral': {
+      const text = getStringArg(node);
+      return text === null ? undefined : text;
+    }
+    case 'UnaryExpression': {
+      const arg = node.argument as TSNode;
+      if ((node.operator === '-' || node.operator === '+') && arg.type === 'Literal' && typeof arg.value === 'number') {
+        return node.operator === '-' ? -arg.value : arg.value;
+      }
+      return undefined;
+    }
+    case 'ArrayExpression': {
+      const out: unknown[] = [];
+      for (const element of node.elements as Array<TSNode | null>) {
+        if (!element) return undefined;
+        const value = staticValue(element);
+        if (value === undefined) return undefined;
+        out.push(value);
+      }
+      return out;
+    }
+    case 'ObjectExpression': {
+      const out: Record<string, unknown> = {};
+      for (const prop of node.properties as TSNode[]) {
+        if (prop.type !== 'Property' || (prop as { computed?: boolean }).computed === true) return undefined;
+        const key = prop.key as TSNode;
+        const name = key.type === 'Identifier' ? (key.name as string) : getStringArg(key);
+        if (!name) return undefined;
+        const value = staticValue(prop.value as TSNode);
+        if (value === undefined) return undefined;
+        out[name] = value;
+      }
+      return out;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function scalarToSql(value: unknown): string | null {
+  if (typeof value === 'string') return quoteSqlString(value);
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value === 'boolean') return String(value);
+  if (value === null) return 'NULL';
+  return null;
+}
+
+/**
+ * Render a Sequelize column `defaultValue` AST node to a SQL default expression.
+ * Returns CLIENT_SIDE_DEFAULT when Sequelize generates the value in JS (UUIDV1/
+ * UUIDV4) so no DEFAULT reaches the database, or null when the node is not
+ * statically resolvable. A Sequelize.literal() is treated as a volatile
+ * expression placeholder so the analyzer still flags it.
+ *
+ * `sqlType` is the already-resolved column type: arrays and plain objects are
+ * emitted as JSON text for json/jsonb columns and as Postgres array values
+ * otherwise (`[]` becomes the empty array literal '{}').
+ */
+function sequelizeDefaultToSql(value: TSNode, sqlType = ''): string | typeof CLIENT_SIDE_DEFAULT | null {
+  if (value.type === 'ArrayExpression' || value.type === 'ObjectExpression') {
+    const evaluated = staticValue(value);
+    if (evaluated === undefined) return null;
+    if (/^jsonb?$/i.test(sqlType)) return quoteSqlString(JSON.stringify(evaluated));
+    if (Array.isArray(evaluated)) {
+      if (evaluated.length === 0) return `'{}'`;
+      const elements = evaluated.map((element) => scalarToSql(element));
+      return elements.every((element): element is string => element !== null) ? `ARRAY[${elements.join(', ')}]` : null;
+    }
+    // A plain object default on a non-JSON column is not something Sequelize can render.
     return null;
   }
+
+  const scalar = scalarToSql(staticValue(value));
+  if (scalar !== null) return scalar;
+
+  if (value.type === 'MemberExpression') {
+    const prop = value.property as TSNode;
+    const name = prop?.type === 'Identifier' ? (prop.name as string) : null;
+    if (name === 'NOW') return 'now()';
+    if (name === 'UUIDV1' || name === 'UUIDV4') return CLIENT_SIDE_DEFAULT;
+    return null;
+  }
+
   if (value.type === 'CallExpression') {
     const defCallee = value.callee as TSNode;
-    if (
-      defCallee?.type === 'MemberExpression' &&
-      (defCallee.property as TSNode)?.type === 'Identifier' &&
-      ((defCallee.property as TSNode).name as string) === 'literal'
-    ) {
-      return 'pgfence_volatile_expr()';
+    const calleeProp = defCallee?.type === 'MemberExpression' ? (defCallee.property as TSNode) : null;
+    const calleeName = calleeProp?.type === 'Identifier' ? (calleeProp.name as string) : null;
+    if (calleeName === 'literal') return 'pgfence_volatile_expr()';
+    if (calleeName === 'fn') {
+      // Sequelize.fn('now'), Sequelize.fn('lower', 'ABC')
+      const callArgs = value.arguments as TSNode[];
+      const fnName = callArgs[0] ? getStringArg(callArgs[0]) : null;
+      if (!fnName || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(fnName)) return null;
+      const rendered: string[] = [];
+      for (const arg of callArgs.slice(1)) {
+        const sqlArg = scalarToSql(staticValue(arg));
+        if (sqlArg === null) return null;
+        rendered.push(sqlArg);
+      }
+      return `${fnName}(${rendered.join(', ')})`;
     }
   }
   return null;
@@ -547,7 +673,7 @@ function transpileChangeColumn(args: TSNode[], filePath: string): TranspileResul
         }
       } else if (keyName === 'defaultValue') {
         const def = sequelizeDefaultToSql(value);
-        if (def !== null) {
+        if (def !== null && def !== CLIENT_SIDE_DEFAULT) {
           sql.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" SET DEFAULT ${def}`);
           emitted = true;
         }
