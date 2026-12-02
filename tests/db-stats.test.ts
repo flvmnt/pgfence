@@ -9,8 +9,8 @@ vi.mock('pg', () => {
         end: vi.fn(),
     };
     return {
-        default: { Client: vi.fn(() => mClient) },
-        Client: vi.fn(() => mClient),
+        default: { Client: vi.fn(function () { return mClient; }) },
+        Client: vi.fn(function () { return mClient; }),
     };
 });
 
