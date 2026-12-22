@@ -10,17 +10,19 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { sqlRelation } from '../sql-names.js';
 
 export function checkRefreshMatView(stmt: ParsedStatement): CheckResult[] {
   if (stmt.nodeType !== 'RefreshMatViewStmt') return [];
 
   const node = stmt.node as {
-    relation: { relname: string };
+    relation: { schemaname?: string; relname: string };
     concurrent?: boolean;
     skipData?: boolean;
   };
 
   const viewName = node.relation?.relname ?? '<unknown>';
+  const viewSql = sqlRelation(node.relation);
 
   if (node.concurrent === true) {
     return [{
@@ -50,9 +52,9 @@ export function checkRefreshMatView(stmt: ParsedStatement): CheckResult[] {
       description: 'Use CONCURRENTLY to allow reads during refresh (requires a unique index on the materialized view)',
       steps: [
         `-- 1. Ensure a unique index exists on the materialized view:`,
-        `-- CREATE UNIQUE INDEX ON ${viewName} (...);`,
+        `-- CREATE UNIQUE INDEX ON ${viewSql} (...);`,
         `-- 2. Refresh concurrently:`,
-        `REFRESH MATERIALIZED VIEW CONCURRENTLY ${viewName};`,
+        `REFRESH MATERIALIZED VIEW CONCURRENTLY ${viewSql};`,
         `-- Note: CONCURRENTLY takes an EXCLUSIVE lock (blocks writes, allows reads)`,
       ],
     },

@@ -15,6 +15,9 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult, PgfenceConfig } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { sqlIdentifier } from '../sql-names.js';
+
+const quoteLiteral = (value: string): string => `'${value.replace(/'/g, "''")}'`;
 
 export function checkAlterEnum(
   stmt: ParsedStatement,
@@ -32,7 +35,9 @@ export function checkAlterEnum(
     skipIfNewValExists?: boolean;
   };
 
-  const typeName = node.typeName?.[node.typeName.length - 1]?.String?.sval ?? '<unknown>';
+  const typeParts = (node.typeName ?? []).map((part) => part.String?.sval).filter((part) => part !== undefined);
+  const typeName = typeParts[typeParts.length - 1] ?? '<unknown>';
+  const typeSql = typeParts.length > 0 ? typeParts.map(sqlIdentifier).join('.') : '<type>';
   const newVal = node.newVal ?? '<unknown>';
 
   const results: CheckResult[] = [];
@@ -64,7 +69,7 @@ export function checkAlterEnum(
         steps: [
           `-- 1. Deploy application code that accepts both '${node.oldVal}' and '${newVal}'.`,
           `-- 2. Search functions, views, defaults, CHECK constraints and partial indexes for the literal '${node.oldVal}' and update them in the same migration.`,
-          `ALTER TYPE "${typeName}" RENAME VALUE '${node.oldVal}' TO '${newVal}';`,
+          `ALTER TYPE ${typeSql} RENAME VALUE ${quoteLiteral(node.oldVal)} TO ${quoteLiteral(newVal)};`,
           `-- 3. Deploy application code that only uses '${newVal}'.`,
         ],
       },
@@ -127,7 +132,7 @@ export function checkAlterEnum(
         description: 'Choose an enum anchor value before adding the new label, then run ALTER TYPE with BEFORE or AFTER.',
         steps: [
           `-- Identify the existing enum label that should come before or after the new value.`,
-          `-- Re-run ALTER TYPE "${typeName}" ADD VALUE '${newVal}' with BEFORE or AFTER once the anchor label is known.`,
+          `-- Re-run ALTER TYPE ${typeSql} ADD VALUE ${quoteLiteral(newVal)} with BEFORE or AFTER once the anchor label is known.`,
           `-- Enum value positions are permanent, choose carefully before deploying.`,
         ],
       },

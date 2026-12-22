@@ -40,13 +40,16 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult, PgfenceConfig } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
-import type { SchemaLookup } from '../schema-snapshot.js';
+import type { SchemaLookup, TableSnapshot } from '../schema-snapshot.js';
+import { sqlIdentifier, sqlRelation, sqlType } from '../sql-names.js';
+import type { TypeNameNode as SqlTypeNameNode } from '../sql-names.js';
 import { getRelationKey } from '../table-ref.js';
 import type { AnalysisContext } from '../analysis-context.js';
 import { getProvingChecks } from '../analysis-context.js';
 
 interface TypeNameNode {
   names?: Array<{ String?: { sval: string } }>;
+  arrayBounds?: unknown[];
   typmods?: Array<{ A_Const?: { ival?: { ival: number } } }>;
 }
 
@@ -64,6 +67,8 @@ interface AlterTableCmd {
     def?: {
       ColumnDef?: {
         typeName?: TypeNameNode;
+        /** An explicit COLLATE clause. */
+        collClause?: unknown;
         /** The USING expression of ALTER COLUMN ... TYPE ... USING expr. */
         raw_default?: UsingExprNode;
       };
@@ -76,6 +81,10 @@ interface TargetType {
   modifier: number | null;
   /** Second type modifier (numeric scale); null when absent. */
   modifier2: number | null;
+  /** The type as SQL text, for messages. */
+  label: string;
+  /** False for an array or a type outside pg_catalog that merely shares a built-in name. */
+  isPlainBuiltin: boolean;
 }
 
 /**
@@ -99,7 +108,14 @@ function extractTargetType(def: AlterTableCmd['AlterTableCmd']['def']): TargetTy
   const firstMod = typmods[0]?.A_Const?.ival?.ival ?? null;
   const secondMod = typmods[1]?.A_Const?.ival?.ival ?? null;
 
-  return { name, modifier: firstMod, modifier2: secondMod };
+  const schema = names.length > 1 ? names[0]?.String?.sval : undefined;
+  return {
+    name,
+    modifier: firstMod,
+    modifier2: secondMod,
+    label: sqlType(typeName as SqlTypeNameNode),
+    isPlainBuiltin: (typeName.arrayBounds?.length ?? 0) === 0 && (schema === undefined || schema === 'pg_catalog'),
+  };
 }
 
 /**
@@ -132,7 +148,8 @@ function usingChangesContents(
       !castTarget ||
       castTarget.name !== target.name ||
       castTarget.modifier !== target.modifier ||
-      castTarget.modifier2 !== target.modifier2
+      castTarget.modifier2 !== target.modifier2 ||
+      castTarget.isPlainBuiltin !== target.isPlainBuiltin
     ) {
       return true;
     }
@@ -191,6 +208,10 @@ function classifyTypeChange(
     };
   }
 
+  // text[] is not text, and app.text is not pg_catalog.text: none of the rewrite-skipping
+  // conversions below apply to them.
+  if (!target.isPlainBuiltin) return null;
+
   if (name === 'text') {
     if (!sourceColumn) {
       return {
@@ -206,7 +227,7 @@ function classifyTypeChange(
     }
     return {
       risk: RiskLevel.LOW,
-      message: 'metadata-only type change (target is text, no table rewrite)',
+      message: 'TYPE text: no table rewrite (varchar and text are stored the same way)',
     };
   }
 
@@ -225,7 +246,7 @@ function classifyTypeChange(
     }
     return {
       risk: RiskLevel.LOW,
-      message: 'metadata-only type change (removing varchar length constraint, no table rewrite)',
+      message: 'TYPE varchar: no table rewrite (only the length limit is removed)',
     };
   }
 
@@ -247,13 +268,19 @@ function classifyTypeChange(
     if (sourceType === 'varchar' && sourceColumn.characterMaximumLength !== null && sourceColumn.characterMaximumLength <= modifier) {
       return {
         risk: RiskLevel.LOW,
-        message: `metadata-only type change (varchar(${sourceColumn.characterMaximumLength}) widened to varchar(${modifier}), no table rewrite)`,
+        message: `TYPE varchar(${modifier}): no table rewrite (widened from varchar(${sourceColumn.characterMaximumLength}))`,
       };
     }
     return {
       risk: RiskLevel.HIGH,
       message: `TYPE varchar(${modifier}): narrowing from ${sourceTypeLabel} may require a table rewrite`,
     };
+  }
+
+  // Dropping the precision never needs a coercion call (coerce_type_typmod in
+  // parse_coerce.c returns early for typmod -1), so existing values are kept as they are.
+  if (name === 'numeric' && modifier === null && sourceType === 'numeric') {
+    return { risk: RiskLevel.LOW, message: 'TYPE numeric: removes the precision limit, no table rewrite' };
   }
 
   if (name === 'numeric' && modifier !== null) {
@@ -286,7 +313,7 @@ function classifyTypeChange(
     if (targetScale === sourceScale && targetPrecision >= sourcePrecision) {
       return {
         risk: RiskLevel.LOW,
-        message: `metadata-only type change (numeric(${sourcePrecision},${sourceScale}) to ${targetLabel}: same scale, precision not decreased, no table rewrite)`,
+        message: `TYPE ${targetLabel}: no table rewrite (from numeric(${sourcePrecision},${sourceScale}): same scale, precision not decreased)`,
       };
     }
     const why = targetScale !== sourceScale
@@ -298,7 +325,77 @@ function classifyTypeChange(
     };
   }
 
+  // Same built-in type without modifiers on either side: nothing to convert.
+  if (sourceType === name && modifier === null && (MODIFIER_FREE_TYPES.has(name) || TIMESTAMP_TYPES.has(name))) {
+    return { risk: RiskLevel.LOW, message: `TYPE ${name}: the column already has this type, no table rewrite` };
+  }
+
+  if (sourceType !== null && modifier === null && TIMESTAMP_TYPES.has(name) && TIMESTAMP_TYPES.has(sourceType)) {
+    return {
+      risk: RiskLevel.HIGH,
+      message: `TYPE ${name}: rewrites the table unless the session TimeZone is UTC (PG12+ skips the rewrite only then; the current type is ${sourceTypeLabel})`,
+    };
+  }
+
   return null;
+}
+
+const MODIFIER_FREE_TYPES: ReadonlySet<string> = new Set([
+  'bool', 'int2', 'int4', 'int8', 'float4', 'float8', 'uuid', 'date', 'json', 'jsonb', 'bytea', 'inet', 'cidr',
+]);
+
+const TIMESTAMP_TYPES: ReadonlySet<string> = new Set(['timestamp', 'timestamptz']);
+
+/** Escapes a column name for use inside a regular expression. */
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Work a type change does even when the heap is not rewritten, all of it under
+ * ACCESS EXCLUSIVE (tablecmds.c and indexcmds.c, REL_14 to REL_19):
+ * - ATPostAlterTypeParse() re-adds every CHECK on the column, and ATRewriteTables()
+ *   then scans the table to validate it.
+ * - CheckIndexCompatible() refuses to keep an index that has an expression or a
+ *   predicate, so it is rebuilt.
+ */
+function withDependentWork(
+  classification: TypeClassification,
+  table: TableSnapshot | null,
+  colName: string,
+): TypeClassification {
+  if (classification.risk !== RiskLevel.LOW || !table) return classification;
+  const mention = new RegExp(`(^|[^A-Za-z0-9_$])"?${escapeRegExp(colName)}"?($|[^A-Za-z0-9_$])`);
+  const rebuilt = table.indexes.filter((index) => {
+    const using = index.indexDef.indexOf(' USING ');
+    const open = using >= 0 ? index.indexDef.indexOf('(', using) : -1;
+    if (open < 0) return false;
+    // The key list ends at its matching parenthesis. INCLUDE (...) and WITH (...) after it do not
+    // make PostgreSQL rebuild the index.
+    let depth = 0;
+    let close = open;
+    for (; close < index.indexDef.length; close++) {
+      if (index.indexDef[close] === '(') depth++;
+      else if (index.indexDef[close] === ')' && --depth === 0) break;
+    }
+    const keys = index.indexDef.slice(open + 1, close);
+    const isPartial = index.indexDef.indexOf(' WHERE ', close) >= 0;
+    return (keys.includes('(') || isPartial) && mention.test(index.indexDef.slice(open + 1));
+  });
+  if (rebuilt.length > 0) {
+    return {
+      risk: RiskLevel.HIGH,
+      message: `${classification.message}, but index "${rebuilt[0].indexName}" uses an expression or a WHERE clause on this column and is rebuilt under ACCESS EXCLUSIVE lock`,
+    };
+  }
+  const check = table.constraints.find((con) => con.constraintType === 'CHECK' && con.columns.includes(colName));
+  if (check) {
+    return {
+      risk: RiskLevel.MEDIUM,
+      message: `${classification.message}, but CHECK constraint "${check.constraintName}" is validated again by a full table scan under ACCESS EXCLUSIVE lock`,
+    };
+  }
+  return classification;
 }
 
 /**
@@ -323,8 +420,7 @@ const BINARY_COMPATIBLE_NOTE =
   'Provide a schema snapshot (--snapshot) so pgfence can check the current type.';
 
 function formatTargetType(target: TargetType | null): string {
-  if (!target) return '<type>';
-  return target.modifier === null ? target.name : `${target.name}(${target.modifier})`;
+  return target?.label ?? '<type>';
 }
 
 export function checkAlterColumn(
@@ -344,9 +440,29 @@ export function checkAlterColumn(
   const results: CheckResult[] = [];
   const tableName = node.relation?.relname ?? null;
   const tableKey = getRelationKey(node.relation ?? null);
+  const tableSql = sqlRelation(node.relation);
 
   for (const cmd of node.cmds ?? []) {
     const c = cmd.AlterTableCmd;
+
+    // ALTER TYPE ... ALTER ATTRIBUTE shares this subtype. A composite type stores no rows, and
+    // PostgreSQL refuses the change while a table column uses the type. CASCADE carries it to every
+    // table created with OF that type (tablecmds.c, ATTypedTableRecursion).
+    if (node.objtype === 'OBJECT_TYPE') {
+      if (c.subtype === 'AT_AlterColumnType' && c.behavior === 'DROP_CASCADE') {
+        results.push({
+          statement: stmt.sql,
+          statementPreview: makePreview(stmt.sql),
+          tableName: null,
+          lockMode: LockMode.ACCESS_EXCLUSIVE,
+          blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+          risk: RiskLevel.HIGH,
+          message: `ALTER TYPE "${tableName}" ALTER ATTRIBUTE "${c.name ?? '<unknown>'}" ... CASCADE: changes the column in every table created OF this type, under ACCESS EXCLUSIVE lock, and rewrites those tables unless the types are binary-coercible`,
+          ruleId: 'alter-column-type',
+        });
+      }
+      continue;
+    }
 
     if (c.subtype === 'AT_AlterColumnType') {
       const colName = c.name ?? '<unknown>';
@@ -354,13 +470,21 @@ export function checkAlterColumn(
       const sourceColumn = schemaLookup && tableKey
         ? schemaLookup.getColumn(tableKey, colName)
         : null;
-      const classification = classifyTypeChange(target, sourceColumn ? {
+      const typeChange = classifyTypeChange(target, sourceColumn ? {
         dataType: sourceColumn.dataType,
         udtName: sourceColumn.udtName,
         characterMaximumLength: sourceColumn.characterMaximumLength,
         numericPrecision: sourceColumn.numericPrecision,
         numericScale: sourceColumn.numericScale,
       } : null, usingChangesContents(c.def, colName, target));
+
+      const snapshotTable = schemaLookup && tableKey ? schemaLookup.getTable(tableKey) : null;
+      const classification = typeChange?.risk === RiskLevel.LOW && c.def?.ColumnDef?.collClause
+        ? {
+            risk: RiskLevel.HIGH,
+            message: `TYPE ${formatTargetType(target)} COLLATE: the table is not rewritten, but every index on this column is rebuilt under ACCESS EXCLUSIVE lock when the collation changes`,
+          }
+        : typeChange && withDependentWork(typeChange, snapshotTable, colName);
 
       if (classification) {
         let safeRewrite;
@@ -453,12 +577,12 @@ export function checkAlterColumn(
           description: 'Use CHECK constraint NOT VALID + VALIDATE to avoid full table lock',
           steps: [
             `-- Migration 1: add constraint without validating (brief ACCESS EXCLUSIVE lock)`,
-            `ALTER TABLE ${tableName} ADD CONSTRAINT chk_${colName}_nn CHECK (${colName} IS NOT NULL) NOT VALID;`,
+            `ALTER TABLE ${tableSql} ADD CONSTRAINT ${sqlIdentifier(`chk_${colName}_nn`)} CHECK (${sqlIdentifier(colName)} IS NOT NULL) NOT VALID;`,
             `-- Migration 2: validate (SHARE UPDATE EXCLUSIVE, allows reads and writes)`,
-            `ALTER TABLE ${tableName} VALIDATE CONSTRAINT chk_${colName}_nn;`,
+            `ALTER TABLE ${tableSql} VALIDATE CONSTRAINT ${sqlIdentifier(`chk_${colName}_nn`)};`,
             `-- Migration 3: the validated CHECK allows PostgreSQL to skip the full table scan`,
-            `ALTER TABLE ${tableName} ALTER COLUMN ${colName} SET NOT NULL;`,
-            `ALTER TABLE ${tableName} DROP CONSTRAINT chk_${colName}_nn;`,
+            `ALTER TABLE ${tableSql} ALTER COLUMN ${sqlIdentifier(colName)} SET NOT NULL;`,
+            `ALTER TABLE ${tableSql} DROP CONSTRAINT ${sqlIdentifier(`chk_${colName}_nn`)};`,
           ],
         },
       });
@@ -480,7 +604,7 @@ export function checkAlterColumn(
           steps: [
             `-- Set lock_timeout to bound worst-case wait time and avoid blocking concurrent traffic behind a stalled DDL.`,
             `SET lock_timeout = '2s';`,
-            `ALTER TABLE ${tableName} ALTER COLUMN ${colName} DROP NOT NULL;`,
+            `ALTER TABLE ${tableSql} ALTER COLUMN ${sqlIdentifier(colName)} DROP NOT NULL;`,
           ],
         },
       });
@@ -512,7 +636,7 @@ export function checkAlterColumn(
           description: 'Avoid rewriting under ACCESS EXCLUSIVE: introduce the new expression as a separate column, backfill it in batches, then switch readers and drop the old column.',
           steps: [
             `-- 1. Add a plain nullable column (metadata only; a STORED generated column would rewrite again).`,
-            `ALTER TABLE ${tableName} ADD COLUMN ${colName}_v2 <type>;`,
+            `ALTER TABLE ${tableSql} ADD COLUMN ${sqlIdentifier(`${colName}_v2`)} <type>;`,
             `-- 2. Keep it in sync for new writes (trigger or application code), then backfill existing rows out-of-band in batches.`,
             `-- 3. Switch application reads to ${colName}_v2, deploy, and verify.`,
             `-- 4. Drop the old column in a later migration.`,
@@ -542,7 +666,7 @@ export function checkAlterColumn(
           steps: [
             `-- Deploy writers that set "${colName}" explicitly first.`,
             `SET lock_timeout = '2s';`,
-            `ALTER TABLE ${tableName} ALTER COLUMN ${colName} DROP EXPRESSION;`,
+            `ALTER TABLE ${tableSql} ALTER COLUMN ${sqlIdentifier(colName)} DROP EXPRESSION;`,
           ],
         },
       });
@@ -579,8 +703,8 @@ export function checkAlterColumn(
           steps: [
             `SET lock_timeout = '2s';`,
             isDrop
-              ? `ALTER TABLE ${tableName} ALTER COLUMN ${colName} DROP DEFAULT;`
-              : `ALTER TABLE ${tableName} ALTER COLUMN ${colName} SET DEFAULT <new_default>;`,
+              ? `ALTER TABLE ${tableSql} ALTER COLUMN ${sqlIdentifier(colName)} DROP DEFAULT;`
+              : `ALTER TABLE ${tableSql} ALTER COLUMN ${sqlIdentifier(colName)} SET DEFAULT <new_default>;`,
             `-- Retry in a loop if lock_timeout expires.`,
           ],
         },
@@ -616,7 +740,7 @@ export function checkAlterColumn(
               ? [
                   `-- The column must already be NOT NULL (use the CHECK ... NOT VALID + VALIDATE recipe if it is not).`,
                   `-- After adding the identity, move its sequence past existing values:`,
-                  `--   SELECT setval(pg_get_serial_sequence('${tableName}', '${colName}'), (SELECT max(${colName}) FROM ${tableName}));`,
+                  `--   SELECT setval(pg_get_serial_sequence('${tableSql}', '${colName}'), (SELECT max(${sqlIdentifier(colName)}) FROM ${tableSql}));`,
                 ]
               : []),
             `SET lock_timeout = '2s';`,

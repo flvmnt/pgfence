@@ -79,11 +79,13 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'add-pk-without-using-index': L('ADD PRIMARY KEY without a pre-built index', 'Adding a primary key builds a unique index while holding an ACCESS EXCLUSIVE lock. Build the index concurrently first, then attach it with USING INDEX.'),
   'add-pk-using-index': L('ADD PRIMARY KEY USING INDEX', 'Attaches a pre-built unique index as the primary key. The attach is quick but still needs an ACCESS EXCLUSIVE lock.'),
   'create-table-exclude-constraint': L('CREATE TABLE with an EXCLUDE constraint', 'The exclusion constraint is built while the table is created, so there are no existing rows to scan. Review it as table creation.'),
+  'create-table-foreign-key': L('CREATE TABLE with a foreign key to an existing table', 'The new table is empty, so nothing is scanned, but the referenced table is locked with SHARE ROW EXCLUSIVE and its writes wait until the transaction ends. Keep the transaction short.'),
   'fk-missing-index': L('Foreign key without a supporting index', 'Without an index on the referencing columns, CASCADE actions and DELETEs on the referenced table fall back to sequential scans of the referencing table.'),
   'validate-constraint': L('VALIDATE CONSTRAINT', 'Validation scans the table without blocking reads or writes. It is the safe second step after adding a NOT VALID constraint.'),
   'drop-constraint': L('DROP CONSTRAINT', 'Dropping a constraint takes an ACCESS EXCLUSIVE lock and removes a guarantee the application may rely on.'),
   'ban-alter-domain-add-constraint': L('ALTER DOMAIN ADD CONSTRAINT', 'Validates the constraint against every column that uses the domain, blocking writes on those tables.'),
   'ban-create-domain-with-constraint': L('CREATE DOMAIN with constraints', 'Domains with constraints have poor migration support. Prefer table-level CHECK constraints.'),
+  'alter-domain-validate': L('ALTER DOMAIN SET NOT NULL / VALIDATE CONSTRAINT', 'Scans every table with a column of the domain while holding a SHARE lock on it, so writes to all of them wait.'),
 
   // Column changes
   'alter-column-type': L('ALTER COLUMN TYPE', 'Most type changes rewrite the table under an ACCESS EXCLUSIVE lock. Some widening changes are metadata-only. Use expand and contract for the rest.'),
@@ -109,6 +111,7 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'drop-schema': L('DROP SCHEMA', 'Destroys every object in the schema. Remove application references first, in a separate release.'),
   'drop-schema-cascade': L('DROP SCHEMA CASCADE', 'Irreversibly drops every object in the schema and everything that depends on them. Drop objects explicitly instead.'),
   'drop-database': L('DROP DATABASE', 'Irreversibly destroys the entire database.'),
+  'drop-owned': L('DROP OWNED BY', 'Drops every object the role owns in the database, tables and their data included. Reassign ownership first.'),
   'truncate': L('TRUNCATE', 'Takes an ACCESS EXCLUSIVE lock and removes all rows. Use batched DELETE where the table must stay available.'),
   'truncate-cascade': L('TRUNCATE CASCADE', 'Also truncates every table with a foreign key to the target, which is rarely the full set the author intended. Truncate tables explicitly.'),
   'delete-without-where': L('DELETE without WHERE', 'Deletes every row in one transaction, holding row locks and generating bloat. Delete in batches.'),
@@ -120,6 +123,7 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'replica-identity-full': L('REPLICA IDENTITY FULL', 'Logs every column of old rows on update and delete, which increases WAL volume and can slow logical replication.'),
   'inherit': L('ALTER TABLE INHERIT', 'Changes the table hierarchy and affects what queries on the parent return.'),
   'no-inherit': L('ALTER TABLE NO INHERIT', 'Changes the table hierarchy and affects what queries on the parent return.'),
+  'brief-access-exclusive': L('Catalog-only change under ACCESS EXCLUSIVE', 'OWNER TO, SET STORAGE, REPLICA IDENTITY, rules and CREATE OR REPLACE VIEW change only the catalog, but still wait for running queries and block later ones. Set a lock_timeout.'),
 
   // Row level security
   'enable-rls': L('ENABLE ROW LEVEL SECURITY', 'Changes which rows every non-owner role can see, taking effect immediately. With no policies, those roles see no rows.'),
@@ -134,6 +138,7 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'attach-partition': L('ATTACH PARTITION', 'Validates the partition constraint by scanning the partition unless a matching CHECK constraint already exists. Add the CHECK constraint first.'),
   'detach-partition': L('DETACH PARTITION', 'Takes an ACCESS EXCLUSIVE lock on the parent table. Use DETACH PARTITION CONCURRENTLY on PostgreSQL 14 and later.'),
   'detach-partition-concurrent': L('DETACH PARTITION CONCURRENTLY', 'The safe form on PostgreSQL 14 and later. It cannot run inside a transaction block.'),
+  'create-table-partition-of': L('CREATE TABLE ... PARTITION OF', 'Takes an ACCESS EXCLUSIVE lock on the parent, and scans the default partition if there is one. Create the table on its own and ATTACH it instead.'),
 
   // Triggers
   'create-trigger': L('CREATE TRIGGER', 'Takes a SHARE ROW EXCLUSIVE lock on the table, and the trigger then runs on every matching write.'),
@@ -163,6 +168,7 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'missing-application-name': P('Missing SET application_name', 'Setting application_name makes migration sessions identifiable in pg_stat_activity.'),
   'missing-idle-timeout': P('Missing SET idle_in_transaction_session_timeout', 'Without it, a stalled migration session can hold locks indefinitely.'),
   'lock-timeout-zero': P('lock_timeout set to 0', 'A lock_timeout of 0 disables the timeout.'),
+  'invalid-timeout-value': P('Timeout value PostgreSQL rejects', 'The units are us, ms, s, min, h and d, in lower case. Any other value makes the SET statement fail.'),
   'lock-timeout-too-long': P('lock_timeout above the configured maximum', 'A long lock_timeout lets a blocked migration hold up every query queued behind it.'),
   'statement-timeout-too-long': P('statement_timeout above the configured maximum', 'A long statement_timeout lets a runaway statement hold its locks for a long time.'),
   'lock-timeout-after-dangerous-statement': P('lock_timeout set after a dangerous statement', 'The timeout must be set before any statement that acquires a dangerous lock, or it does not protect that statement.'),

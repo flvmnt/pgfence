@@ -193,4 +193,25 @@ SET idle_in_transaction_session_timeout = '30s';`;
 
     expect(actions).toHaveLength(0);
   });
+
+  const rewriteText = async (sql: string, ruleId: string): Promise<string | undefined> => {
+    const uri = 'file:///test.sql';
+    const analysis = await analyzeText({ content: sql, filePath: '/test.sql', config: defaultConfig });
+    const diagnostics = makeDiagnosticsFromAnalysis(analysis, sql).filter((d) => d.code === ruleId);
+    expect(diagnostics).toHaveLength(1);
+    const actions = getCodeActions(makeParams(uri, Range.create(0, 0, 0, sql.length), diagnostics), analysis, makeDoc(uri, sql));
+    return actions.find((a) => a.title.startsWith('Safe rewrite'))?.edit?.changes?.[uri][0].newText;
+  };
+
+  it.each([
+    ['ALTER TABLE t OWNER TO app;', 'brief-access-exclusive'],
+    ['CREATE TABLE posts (id int PRIMARY KEY, u int REFERENCES users (id));', 'create-table-foreign-key'],
+  ])('never replaces "%s" with an edit that drops it', async (sql, ruleId) => {
+    expect(await rewriteText(sql, ruleId)).toContain(sql);
+  });
+
+  it('offers no rewrite for one action of a multi-action ALTER TABLE', async () => {
+    const sql = 'ALTER TABLE a DROP COLUMN x, ADD CONSTRAINT fk FOREIGN KEY (b_id) REFERENCES b (id);';
+    expect(await rewriteText(sql, 'add-constraint-fk-no-not-valid')).toBeUndefined();
+  });
 });

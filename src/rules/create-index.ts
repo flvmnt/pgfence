@@ -30,9 +30,10 @@ import type { CheckResult } from '../types.js';
 import type { SchemaLookup } from '../schema-snapshot.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { sqlIdentifier } from '../sql-names.js';
 import type { AnalysisContext } from '../analysis-context.js';
 import { getTableKind, wasIndexDropped } from '../analysis-context.js';
-import { splitLeadingTrivia } from '../sql-scan.js';
+import { findStatementExtent, splitLeadingTrivia } from '../sql-scan.js';
 
 /**
  * Rewrite a statement's SQL after its leading comments, keeping those comments.
@@ -41,7 +42,9 @@ import { splitLeadingTrivia } from '../sql-scan.js';
  */
 function rewriteBody(sql: string, rewrite: (body: string) => string): string {
   const { prefix, body } = splitLeadingTrivia(sql.trim());
-  return prefix + rewrite(body.replace(/;?\s*$/, '')) + ';';
+  // Drop a comment that sits before the semicolon, or the added ';' would become part of it.
+  const extent = findStatementExtent(body, 0, body.length);
+  return prefix + rewrite(body.slice(0, extent?.end ?? body.length).replace(/;?\s*$/, '')) + ';';
 }
 
 /**
@@ -226,6 +229,7 @@ export function checkCreateIndex(
       objects: Array<{ List: { items: Array<{ String: { sval: string } }> } }>;
       removeType: string;
       concurrent?: boolean;
+      behavior?: string;
     };
 
     if (node.removeType !== 'OBJECT_INDEX') return [];
@@ -252,6 +256,15 @@ export function checkCreateIndex(
     const safeSql = rewriteBody(stmt.sql, (body) =>
       body.replace(/^DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?/i, 'DROP INDEX CONCURRENTLY IF EXISTS '));
 
+    // PostgreSQL rejects CONCURRENTLY with several indexes or with CASCADE (tablecmds.c RemoveRelations).
+    const isCascade = node.behavior === 'DROP_CASCADE';
+    const steps = isCascade
+      ? [`-- DROP INDEX CONCURRENTLY does not support CASCADE: drop what depends on the index first, then the index.`]
+      : node.objects.length > 1
+        ? node.objects.map((object) =>
+            `DROP INDEX CONCURRENTLY IF EXISTS ${object.List.items.map((item) => sqlIdentifier(item.String.sval)).join('.')};`)
+        : [safeSql];
+
     results.push({
       statement: stmt.sql,
       statementPreview: makePreview(stmt.sql),
@@ -259,13 +272,11 @@ export function checkCreateIndex(
       lockMode: LockMode.ACCESS_EXCLUSIVE,
       blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
       risk: RiskLevel.MEDIUM,
-      message: `DROP INDEX "${indexName}" without CONCURRENTLY: acquires ACCESS EXCLUSIVE lock`,
+      message: `DROP INDEX "${indexName}" without CONCURRENTLY: acquires ACCESS EXCLUSIVE lock on the index and its table`,
       ruleId: 'drop-index-not-concurrent',
       safeRewrite: {
         description: 'Use DROP INDEX CONCURRENTLY to avoid ACCESS EXCLUSIVE lock',
-        steps: [
-          safeSql,
-        ],
+        steps,
       },
     });
   }

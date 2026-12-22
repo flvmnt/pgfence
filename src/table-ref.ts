@@ -25,6 +25,7 @@ export function getStatementTableKey(stmt: ParsedStatement): string | null {
     case 'UpdateStmt':
     case 'InsertStmt':
     case 'CopyStmt':
+    case 'RuleStmt':
     case 'MergeStmt': {
       const node = stmt.node as RelationLike;
       return relationKey(node.relation);
@@ -70,6 +71,18 @@ export function getVisibilityTableKeys(stmt: ParsedStatement): string[] {
     return (node.relations ?? [])
       .map((rel) => visibilityKey(rel.RangeVar ?? null))
       .filter((key): key is string => key !== null);
+  }
+  if (stmt.nodeType === 'AlterTableStmt') {
+    // The strong lock and the scan of ATTACH PARTITION are on the table being attached, not the parent.
+    const node = stmt.node as {
+      objtype?: string;
+      cmds?: Array<{ AlterTableCmd?: { subtype?: string; def?: { PartitionCmd?: { name?: RelationRef } } } }>;
+    };
+    const cmd = node.objtype === 'OBJECT_TABLE' ? node.cmds?.[0]?.AlterTableCmd : undefined;
+    if (cmd?.subtype === 'AT_AttachPartition') {
+      const key = visibilityKey(cmd.def?.PartitionCmd?.name);
+      return key ? [key] : [];
+    }
   }
   if (getStatementTableKey(stmt) === null) return [];
   const key = visibilityKey((stmt.node as RelationLike).relation);

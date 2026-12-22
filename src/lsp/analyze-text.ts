@@ -6,6 +6,8 @@
  * for diagnostic positioning.
  */
 
+import { runsHiddenCode } from '../nested-statements.js';
+import { checkNewTableReferences } from '../rules/new-table-references.js';
 import { parseSQL } from '../parser.js';
 import type { ParsedStatement } from '../parser.js';
 import { applyRules, filterByRulesConfig, adjustRisk, detectFormat, RISK_ORDER } from '../analyzer.js';
@@ -280,7 +282,7 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
     }
 
     // Flag DO blocks/functions as unanalyzable
-    if (stmt.nodeType === 'DoStmt' || stmt.nodeType === 'CreateFunctionStmt' || stmt.nodeType === 'CreateProcedureStmt') {
+    if (runsHiddenCode(stmt) || stmt.nodeType === 'CreateFunctionStmt' || stmt.nodeType === 'CreateProcedureStmt') {
       // Line of the statement's first real token, not the whitespace and comments before it
       const warnLocation = statementLocations[stmtIndex];
       result.extractionWarnings.push({
@@ -291,11 +293,19 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
         unanalyzable: true,
       });
       unanalyzableParsedStatementCount++;
-      if (stmt.nodeType === 'DoStmt') continue;
+      if (runsHiddenCode(stmt)) continue;
     }
 
     const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup, createdObjects, analysisContext);
     builtInChecks.push(...(fileLevelChecks.get(stmt) ?? []));
+    builtInChecks.push(...checkNewTableReferences(
+      stmt,
+      (key) => createdTables.has(key),
+      (key) => createdTables.has(key) && !writtenTables.has(key),
+    ));
+    // A rewrite covers the action it was written for. Replacing the statement with it would lose the others.
+    const isMultiAction = ((stmt.node as { cmds?: unknown[] }).cmds?.length ?? 0) > 1;
+    if (isMultiAction) for (const check of builtInChecks) check.rewriteIsPartial = true;
     recordStatement(analysisContext, stmt);
     if (plugins.rules.length > 0 && stmt.nodeType !== 'CreateFunctionStmt') {
       builtInChecks.push(...runPluginRules(plugins.rules, stmt, ruleConfig, result.extractionWarnings, filePath));

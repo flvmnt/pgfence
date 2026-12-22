@@ -62,7 +62,7 @@ const STABLE_FUNCTIONS = new Set([
   'to_timestamp', 'to_char', 'to_date', 'to_number', 'date_trunc', 'date_part', 'timezone', 'age', 'length',
   'array_to_string', 'format',
   'jsonb_build_object', 'jsonb_build_array', 'json_build_object', 'json_build_array', 'to_jsonb', 'to_json',
-  'convert_from', 'convert_to',
+  'convert_from', 'convert_to', 'current_setting', 'concat', 'concat_ws',
 ]);
 
 /** Operators resolving to immutable (or stable) built-in functions. */
@@ -118,6 +118,16 @@ function functionName(funcname: unknown): string | null {
   if (parts.length === 2 && parts[0] === 'pg_catalog') return parts[1];
   if (parts.length === 1) return parts[0];
   return null;
+}
+
+/** True for NULL and NULL::type: a default that supplies no value. */
+export function isNullConstant(expr: AstNode): boolean {
+  if ('A_Const' in expr) return (expr.A_Const as { isnull?: boolean }).isnull === true;
+  if ('TypeCast' in expr) {
+    const arg = (expr.TypeCast as { arg?: AstNode }).arg;
+    return arg !== undefined && isNullConstant(arg);
+  }
+  return false;
 }
 
 /**

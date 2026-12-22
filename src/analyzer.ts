@@ -36,6 +36,9 @@ import { checkSessionAndServer } from './rules/session-and-server.js';
 import { checkTableStorage } from './rules/table-storage.js';
 import { checkFunctionSecurity } from './rules/function-security.js';
 import { checkIdentifierLength } from './rules/identifier-length.js';
+import { checkBriefAccessExclusive } from './rules/brief-access-exclusive.js';
+import { checkNewTableReferences } from './rules/new-table-references.js';
+import { nestedDataStatements, runsHiddenCode } from './nested-statements.js';
 import { checkMerge } from './rules/merge-statements.js';
 import { checkMergeAlterTable } from './rules/merge-alter-table.js';
 import { checkLockHeldAcrossLongOperation } from './rules/lock-held-across-long-operation.js';
@@ -302,7 +305,7 @@ export async function analyze(
       // Flag DO blocks, functions, and procedures as unanalyzable for coverage stats
       // (the body is opaque). A CREATE FUNCTION statement itself is still checked below
       // for properties visible in its header, such as SECURITY DEFINER.
-      if (stmt.nodeType === 'DoStmt' || stmt.nodeType === 'CreateFunctionStmt' || stmt.nodeType === 'CreateProcedureStmt') {
+      if (runsHiddenCode(stmt) || stmt.nodeType === 'CreateFunctionStmt' || stmt.nodeType === 'CreateProcedureStmt') {
         // Line of the statement's first real token in the original file. Extraction
         // warnings carry 0-based columns (as the AST extractors report them).
         const location = locations[stmtIndex];
@@ -314,11 +317,16 @@ export async function analyze(
           unanalyzable: true,
         });
         unanalyzableParsedStatementCount++;
-        if (stmt.nodeType === 'DoStmt') continue;
+        if (runsHiddenCode(stmt)) continue;
       }
 
       const builtInChecks = applyRules(stmt, ruleConfig, schemaLookup, createdObjects, analysisContext);
       builtInChecks.push(...(fileLevelChecks.get(stmt) ?? []));
+      builtInChecks.push(...checkNewTableReferences(
+      stmt,
+      (key) => createdTables.has(key),
+      (key) => createdTables.has(key) && !writtenTables.has(key),
+    ));
       recordStatement(analysisContext, stmt);
       // Gap 14: Run plugin rules alongside built-in rules
       if (plugins.rules.length > 0 && stmt.nodeType !== 'CreateFunctionStmt') {
@@ -543,6 +551,10 @@ export function applyRules(
   results.push(...checkFunctionSecurity(stmt));
   results.push(...checkIdentifierLength(stmt));
   results.push(...checkMerge(stmt));
+  results.push(...checkBriefAccessExclusive(stmt));
+  for (const nested of nestedDataStatements(stmt)) {
+    results.push(...checkDestructive(nested), ...checkMerge(nested));
+  }
   return results;
 }
 
@@ -576,6 +588,8 @@ export function detectFormat(filePath: string, content: string): PgfenceConfig['
   }
 
   if (filePath.endsWith('.ts') || filePath.endsWith('.js')) {
+    // An import settles it, whatever else the file mentions.
+    if (/(?:from|require\()\s*['"]typeorm['"]/.test(content)) return 'typeorm';
     // Check for Sequelize markers before generic `.query()` patterns.
     if (content.includes('queryInterface')) {
       return 'sequelize';
@@ -666,7 +680,7 @@ async function extractForFormat(
       return extractKyselySQL(filePath);
     }
     default:
-      throw new Error(`Unknown format: ${format}`);
+      throw new Error(`Unknown format: ${String(format)}. Use one of: auto, sql, prisma, typeorm, knex, drizzle, sequelize, kysely`);
   }
 }
 

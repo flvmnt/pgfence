@@ -23,13 +23,11 @@ import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
 import { constrainedDomainKeys, isBuiltinTypeParts, knownTypeLookupKeys, typeNameParts } from '../created-types.js';
 import { concurrentIndexRetryNote } from './create-index.js';
-import { classifyDefaultExpression as classifyDefault } from './default-volatility.js';
+import { classifyDefaultExpression as classifyDefault, isNullConstant } from './default-volatility.js';
+import { quoteIdentifier, serialBaseType, sqlIdentifier, sqlRelation, sqlType } from '../sql-names.js';
+import type { RelationNode, TypeNameNode } from '../sql-names.js';
 
-interface TypeName {
-  names: Array<{ String: { sval: string } }>;
-  typmods?: unknown[];
-  typemod: number;
-}
+type TypeName = TypeNameNode;
 
 interface AlterTableCmd {
   AlterTableCmd: {
@@ -66,10 +64,6 @@ interface ForeignKeyConstraint {
   };
   fk_attrs?: Array<{ String: { sval: string } }>;
   pk_attrs?: Array<{ String: { sval: string } }>;
-}
-
-function quoteIdentifier(identifier: string): string {
-  return `"${identifier.replace(/"/g, '""')}"`;
 }
 
 function formatColumnList(columns: string): string {
@@ -114,13 +108,15 @@ export function checkAddColumn(
 ): CheckResult[] {
   if (stmt.nodeType !== 'AlterTableStmt') return [];
   const node = stmt.node as {
-    relation: { relname: string };
+    relation: RelationNode;
     cmds: AlterTableCmd[];
     objtype: string;
   };
 
   const results: CheckResult[] = [];
   const tableName = node.relation?.relname ?? null;
+  const tableSql = sqlRelation(node.relation);
+  const quotedTable = tableName ? formatQualifiedRelation(node.relation) : '<table>';
 
   for (const cmd of node.cmds ?? []) {
     const c = cmd.AlterTableCmd;
@@ -136,8 +132,19 @@ export function checkAddColumn(
     const defaultConstraint = constraints.find(
       (con) => con.Constraint.contype === 'CONSTR_DEFAULT',
     );
-    const hasDefault = !!defaultConstraint;
     const defaultExpr = defaultConstraint?.Constraint.raw_expr;
+    // DEFAULT NULL stores no value for existing rows, exactly like no DEFAULT at all.
+    const hasDefault = !!defaultConstraint && !(defaultExpr && isNullConstant(defaultExpr));
+    // serial is shorthand for DEFAULT nextval(...) NOT NULL (parse_utilcmd.c,
+    // transformColumnDefinition), so it rewrites the table like any volatile DEFAULT.
+    const serialBase = serialBaseType(colDef.typeName);
+    // Columns whose existing rows get a computed value: NOT NULL cannot fail on them.
+    const suppliesValue = hasDefault || serialBase !== null || constraints.some(
+      (con) => con.Constraint.contype === 'CONSTR_IDENTITY' || con.Constraint.contype === 'CONSTR_GENERATED',
+    );
+    const colSql = sqlIdentifier(colDef.colname);
+    const typeSql = serialBase ?? sqlType(colDef.typeName);
+    const checkSql = sqlIdentifier(`chk_${colDef.colname}_nn`);
     const foreignKeyIndex = constraints.findIndex(
       (con) => con.Constraint.contype === 'CONSTR_FOREIGN',
     );
@@ -175,15 +182,19 @@ export function checkAddColumn(
       const referencedList = refCols || '<referenced_column>';
       const constraintName = foreignKeyConstraint.conname
         ?? `fk_${sanitizeIdentifierFragment(tableName ?? 'tbl')}_${sanitizeIdentifierFragment(colDef.colname)}`;
-      const safeTableName = tableName ? quoteIdentifier(tableName) : '<table>';
+      const safeTableName = quotedTable;
       const safeColumnName = quoteIdentifier(colDef.colname);
       const safeColumnList = formatColumnList(columnList);
       const safeReferencedList = formatColumnList(referencedList);
       const safeConstraintName = quoteIdentifier(constraintName);
-      const safeTypeName = getTypeName(colDef.typeName) || '<type>';
+      const safeTypeName = typeSql;
 
       const skipsValidation = foreignKeyConstraint.skip_validation === true || foreignKeyNotEnforced;
 
+      // With no DEFAULT at all, PostgreSQL marks the new constraint valid without scanning
+      // (parse_utilcmd.c, AT_AddColumn). It looks for a DEFAULT clause, not at its value, so
+      // DEFAULT NULL validates every row too.
+      const validates = !skipsValidation && (suppliesValue || defaultConstraint !== undefined);
       results.push({
         statement: stmt.sql,
         statementPreview: makePreview(stmt.sql),
@@ -191,10 +202,12 @@ export function checkAddColumn(
         affectedTableNames: refStatsKey ? [refStatsKey] : undefined,
         lockMode: LockMode.ACCESS_EXCLUSIVE,
         blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
-        risk: skipsValidation ? RiskLevel.LOW : RiskLevel.HIGH,
+        risk: skipsValidation ? RiskLevel.LOW : validates ? RiskLevel.HIGH : RiskLevel.MEDIUM,
         message: skipsValidation
           ? `ADD COLUMN "${colDef.colname}" with REFERENCES ${refTable}(${referencedList}) ${foreignKeyNotEnforced ? 'NOT ENFORCED' : 'NOT VALID'}: acquires ACCESS EXCLUSIVE lock on "${tableName}" and defers referenced-table validation`
-          : `ADD COLUMN "${colDef.colname}" with REFERENCES ${refTable}(${referencedList}) without NOT VALID: acquires ACCESS EXCLUSIVE lock on "${tableName}" and also takes SHARE ROW EXCLUSIVE lock on ${refTable}`,
+          : `ADD COLUMN "${colDef.colname}" with REFERENCES ${refTable}(${referencedList}) without NOT VALID: acquires ACCESS EXCLUSIVE lock on "${tableName}" and also takes SHARE ROW EXCLUSIVE lock on ${refTable}${validates
+              ? ', and checks every existing row while both are held'
+              : '. The new column is NULL in every existing row, so nothing is scanned and both locks are brief, but writes to the referenced table wait too'}`,
         ruleId: skipsValidation
           ? 'add-column-inline-foreign-key-not-valid'
           : 'add-column-inline-foreign-key',
@@ -224,7 +237,7 @@ export function checkAddColumn(
         safeRewrite: {
           description: 'Add the column first, then backfill and attach identity behavior separately',
           steps: [
-            `ALTER TABLE ${tableName} ADD COLUMN IF NOT EXISTS ${colDef.colname} ${getTypeName(colDef.typeName) || '<type>'};`,
+            `ALTER TABLE ${tableSql} ADD COLUMN IF NOT EXISTS ${colSql} ${typeSql};`,
             `-- Backfill existing rows out-of-band in batches before adding identity semantics.`,
           ],
         },
@@ -245,13 +258,13 @@ export function checkAddColumn(
       // fails with a duplicate key. A volatile DEFAULT gives distinct values (and a rewrite,
       // reported separately). Either way the DEFAULT also satisfies the PRIMARY KEY's
       // implied NOT NULL, so that failure only applies when there is no DEFAULT.
-      const uniqueDefaultKind = hasDefault && defaultExpr ? classifyDefault(defaultExpr) : null;
+      const uniqueDefaultKind = hasDefault && defaultExpr ? classifyDefault(defaultExpr) : serialBase !== null ? 'volatile' : null;
       const defaultNote = uniqueDefaultKind === 'constant' || uniqueDefaultKind === 'stable'
         ? `; every existing row gets the same DEFAULT value, so the unique index build fails on any table with more than one row`
         : uniqueDefaultKind === 'volatile'
           ? `; the DEFAULT supplies the values, including the implied NOT NULL`
           : '';
-      const safeTableName = tableName ? quoteIdentifier(tableName) : '<table>';
+      const safeTableName = quotedTable;
       const safeColumnName = quoteIdentifier(colDef.colname);
       const tableFragment = sanitizeIdentifierFragment(tableName ?? 'tbl');
       const columnFragment = sanitizeIdentifierFragment(colDef.colname);
@@ -265,13 +278,13 @@ export function checkAddColumn(
         blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
         risk: RiskLevel.HIGH,
         message: isPrimary
-          ? `ADD COLUMN "${colDef.colname}" with inline PRIMARY KEY: builds a unique index over the whole table under ACCESS EXCLUSIVE lock${hasDefault ? defaultNote : ', and the implied NOT NULL fails on non-empty tables'}`
+          ? `ADD COLUMN "${colDef.colname}" with inline PRIMARY KEY: builds a unique index over the whole table under ACCESS EXCLUSIVE lock${suppliesValue ? defaultNote : ', and the implied NOT NULL fails on non-empty tables'}`
           : `ADD COLUMN "${colDef.colname}" with inline UNIQUE: builds a unique index over the whole table under ACCESS EXCLUSIVE lock${defaultNote}`,
         ruleId: 'add-column-inline-unique',
         safeRewrite: {
           description: `Add the column without the constraint, build the unique index concurrently, then attach the ${kind} constraint using the index`,
           steps: [
-            `ALTER TABLE ${safeTableName} ADD COLUMN IF NOT EXISTS ${safeColumnName} ${getTypeName(colDef.typeName) || '<type>'};`,
+            `ALTER TABLE ${safeTableName} ADD COLUMN IF NOT EXISTS ${safeColumnName} ${typeSql};`,
             ...(isPrimary ? [`-- Backfill unique non-null values out-of-band in batches, then enforce NOT NULL via CHECK ... NOT VALID + VALIDATE.`] : []),
             `CREATE UNIQUE INDEX CONCURRENTLY ${indexName} ON ${safeTableName} (${safeColumnName});`,
             `ALTER TABLE ${safeTableName} ADD CONSTRAINT ${constraintName} ${kind} USING INDEX ${indexName};`,
@@ -304,7 +317,7 @@ export function checkAddColumn(
       }
     });
     if (inlineChecks.length > 0) {
-      const safeTableName = tableName ? quoteIdentifier(tableName) : '<table>';
+      const safeTableName = quotedTable;
       const safeColumnName = quoteIdentifier(colDef.colname);
       results.push({
         statement: stmt.sql,
@@ -318,7 +331,7 @@ export function checkAddColumn(
         safeRewrite: {
           description: 'Add the column without the CHECK, then add the CHECK as NOT VALID and validate it separately',
           steps: [
-            `ALTER TABLE ${safeTableName} ADD COLUMN IF NOT EXISTS ${safeColumnName} ${getTypeName(colDef.typeName) || '<type>'};`,
+            `ALTER TABLE ${safeTableName} ADD COLUMN IF NOT EXISTS ${safeColumnName} ${typeSql};`,
             `ALTER TABLE ${safeTableName} ADD CONSTRAINT ${quoteIdentifier(inlineChecks[0])} CHECK (<expression>) NOT VALID;`,
             `ALTER TABLE ${safeTableName} VALIDATE CONSTRAINT ${quoteIdentifier(inlineChecks[0])};`,
           ],
@@ -338,7 +351,7 @@ export function checkAddColumn(
     if (isConstrainedDomain) scanCompanions.push('add-column-constrained-domain');
 
     // Case 1: NOT NULL without DEFAULT → HIGH
-    if (hasNotNull && !hasDefault) {
+    if (hasNotNull && !suppliesValue) {
       results.push({
         statement: stmt.sql,
         statementPreview: makePreview(stmt.sql),
@@ -346,21 +359,21 @@ export function checkAddColumn(
         lockMode: LockMode.ACCESS_EXCLUSIVE,
         blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
         risk: RiskLevel.HIGH,
-        message: `ADD COLUMN "${colDef.colname}" with NOT NULL but no DEFAULT: fails on non-empty tables and requires ACCESS EXCLUSIVE lock`,
+        message: `ADD COLUMN "${colDef.colname}" with NOT NULL but ${defaultConstraint ? 'DEFAULT NULL' : 'no DEFAULT'}: fails on non-empty tables and requires ACCESS EXCLUSIVE lock`,
         ruleId: 'add-column-not-null-no-default',
         safeRewrite: {
           description: 'Add nullable column, backfill, then add NOT NULL constraint',
           steps: [
-            `ALTER TABLE ${tableName} ADD COLUMN IF NOT EXISTS ${colDef.colname} ${getTypeName(colDef.typeName) || '<type>'};`,
+            `ALTER TABLE ${tableSql} ADD COLUMN IF NOT EXISTS ${colSql} ${typeSql};`,
             `-- Backfill out-of-band in batches (repeat until 0 rows updated):`,
             `-- WITH batch AS (`,
-            `--   SELECT ctid FROM ${tableName} WHERE ${colDef.colname} IS NULL LIMIT 1000 FOR UPDATE SKIP LOCKED`,
+            `--   SELECT ctid FROM ${tableSql} WHERE ${colSql} IS NULL LIMIT 1000 FOR UPDATE SKIP LOCKED`,
             `-- )`,
-            `-- UPDATE ${tableName} t SET ${colDef.colname} = <fill_value> FROM batch WHERE t.ctid = batch.ctid;`,
-            `ALTER TABLE ${tableName} ADD CONSTRAINT chk_${colDef.colname}_nn CHECK (${colDef.colname} IS NOT NULL) NOT VALID;`,
-            `ALTER TABLE ${tableName} VALIDATE CONSTRAINT chk_${colDef.colname}_nn;`,
-            `ALTER TABLE ${tableName} ALTER COLUMN ${colDef.colname} SET NOT NULL;`,
-            `ALTER TABLE ${tableName} DROP CONSTRAINT chk_${colDef.colname}_nn;`,
+            `-- UPDATE ${tableSql} t SET ${colSql} = <fill_value> FROM batch WHERE t.ctid = batch.ctid;`,
+            `ALTER TABLE ${tableSql} ADD CONSTRAINT ${checkSql} CHECK (${colSql} IS NOT NULL) NOT VALID;`,
+            `ALTER TABLE ${tableSql} VALIDATE CONSTRAINT ${checkSql};`,
+            `ALTER TABLE ${tableSql} ALTER COLUMN ${colSql} SET NOT NULL;`,
+            `ALTER TABLE ${tableSql} DROP CONSTRAINT ${checkSql};`,
           ],
         },
       });
@@ -417,15 +430,15 @@ export function checkAddColumn(
           message: `ADD COLUMN "${colDef.colname}" with non-constant DEFAULT: causes table rewrite under ACCESS EXCLUSIVE lock`,
           ruleId: 'add-column-non-constant-default',
           safeRewrite: {
-            description: 'Add column without default, backfill in batches, then set default',
+            description: 'Add the column without a default, set the default for new rows, then backfill existing rows in batches',
             steps: [
-              `ALTER TABLE ${tableName} ADD COLUMN IF NOT EXISTS ${colDef.colname} ${getTypeName(colDef.typeName) || '<type>'};`,
+              `ALTER TABLE ${tableSql} ADD COLUMN IF NOT EXISTS ${colSql} ${typeSql};`,
+              `ALTER TABLE ${tableSql} ALTER COLUMN ${colSql} SET DEFAULT <default>;`,
               `-- Backfill out-of-band in batches (repeat until 0 rows updated):`,
               `-- WITH batch AS (`,
-              `--   SELECT ctid FROM ${tableName} WHERE ${colDef.colname} IS NULL LIMIT 1000 FOR UPDATE SKIP LOCKED`,
+              `--   SELECT ctid FROM ${tableSql} WHERE ${colSql} IS NULL LIMIT 1000 FOR UPDATE SKIP LOCKED`,
               `-- )`,
-              `-- UPDATE ${tableName} t SET ${colDef.colname} = <fill_value> FROM batch WHERE t.ctid = batch.ctid;`,
-              `ALTER TABLE ${tableName} ALTER COLUMN ${colDef.colname} SET DEFAULT <fill_value>;`,
+              `-- UPDATE ${tableSql} t SET ${colSql} = <fill_value> FROM batch WHERE t.ctid = batch.ctid;`,
             ],
           },
         });
@@ -442,15 +455,15 @@ export function checkAddColumn(
           message: `ADD COLUMN "${colDef.colname}" with DEFAULT: causes table rewrite on PG < 11`,
           ruleId: 'add-column-default-pre-pg11',
           safeRewrite: {
-            description: 'Add column without default, backfill in batches, then set default',
+            description: 'Add the column without a default, set the default for new rows, then backfill existing rows in batches',
             steps: [
-              `ALTER TABLE ${tableName} ADD COLUMN IF NOT EXISTS ${colDef.colname} ${getTypeName(colDef.typeName) || '<type>'};`,
+              `ALTER TABLE ${tableSql} ADD COLUMN IF NOT EXISTS ${colSql} ${typeSql};`,
+              `ALTER TABLE ${tableSql} ALTER COLUMN ${colSql} SET DEFAULT <default>;`,
               `-- Backfill out-of-band in batches (repeat until 0 rows updated):`,
               `-- WITH batch AS (`,
-              `--   SELECT ctid FROM ${tableName} WHERE ${colDef.colname} IS NULL LIMIT 1000 FOR UPDATE SKIP LOCKED`,
+              `--   SELECT ctid FROM ${tableSql} WHERE ${colSql} IS NULL LIMIT 1000 FOR UPDATE SKIP LOCKED`,
               `-- )`,
-              `-- UPDATE ${tableName} t SET ${colDef.colname} = <fill_value> FROM batch WHERE t.ctid = batch.ctid;`,
-              `ALTER TABLE ${tableName} ALTER COLUMN ${colDef.colname} SET DEFAULT <fill_value>;`,
+              `-- UPDATE ${tableSql} t SET ${colSql} = <fill_value> FROM batch WHERE t.ctid = batch.ctid;`,
             ],
           },
         });
@@ -463,10 +476,10 @@ export function checkAddColumn(
       if (lastResult?.ruleId === 'add-column-non-constant-default' && lastResult.safeRewrite) {
         lastResult.message += '. Column is also NOT NULL, requiring an additional constraint step';
         lastResult.safeRewrite.steps.push(
-          `ALTER TABLE ${tableName} ADD CONSTRAINT chk_${colDef.colname}_nn CHECK (${colDef.colname} IS NOT NULL) NOT VALID;`,
-          `ALTER TABLE ${tableName} VALIDATE CONSTRAINT chk_${colDef.colname}_nn;`,
-          `ALTER TABLE ${tableName} ALTER COLUMN ${colDef.colname} SET NOT NULL;`,
-          `ALTER TABLE ${tableName} DROP CONSTRAINT chk_${colDef.colname}_nn;`,
+          `ALTER TABLE ${tableSql} ADD CONSTRAINT ${checkSql} CHECK (${colSql} IS NOT NULL) NOT VALID;`,
+          `ALTER TABLE ${tableSql} VALIDATE CONSTRAINT ${checkSql};`,
+          `ALTER TABLE ${tableSql} ALTER COLUMN ${colSql} SET NOT NULL;`,
+          `ALTER TABLE ${tableSql} DROP CONSTRAINT ${checkSql};`,
         );
       }
     }
@@ -487,7 +500,7 @@ export function checkAddColumn(
         safeRewrite: {
           description: 'Add a base-type column first, backfill, then enforce the domain constraint in a controlled contract step',
           steps: [
-            `ALTER TABLE ${tableName} ADD COLUMN IF NOT EXISTS ${colDef.colname} <base_type>;`,
+            `ALTER TABLE ${tableSql} ADD COLUMN IF NOT EXISTS ${colSql} <base_type>;`,
             `-- Backfill and validate in a follow-up migration before switching to the constrained domain.`,
           ],
         },
@@ -527,9 +540,36 @@ export function checkAddColumn(
       });
     }
 
-    // ADD COLUMN with serial/bigserial - should use IDENTITY instead
-    const serialTypes = ['serial', 'serial4', 'serial8', 'bigserial', 'smallserial', 'serial2'];
-    if (serialTypes.includes(typeName)) {
+    // ADD COLUMN with serial/bigserial: a full rewrite on an existing table, and
+    // IDENTITY is the better choice on a new one.
+    if (serialBase !== null) {
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName,
+        lockMode: LockMode.ACCESS_EXCLUSIVE,
+        blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+        risk: RiskLevel.HIGH,
+        message: `ADD COLUMN "${colDef.colname}" with ${typeName}: expands to DEFAULT nextval(...) NOT NULL, a volatile default, so the whole table is rewritten under ACCESS EXCLUSIVE lock`,
+        ruleId: 'add-column-non-constant-default',
+        safeRewrite: {
+          description: 'Add a plain integer column, attach the sequence for new rows, backfill, then enforce NOT NULL',
+          steps: [
+            `ALTER TABLE ${tableSql} ADD COLUMN IF NOT EXISTS ${colSql} ${serialBase};`,
+            `CREATE SEQUENCE <sequence> OWNED BY ${tableSql}.${colSql};`,
+            `ALTER TABLE ${tableSql} ALTER COLUMN ${colSql} SET DEFAULT nextval('<sequence>');`,
+            `-- Backfill out-of-band in batches (repeat until 0 rows updated):`,
+            `-- WITH batch AS (`,
+            `--   SELECT ctid FROM ${tableSql} WHERE ${colSql} IS NULL LIMIT 1000 FOR UPDATE SKIP LOCKED`,
+            `-- )`,
+            `-- UPDATE ${tableSql} t SET ${colSql} = nextval('<sequence>') FROM batch WHERE t.ctid = batch.ctid;`,
+            `ALTER TABLE ${tableSql} ADD CONSTRAINT ${checkSql} CHECK (${colSql} IS NOT NULL) NOT VALID;`,
+            `ALTER TABLE ${tableSql} VALIDATE CONSTRAINT ${checkSql};`,
+            `ALTER TABLE ${tableSql} ALTER COLUMN ${colSql} SET NOT NULL;`,
+            `ALTER TABLE ${tableSql} DROP CONSTRAINT ${checkSql};`,
+          ],
+        },
+      });
       results.push({
         statement: stmt.sql,
         statementPreview: makePreview(stmt.sql),
@@ -537,13 +577,13 @@ export function checkAddColumn(
         lockMode: LockMode.ACCESS_EXCLUSIVE,
         blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
         risk: RiskLevel.MEDIUM,
-        message: `ADD COLUMN "${colDef.colname}" with ${typeName}: use GENERATED ALWAYS AS IDENTITY instead. SERIAL creates an implicit sequence with unexpected ownership/permission semantics`,
+        message: `ADD COLUMN "${colDef.colname}" with ${typeName}: prefer GENERATED ALWAYS AS IDENTITY for new columns. A serial sequence is a separate object with its own ownership and grants`,
         ruleId: 'add-column-serial',
         appliesToNewTables: true,
         safeRewrite: {
-          description: 'Use IDENTITY columns (SQL standard) instead of SERIAL pseudo-types',
+          description: 'On a new table, use an IDENTITY column (SQL standard). On a table that already has rows, IDENTITY rewrites the table too: follow the add-column-non-constant-default recipe instead',
           steps: [
-            `ALTER TABLE ${tableName} ADD COLUMN ${colDef.colname} ${typeName === 'bigserial' || typeName === 'serial8' ? 'bigint' : typeName === 'smallserial' || typeName === 'serial2' ? 'smallint' : 'integer'} GENERATED ALWAYS AS IDENTITY;`,
+            `ALTER TABLE ${tableSql} ADD COLUMN ${colSql} ${serialBase} GENERATED ALWAYS AS IDENTITY;`,
           ],
         },
       });
@@ -579,9 +619,9 @@ export function checkAddColumn(
               description: 'On PostgreSQL 18+, use a VIRTUAL generated column (no rewrite, computed on read), or add a regular column, compute it with a trigger, and backfill in batches',
               steps: [
                 `-- Option A (PG18+, computed at read time, cannot be indexed directly):`,
-                `ALTER TABLE ${tableName} ADD COLUMN ${colDef.colname} <type> GENERATED ALWAYS AS (<expression>) VIRTUAL;`,
+                `ALTER TABLE ${tableSql} ADD COLUMN ${colSql} ${typeSql} GENERATED ALWAYS AS (<expression>) VIRTUAL;`,
                 `-- Option B (value must be stored):`,
-                `ALTER TABLE ${tableName} ADD COLUMN ${colDef.colname} <type>;`,
+                `ALTER TABLE ${tableSql} ADD COLUMN ${colSql} ${typeSql};`,
                 `-- Create a trigger to compute the value for new rows, then backfill existing rows out-of-band in batches`,
               ],
             }
@@ -589,7 +629,7 @@ export function checkAddColumn(
               description: 'Add a regular column, create a trigger to compute the value, backfill in batches',
               steps: [
                 `-- 1. Add a regular column:`,
-                `ALTER TABLE ${tableName} ADD COLUMN ${colDef.colname} <type>;`,
+                `ALTER TABLE ${tableSql} ADD COLUMN ${colSql} ${typeSql};`,
                 `-- 2. Create a trigger to compute the value for new rows`,
                 `-- 3. Backfill existing rows out-of-band in batches`,
               ],

@@ -243,7 +243,8 @@ function isIgnored(stmt: ParsedStatement): boolean {
 
 function isCreatedHere(key: string | null, tableName: string, createdKeys: Set<string>): boolean {
   if (key && createdKeys.has(key)) return true;
-  // An unqualified reference may be the same table as a created, qualified one.
+  // app.users and audit.users are different tables: only an unqualified reference may match by name.
+  if (key?.includes('.')) return false;
   const bare = tableName.toLowerCase();
   for (const created of createdKeys) {
     if (created === bare || created.endsWith(`.${bare}`)) return true;
@@ -287,7 +288,7 @@ function buildCheck(
     : LockMode.SHARE_ROW_EXCLUSIVE;
   const blocked = strongest === LockMode.ACCESS_EXCLUSIVE ? 'all reads and writes' : 'writes';
 
-  const lockSteps = held.map((h) => `${makePreview(h.stmt.sql, 160)};`);
+  const lockSteps = held.map((h) => `${makePreview(h.stmt.sql, Number.POSITIVE_INFINITY)};`);
   return {
     statement: longStmt.sql,
     statementPreview: makePreview(longStmt.sql),
@@ -347,7 +348,8 @@ export function checkLockHeldAcrossLongOperation(
 
     const inTransaction = txState.active || wrapped;
 
-    if (stmt.nodeType === 'CreateStmt') {
+    // CREATE TABLE IF NOT EXISTS does nothing when the table is already there, so it proves nothing.
+    if (stmt.nodeType === 'CreateStmt' && (stmt.node as { if_not_exists?: boolean }).if_not_exists !== true) {
       const key = getStatementTableKey(stmt);
       if (key) createdKeys.add(key);
     }
@@ -356,8 +358,8 @@ export function checkLockHeldAcrossLongOperation(
       const longDescription = targetsCreatedTable(stmt, createdKeys) ? null : longOperationOf(stmt);
       if (longDescription) {
         const active = held.filter((h) => !isIgnored(h.stmt) && !sameTable(h, createdKeys));
-        reported = true;
         if (active.length > 0 && !isIgnored(stmt)) {
+          reported = true;
           findings.push({ check: buildCheck(active, stmt, longDescription, txState.active ? 'explicit' : (options.autoCommit === false ? 'runner' : options.implicitTransaction ?? 'runner')), statementIndex: index });
         }
       }

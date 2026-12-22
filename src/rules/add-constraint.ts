@@ -27,6 +27,7 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { quoteIdentifier, sqlIdentifier, sqlRelation } from '../sql-names.js';
 import { concurrentIndexRetryNote } from './create-index.js';
 
 interface ConstraintDef {
@@ -39,7 +40,21 @@ interface ConstraintDef {
   is_enforced?: boolean;
   pktable?: { schemaname?: string; relname: string };
   fk_attrs?: Array<{ String: { sval: string } }>;
+  pk_attrs?: Array<{ String: { sval: string } }>;
   keys?: Array<{ String: { sval: string } }>;
+  fk_matchtype?: string;
+  fk_upd_action?: string;
+  fk_del_action?: string;
+  fk_del_set_cols?: Array<{ String: { sval: string } }>;
+  fk_with_period?: boolean;
+  pk_with_period?: boolean;
+  deferrable?: boolean;
+  initdeferred?: boolean;
+  nulls_not_distinct?: boolean;
+  without_overlaps?: boolean;
+  including?: Array<{ String: { sval: string } }>;
+  options?: unknown[];
+  indexspace?: string;
 }
 
 interface CreateTableConstraint {
@@ -55,10 +70,6 @@ interface AlterTableCmd {
     };
     behavior: string;
   };
-}
-
-function quoteIdentifier(identifier: string): string {
-  return `"${identifier.replace(/"/g, '""')}"`;
 }
 
 function sanitizeIdentifierFragment(fragment: string): string {
@@ -82,16 +93,59 @@ function buildIndexColumnsSql(columns: string): string {
     .join(', ');
 }
 
+const REFERENTIAL_ACTIONS: Readonly<Record<string, string>> = {
+  r: 'RESTRICT', c: 'CASCADE', n: 'SET NULL', d: 'SET DEFAULT',
+};
+
+function columnList(columns: Array<{ String: { sval: string } }>): string {
+  return columns.map((column) => sqlIdentifier(column.String.sval)).join(', ');
+}
+
+/** DEFERRABLE and INITIALLY DEFERRED, with a leading space. */
+function deferralSql(constraint: ConstraintDef): string {
+  return `${constraint.deferrable === true ? ' DEFERRABLE' : ''}${constraint.initdeferred === true ? ' INITIALLY DEFERRED' : ''}`;
+}
+
+/**
+ * Everything after REFERENCES t (cols), or `...` for a temporal key: a suggestion that silently
+ * dropped ON DELETE CASCADE would change what the constraint does.
+ */
+function foreignKeyOptionsSql(constraint: ConstraintDef): string {
+  if (constraint.fk_with_period === true || constraint.pk_with_period === true) return ' ...';
+  const match = constraint.fk_matchtype === 'f' ? ' MATCH FULL' : '';
+  const onDelete = REFERENTIAL_ACTIONS[constraint.fk_del_action ?? ''];
+  const onUpdate = REFERENTIAL_ACTIONS[constraint.fk_upd_action ?? ''];
+  const setColumns = constraint.fk_del_set_cols?.length ? ` (${columnList(constraint.fk_del_set_cols)})` : '';
+  return `${match}${onDelete ? ` ON DELETE ${onDelete}${setColumns}` : ''}${onUpdate ? ` ON UPDATE ${onUpdate}` : ''}${deferralSql(constraint)}`;
+}
+
+/** What follows the key columns in CREATE UNIQUE INDEX, or `...` for a part that is not rendered. */
+function indexOptionsSql(constraint: ConstraintDef): string {
+  const including = constraint.including?.length ? ` INCLUDE (${columnList(constraint.including)})` : '';
+  const nulls = constraint.nulls_not_distinct === true ? ' NULLS NOT DISTINCT' : '';
+  const rest = constraint.options?.length || constraint.without_overlaps === true ? ' ...' : '';
+  const tablespace = constraint.indexspace ? ` TABLESPACE ${sqlIdentifier(constraint.indexspace)}` : '';
+  return `${including}${nulls}${rest}${tablespace}`;
+}
+
+const PARTITIONED_USING_INDEX_NOTE =
+  '-- Not available on a partitioned table: PostgreSQL rejects USING INDEX there. Build the index per partition instead.';
+
 export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
   if (stmt.nodeType !== 'AlterTableStmt') return [];
 
   const node = stmt.node as {
-    relation: { relname: string };
+    relation: { schemaname?: string; relname: string };
+    objtype?: string;
     cmds: AlterTableCmd[];
   };
 
   const results: CheckResult[] = [];
   const tableName = node.relation?.relname ?? null;
+  const tableSql = sqlRelation(node.relation);
+  const quotedRelation = tableName
+    ? (node.relation.schemaname ? `${quoteIdentifier(node.relation.schemaname)}.` : '') + quoteIdentifier(tableName)
+    : null;
 
   for (const cmd of node.cmds ?? []) {
     const c = cmd.AlterTableCmd;
@@ -116,13 +170,18 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
     const constraint = c.def?.Constraint;
     if (!constraint) continue;
     const conName = constraint.conname ?? '<unnamed>';
+    const conSql = constraint.conname ? sqlIdentifier(constraint.conname) : '<constraint_name>';
+    const idxSql = constraint.conname ? sqlIdentifier(`${constraint.conname}_idx`) : '<index_name>';
+    const keySql = constraint.keys?.map((key) => sqlIdentifier(key.String.sval)).join(', ') || '...';
 
     switch (constraint.contype) {
       case 'CONSTR_FOREIGN': {
         const refTable = tableKeyOf(constraint.pktable) ?? '<unknown>';
         const affectedTableNames = presentTableNames([tableName, refTable]);
         const fkCols = (constraint.fk_attrs ?? []).map((a: { String: { sval: string } }) => a.String?.sval ?? '?').join(', ');
-        const safeTableName = tableName ? quoteIdentifier(tableName) : null;
+        const safeTableName = quotedRelation;
+        const fkSql = (constraint.fk_attrs ?? []).map((attr) => sqlIdentifier(attr.String.sval)).join(', ') || '...';
+        const refSql = constraint.pk_attrs?.length ? ` (${constraint.pk_attrs.map((attr) => sqlIdentifier(attr.String.sval)).join(', ')})` : '';
         const safeFkCols = fkCols ? buildIndexColumnsSql(fkCols) : null;
         const safeIndexName = `idx_${sanitizeIdentifierFragment(tableName ?? 'tbl')}_${sanitizeIdentifierFragment(fkCols || 'fk_col')}`;
 
@@ -174,8 +233,9 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
           safeRewrite: {
             description: 'Add FK with NOT VALID, then validate separately',
             steps: [
-              `ALTER TABLE ${tableName} ADD CONSTRAINT ${conName} FOREIGN KEY (...) REFERENCES ${refTable}(...) NOT VALID;`,
-              `ALTER TABLE ${tableName} VALIDATE CONSTRAINT ${conName};`,
+              `ALTER TABLE ${tableSql} ADD CONSTRAINT ${conSql} FOREIGN KEY (${fkSql}) REFERENCES ${sqlRelation(constraint.pktable)}${refSql}${foreignKeyOptionsSql(constraint)} NOT VALID;`,
+              `ALTER TABLE ${tableSql} VALIDATE CONSTRAINT ${conSql};`,
+              `-- On a partitioned table, NOT VALID foreign keys need PostgreSQL 18: before that, add the key to each partition first.`,
               `-- Note: VALIDATE CONSTRAINT may take a long time, but it only requires a SHARE UPDATE EXCLUSIVE lock which allows concurrent reads and writes (SELECT, INSERT, UPDATE, DELETE) but blocks other schema changes.`,
             ],
           },
@@ -214,8 +274,8 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
           safeRewrite: {
             description: 'Add CHECK with NOT VALID, then validate separately',
             steps: [
-              `ALTER TABLE ${tableName} ADD CONSTRAINT ${conName} CHECK (...) NOT VALID;`,
-              `ALTER TABLE ${tableName} VALIDATE CONSTRAINT ${conName};`,
+              `ALTER TABLE ${tableSql} ADD CONSTRAINT ${conSql} CHECK (...) NOT VALID;`,
+              `ALTER TABLE ${tableSql} VALIDATE CONSTRAINT ${conSql};`,
             ],
           },
         });
@@ -231,7 +291,7 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
       // EXCLUSIVE (QueueNNConstraintValidation). REL_18_STABLE tablecmds.c.
       case 'CONSTR_NOTNULL': {
         const column = constraint.keys?.[0]?.String?.sval ?? '<column>';
-        const quotedTable = tableName ? quoteIdentifier(tableName) : '<table>';
+        const quotedTable = quotedRelation ?? '<table>';
         const quotedColumn = quoteIdentifier(column);
         if (constraint.skip_validation === true) {
           results.push({
@@ -293,8 +353,9 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
             safeRewrite: {
               description: 'Create unique index concurrently, then add constraint using the index',
               steps: [
-                `CREATE UNIQUE INDEX CONCURRENTLY ${conName}_idx ON ${tableName}(...);`,
-                `ALTER TABLE ${tableName} ADD CONSTRAINT ${conName} UNIQUE USING INDEX ${conName}_idx;`,
+                `CREATE UNIQUE INDEX CONCURRENTLY ${idxSql} ON ${tableSql} (${keySql})${indexOptionsSql(constraint)};`,
+                `ALTER TABLE ${tableSql} ADD CONSTRAINT ${conSql} UNIQUE USING INDEX ${idxSql}${deferralSql(constraint)};`,
+                PARTITIONED_USING_INDEX_NOTE,
               ],
             },
           });
@@ -317,7 +378,7 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
               description: 'Prove indexed columns are NOT NULL before attaching the primary key',
               steps: [
                 `-- Ensure every indexed column is already NOT NULL or validated by a prior constraint.`,
-                `ALTER TABLE ${tableName} ADD CONSTRAINT ${conName} PRIMARY KEY USING INDEX ${constraint.indexname};`,
+                `ALTER TABLE ${tableSql} ADD CONSTRAINT ${conSql} PRIMARY KEY USING INDEX ${sqlIdentifier(constraint.indexname)}${deferralSql(constraint)};`,
               ],
             },
           });
@@ -332,10 +393,22 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
             message: `ADD PRIMARY KEY "${conName}" without USING INDEX: acquires ACCESS EXCLUSIVE lock with full table scan, blocking reads and writes`,
             ruleId: 'add-pk-without-using-index',
             safeRewrite: {
-              description: 'Create unique index concurrently, then add primary key using the index',
+              description: 'Prove the columns NOT NULL, create the unique index concurrently, then add the primary key using the index',
               steps: [
-                `CREATE UNIQUE INDEX CONCURRENTLY ${conName}_idx ON ${tableName}(...);`,
-                `ALTER TABLE ${tableName} ADD CONSTRAINT ${conName} PRIMARY KEY USING INDEX ${conName}_idx;`,
+                ...(constraint.keys ?? []).flatMap((key) => {
+                  const column = sqlIdentifier(key.String.sval);
+                  const check = sqlIdentifier(`chk_${key.String.sval}_nn`);
+                  return [
+                    `-- Skip the next four statements if ${column} is already NOT NULL (otherwise ADD PRIMARY KEY scans the table for NULLs):`,
+                    `ALTER TABLE ${tableSql} ADD CONSTRAINT ${check} CHECK (${column} IS NOT NULL) NOT VALID;`,
+                    `ALTER TABLE ${tableSql} VALIDATE CONSTRAINT ${check};`,
+                    `ALTER TABLE ${tableSql} ALTER COLUMN ${column} SET NOT NULL;`,
+                    `ALTER TABLE ${tableSql} DROP CONSTRAINT ${check};`,
+                  ];
+                }),
+                `CREATE UNIQUE INDEX CONCURRENTLY ${idxSql} ON ${tableSql} (${keySql})${indexOptionsSql(constraint)};`,
+                `ALTER TABLE ${tableSql} ADD CONSTRAINT ${conSql} PRIMARY KEY USING INDEX ${idxSql}${deferralSql(constraint)};`,
+                PARTITIONED_USING_INDEX_NOTE,
               ],
             },
           });
@@ -359,7 +432,7 @@ export function checkAddConstraint(stmt: ParsedStatement): CheckResult[] {
               `-- EXCLUDE constraints always require ACCESS EXCLUSIVE lock with no safe alternative.`,
               `-- Minimize impact by setting a low lock_timeout:`,
               `SET lock_timeout = '2s';`,
-              `ALTER TABLE ${tableName} ADD CONSTRAINT ${conName} EXCLUDE USING gist (...);`,
+              `ALTER TABLE ${tableSql} ADD CONSTRAINT ${conSql} EXCLUDE USING gist (...);`,
               `-- Retry in a loop if lock_timeout expires.`,
             ],
           },
@@ -430,8 +503,10 @@ export function checkDomainConstraint(stmt: ParsedStatement): CheckResult[] {
     const node = stmt.node as {
       typeName?: Array<{ String: { sval: string } }>;
       subtype: string;
+      def?: { Constraint?: { skip_validation?: boolean } };
     };
-    if (node.subtype === 'C') {
+    // NOT VALID skips the scan (typecmds.c AlterDomainAddConstraint validates only when !skip_validation).
+    if (node.subtype === 'C' && node.def?.Constraint?.skip_validation !== true) {
       // 'C' = ADD CONSTRAINT in AlterDomainStmt subtype enum
       const domainName = node.typeName?.[node.typeName.length - 1]?.String?.sval ?? '<unknown>';
       results.push({
