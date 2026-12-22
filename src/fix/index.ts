@@ -16,12 +16,15 @@
  */
 
 import { existsSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { ParsedStatement } from '../parser.js';
 import type { AnalysisResult, PgfenceConfig } from '../types.js';
 import { detectFormat, extractSQL, parseExtractedStatements } from '../analyzer.js';
 import { readTextMigrationFile } from '../extractors/file-guards.js';
+import { splitMigrationSections } from '../extractors/migration-sections.js';
+import { parseSQL } from '../parser.js';
+import { findStatementExtent, splitLeadingTrivia } from '../sql-scan.js';
 import { createTransactionState, processTransactionStmt } from '../transaction-state.js';
 import {
   TIER1_POLICY_RULE_IDS,
@@ -43,30 +46,29 @@ interface TextEdit {
 }
 
 /**
- * Replace each edit's span with its replacement text, preserving the leading
- * and trailing whitespace of the original span exactly. Edits are applied from
- * the highest offset down so earlier offsets stay valid throughout.
- *
- * ParsedStatement.startOffset/endOffset come from libpg-query's stmt_location/
- * stmt_len, which do NOT include the statement's own trailing ";" - that
- * character sits in the one-character gap between this statement's endOffset
- * and the next statement's startOffset (verified empirically; parser.ts's own
- * rawSql trimming works around the same quirk). Every Tier 1 replacement text
- * already carries its own trailing ";", so if we replaced only [start, end)
- * the original ";" would be left behind right after it, producing "...;;".
- * Extend the replaced span to swallow that one orphaned ";" when present.
+ * Replace each edit's span (the statement's own tokens, without the comments around it or its
+ * semicolon), from the last one back so earlier offsets stay valid.
  */
 function applyEdits(fullText: string, edits: TextEdit[]): string {
   const sorted = [...edits].sort((a, b) => b.start - a.start);
   let text = fullText;
   for (const edit of sorted) {
-    const end = text[edit.end] === ';' ? edit.end + 1 : edit.end;
-    const segment = text.slice(edit.start, end);
-    const leading = segment.match(/^\s*/)?.[0] ?? '';
-    const trailing = segment.match(/\s*$/)?.[0] ?? '';
-    text = text.slice(0, edit.start) + leading + edit.replacement + trailing + text.slice(end);
+    text = text.slice(0, edit.start) + edit.replacement + text.slice(edit.end);
   }
   return text;
+}
+
+/** Runner marker lines a SET must come after, or the runner ignores or rejects it. */
+const UP_MARKER = /^[ \t]*--[ \t]*(?:\+goose[ \t]+Up|\+migrate[ \t]+Up|migrate:up)\b[^\n]*(?:\n|$)/im;
+
+/** The part of the file its runner does not run on the way up. */
+function rollbackText(text: string): string {
+  const { sql } = splitMigrationSections(text);
+  let hidden = '';
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== sql[i]) hidden += text[i];
+  }
+  return hidden;
 }
 
 function siblingPath(filePath: string, suffix: string): string {
@@ -96,10 +98,19 @@ export async function applyFixesToFile(
   const manual: FixedFinding[] = [];
 
   let fileText = '';
+  /** The same text at the same offsets, with a runner's Down section blanked out. */
+  let upText = '';
   let fileStmts: ParsedStatement[] = [];
+  let hasByteOrderMark = false;
+  let runnerWrapsFile = config.assumeInTransaction === true;
   if (supportsInPlaceFix) {
     const extraction = await extractSQL(filePath, config);
-    fileText = extraction.sql;
+    // The file as it is on disk. extraction.sql has the goose/dbmate Down section blanked out at the
+    // same offsets, so writing that back would delete the rollback.
+    fileText = extraction.sourceText ?? extraction.sql;
+    upText = extraction.sql;
+    hasByteOrderMark = (await readFile(filePath, 'utf8')).charCodeAt(0) === 0xfeff;
+    if (extraction.autoCommit !== undefined) runnerWrapsFile = !extraction.autoCommit;
     fileStmts = await parseExtractedStatements(extraction, filePath);
   }
 
@@ -126,7 +137,7 @@ export async function applyFixesToFile(
       // `assume-in-transaction`: the runner wraps the file, so every statement is inside a
       // transaction even without an explicit BEGIN.
       explicitlyInBlock.set(stmt, txState.active);
-      inTransactionBlock.set(stmt, txState.active || config.assumeInTransaction === true);
+      inTransactionBlock.set(stmt, txState.active || runnerWrapsFile);
     }
   }
 
@@ -184,8 +195,9 @@ export async function applyFixesToFile(
         ruleId: check.ruleId,
         kind: 'statement',
         status: 'skipped',
-        reason: (config.assumeInTransaction === true && !explicitlyInBlock.get(stmt)
-          ? 'assume-in-transaction is on, so this migration is treated as running inside a transaction opened by ' +
+        reason: (!explicitlyInBlock.get(stmt)
+          ? (config.assumeInTransaction === true ? 'assume-in-transaction is on, so ' : '') +
+            'this migration is treated as running inside a transaction opened by ' +
             'the migration runner (not an explicit BEGIN...COMMIT); '
           : 'this statement is inside an explicit BEGIN...COMMIT block; ') +
           'CONCURRENTLY cannot run inside a ' +
@@ -209,7 +221,21 @@ export async function applyFixesToFile(
       continue;
     }
 
-    edits.push({ start: stmt.startOffset, end: stmt.endOffset, replacement: outcome.replacement });
+    // A rewrite that comes out the same (the keyword was not where the pattern looks) fixed nothing.
+    const extent = findStatementExtent(upText, stmt.startOffset, stmt.endOffset);
+    const current = extent ? fileText.slice(extent.start, extent.end) : '';
+    const replacement = splitLeadingTrivia(outcome.replacement).body.replace(/;\s*$/, '');
+    if (!extent || replacement === current) {
+      tier1.push({
+        ruleId: check.ruleId,
+        kind: 'statement',
+        status: 'skipped',
+        reason: 'the statement is written in a way pgfence does not rewrite automatically (for example a comment between the keywords); apply the safe rewrite from the report',
+        before: previewOf(check.statement),
+      });
+      continue;
+    }
+    edits.push({ start: extent.start, end: extent.end, replacement });
     tier1.push({
       ruleId: check.ruleId,
       kind: 'statement',
@@ -263,12 +289,31 @@ export async function applyFixesToFile(
   if (supportsInPlaceFix && (edits.length > 0 || policyInsertLines.length > 0)) {
     let newText = applyEdits(fileText, edits);
     if (policyInsertLines.length > 0 && fileStmts.length > 0) {
-      const insertAt = fileStmts[0].startOffset;
+      const marker = UP_MARKER.exec(newText);
+      const insertAt = marker ? marker.index + marker[0].length : fileStmts[0].startOffset;
       const block = `${policyInsertLines.join('\n')}\n\n`;
       newText = newText.slice(0, insertAt) + block + newText.slice(insertAt);
     }
-    await writeFile(filePath, newText, 'utf8');
-    modified = true;
+    // Never write a file that no longer parses to the same number of statements.
+    let problem: string | null = null;
+    try {
+      const after = await parseSQL(splitMigrationSections(newText).sql);
+      if (rollbackText(newText) !== rollbackText(fileText)) problem = 'it would change the Down section';
+      if (after.length !== fileStmts.length + policyInsertLines.length) problem = 'the statement count changed';
+    } catch (err) {
+      problem = err instanceof Error ? err.message : String(err);
+    }
+    if (problem === null) {
+      await writeFile(filePath, (hasByteOrderMark ? '\uFEFF' : '') + newText, 'utf8');
+      modified = true;
+    } else {
+      for (const finding of tier1) {
+        if (finding.status !== 'fixed') continue;
+        finding.status = 'skipped';
+        finding.reason = `the rewritten file would not parse (${problem}), so nothing was written; apply the safe rewrite from the report`;
+        delete finding.after;
+      }
+    }
   }
 
   // --- Tier 2: multi-file scaffolds (--split), never touches the original file ---

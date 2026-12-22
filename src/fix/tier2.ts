@@ -30,6 +30,7 @@
  *   PRIMARY KEY; not one of the three, left as a manual recipe.
  */
 
+import { findStatementExtent } from '../sql-scan.js';
 import type { ParsedStatement } from '../parser.js';
 import type { CheckResult } from '../types.js';
 import { parseSQL } from '../parser.js';
@@ -121,6 +122,7 @@ interface AlterTableCmdNode {
       deferrable?: boolean;
       initdeferred?: boolean;
       nulls_not_distinct?: boolean;
+      without_overlaps?: boolean;
       including?: unknown[];
       options?: unknown[];
       indexspace?: string;
@@ -172,8 +174,10 @@ async function buildAddColumnNotNull(check: CheckResult): Promise<Tier2BuildResu
   }
 
   const isolatedText = check.statement.trim().endsWith(';') ? check.statement.trim() : `${check.statement.trim()};`;
-  const beforeColumn = isolatedText.slice(0, colLoc); // e.g. "ALTER TABLE orders ADD COLUMN "
-  const columnAndType = isolatedText.slice(colLoc, notNullLoc).trimEnd(); // e.g. "status text"
+  // Parser locations are byte offsets, not character offsets.
+  const isolatedBytes = Buffer.from(isolatedText, 'utf8');
+  const beforeColumn = isolatedBytes.subarray(0, colLoc).toString('utf8'); // e.g. "ALTER TABLE orders ADD COLUMN "
+  const columnAndType = isolatedBytes.subarray(colLoc, notNullLoc).toString('utf8').trimEnd(); // e.g. "status text"
   const ifNotExists = cmd.missing_ok === true ? '' : 'IF NOT EXISTS ';
   const expandSql = `${beforeColumn}${ifNotExists}${columnAndType};`;
 
@@ -204,7 +208,7 @@ async function buildAddColumnNotNull(check: CheckResult): Promise<Tier2BuildResu
     status: 'generated',
     slug: `${sanitizeIdentifierFragment(node.relation.relname)}_${sanitizeIdentifierFragment(colDef.colname)}`,
     files: [
-      { suffix: '1-expand', label: 'Expand: add the column as nullable (instant, no lock)', content: expandSql },
+      { suffix: '1-expand', label: 'Expand: add the column as nullable (brief lock, no rewrite)', content: expandSql },
       { suffix: '2-backfill.MANUAL', label: 'Backfill: out-of-band template, needs manual scheduling', content: backfillSql },
       { suffix: '3-contract', label: 'Contract: enforce NOT NULL via NOT VALID + VALIDATE', content: contractSql },
     ],
@@ -244,7 +248,8 @@ async function buildAddForeignKey(check: CheckResult): Promise<Tier2BuildResult>
     };
   }
 
-  const expandSql = `${check.statement.trim().replace(/;+$/, '')} NOT VALID;`;
+  const extent = findStatementExtent(check.statement, 0, check.statement.length);
+  const expandSql = `${check.statement.slice(0, extent?.end ?? check.statement.length).trim()} NOT VALID;`;
   const tableName = formatQualifiedRelation(node.relation);
   const contractSql = `ALTER TABLE ${tableName} VALIDATE CONSTRAINT ${quoteIdentifier(constraint.conname)};`;
 
@@ -300,6 +305,12 @@ async function buildAddUnique(check: CheckResult): Promise<Tier2BuildResult> {
           '(postgresql.org/docs/current/sql-altertable.html); apply the recipe manually',
       };
     }
+  }
+  if (constraint.without_overlaps === true) {
+    return {
+      status: 'skipped',
+      reason: 'UNIQUE ... WITHOUT OVERLAPS needs a GiST index that a unique index cannot replace; there is no online form, apply it in a maintenance window',
+    };
   }
   const keys = (constraint.keys ?? [])
     .map((k) => k.String?.sval)
