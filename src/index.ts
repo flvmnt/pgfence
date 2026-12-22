@@ -309,7 +309,10 @@ try {
 program
   .name('pgfence')
   .description('Postgres migration safety CLI: lock mode analysis, risk scoring, and safe rewrite recipes')
-  .version(pkg.version);
+  .version(pkg.version)
+  // Exit 1 means "findings". A mistyped option is not a finding, so usage errors exit 2 like every
+  // other run that checked nothing.
+  .exitOverride((err) => process.exit(err.exitCode === 0 ? 0 : 2));
 
 program
   .command('analyze')

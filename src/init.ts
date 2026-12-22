@@ -8,36 +8,60 @@ import { fileURLToPath } from 'node:url';
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const PRE_COMMIT_HOOK_CONTENT = `#!/bin/sh
+const SCRIPT_MIGRATIONS = ['*.sql', '*.ts', '*.js'];
+
+/** Where common tools keep their migrations. Git matches `*` across directories. */
+const MIGRATION_LAYOUTS: ReadonlyArray<{ directory: string; files: readonly string[] }> = [
+  { directory: 'prisma/migrations', files: ['*/migration.sql'] },
+  { directory: 'supabase/migrations', files: ['*.sql'] },
+  { directory: 'drizzle', files: ['*.sql'] },
+  { directory: 'db/migrations', files: SCRIPT_MIGRATIONS },
+  { directory: 'src/migrations', files: SCRIPT_MIGRATIONS },
+  { directory: 'migrations', files: SCRIPT_MIGRATIONS },
+];
+
+const shellQuote = (text: string): string => `'${text.replace(/'/g, "'\\''")}'`;
+
+/** `prefix` is the directory of the project inside the repository: git runs hooks from the root. */
+function preCommitHook(patterns: readonly string[], prefix: string): string {
+  return `#!/bin/sh
 # pgfence pre-commit hook
-# Block commits that introduce high-risk database migrations
-# Customize the migrations path below to match your project layout.
+# Runs pgfence analyze on the migrations in this commit and blocks the ones above --max-risk.
+# Change these patterns to match your project layout.
+pgfence_staged() {
+  git diff --cached --name-only -z --diff-filter=ACMR -- \\
+    ${patterns.map(shellQuote).join(' \\\n    ')}
+}
 
-echo "Running pgfence safety checks..."
+if [ -n "$(pgfence_staged | tr '\\0' '\\n')" ]; then
+  if ! pgfence_staged | xargs -0 git diff --quiet --; then
+    echo "pgfence reads the files on disk, but a staged migration has changes that are not staged."
+    echo "Stage them with git add, or undo them, then commit again."
+    exit 1
+  fi
 
-if [ -x ./node_modules/.bin/pgfence ]; then
-  ./node_modules/.bin/pgfence analyze --ci --max-risk medium migrations/*.sql
+  if [ -x ${shellQuote(`./${prefix}node_modules/.bin/pgfence`)} ]; then
+    pgfence_bin=${shellQuote(`./${prefix}node_modules/.bin/pgfence`)}
+  elif [ -x ./node_modules/.bin/pgfence ]; then
+    pgfence_bin=./node_modules/.bin/pgfence
+  elif command -v pgfence >/dev/null 2>&1; then
+    pgfence_bin=pgfence
+  else
+    echo "pgfence not found. Install it: npm install -D @flvmnt/pgfence"
+    exit 1
+  fi
+
+  pgfence_staged | xargs -0 "$pgfence_bin" analyze --ci --max-risk medium
   status=$?
-elif command -v pgfence >/dev/null 2>&1; then
-  pgfence analyze --ci --max-risk medium migrations/*.sql
-  status=$?
-else
-  echo "pgfence not found. Install it: npm install -D @flvmnt/pgfence"
-  exit 1
-fi
-
-# Exit 2 is not a risk finding: pgfence could not do its job (nothing analyzed,
-# bad glob, unreadable config). Raising --max-risk will not help, so say so.
-if [ "$status" -eq 2 ]; then
-  echo "pgfence could not analyze your migrations. Check the output above."
-  exit 1
-fi
-
-if [ "$status" -ne 0 ]; then
-  echo "pgfence found dangerous migrations. Fix them or use an exemption."
-  exit 1
+  # xargs reports 123 when the command exits 1 to 125 (GNU) and 1 on macOS.
+  if [ "$status" -ne 0 ]; then
+    echo "pgfence blocked this commit. The report above says what to change."
+    echo "To accept a finding, add a comment above the statement: -- pgfence-ignore: <rule-id>"
+    exit 1
+  fi
 fi
 `;
+}
 
 async function loadPackageVersion(): Promise<string> {
   const packageJsonPath = resolve(__dirname, '../package.json');
@@ -87,14 +111,26 @@ jobs:
 `;
 }
 
+async function repositoryLocation(cwd: string): Promise<{ root: string; prefix: string }> {
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel', '--show-prefix'], { cwd });
+    const [root = cwd, prefix = ''] = stdout.split('\n');
+    return { root, prefix };
+  } catch {
+    // Not a repository. Without a .husky folder the hooks lookup below reports that.
+    return { root: cwd, prefix: '' };
+  }
+}
+
 export async function installHooks(): Promise<void> {
   const cwd = process.cwd();
-  const huskyPath = join(cwd, '.husky');
+  const { root, prefix } = await repositoryLocation(cwd);
+  const huskyPath = [cwd, root].map((directory) => join(directory, '.husky')).find((path) => existsSync(path));
 
   let targetDir: string;
   let usingHusky = false;
 
-  if (existsSync(huskyPath)) {
+  if (huskyPath) {
     targetDir = huskyPath;
     usingHusky = true;
   } else {
@@ -120,21 +156,30 @@ export async function installHooks(): Promise<void> {
     if (error.code !== 'ENOENT') throw err;
   }
 
-  if (existingContent.includes('pgfence analyze')) {
+  if (existingContent.includes('pgfence pre-commit hook') || existingContent.includes('pgfence analyze')) {
     console.log(`✅ pgfence pre-commit hook is already installed in ${targetDir}`);
     return;
   }
 
   const existingBody = existingContent.replace(/^#![^\n]*\n?/, '');
+  const found = MIGRATION_LAYOUTS.filter((layout) => existsSync(join(cwd, layout.directory)));
+  const layouts = found.length > 0 ? found : MIGRATION_LAYOUTS.slice(-1);
+  const patterns = layouts.flatMap((layout) => layout.files.map((file) => `${prefix}${layout.directory}/${file}`));
+  const hook = preCommitHook(patterns, prefix);
   const newContent = existingBody
-    ? `${PRE_COMMIT_HOOK_CONTENT}\n# Existing pre-commit hook preserved below\n${existingBody}`
-    : PRE_COMMIT_HOOK_CONTENT;
+    ? `${hook}\n# Existing pre-commit hook preserved below\n${existingBody}`
+    : hook;
 
   await mkdir(targetDir, { recursive: true });
   await writeFile(hookFile, newContent);
   await chmod(hookFile, '755');
 
   console.log(`✅ pgfence pre-commit hook installed successfully in ${targetDir}`);
+  if (found.length === 0) {
+    console.warn(`⚠️ No migrations folder found, so the hook checks nothing yet. Put your path in pgfence_staged() in ${hookFile}`);
+  } else {
+    console.log(`It checks staged files that match ${patterns.join(', ')}. To change that, edit pgfence_staged() in ${hookFile}`);
+  }
   if (usingHusky) {
     console.log('💡 Note: You are using husky. Ensure husky is installed and enabled.');
   }
