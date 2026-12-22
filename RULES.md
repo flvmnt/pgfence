@@ -72,6 +72,8 @@ HIGH regardless of the types involved.
 - `RENAME TABLE`
 - `ALTER COLUMN DROP NOT NULL`
 - Adding constraints `USING INDEX` (brief ACCESS EXCLUSIVE metadata change)
+- `OWNER TO`, `SET STORAGE`, `SET COMPRESSION`, `REPLICA IDENTITY`, `ENABLE/DISABLE RULE`,
+  `CREATE RULE`, `DROP RULE` and `CREATE OR REPLACE VIEW` (`brief-access-exclusive`)
 
 The lock is brief but ACCESS EXCLUSIVE still queues behind every running
 transaction on the table. Always set `lock_timeout` before issuing them.
@@ -82,6 +84,9 @@ Most `ADD CONSTRAINT` forms take ACCESS EXCLUSIVE on the target table. The main
 exception is `FOREIGN KEY`, which takes SHARE ROW EXCLUSIVE on both tables.
 
 - `ADD CONSTRAINT ... FOREIGN KEY` (locks BOTH tables in this mode)
+- `CREATE TABLE ... REFERENCES existing` (`create-table-foreign-key`): the new table is empty, but `existing` is locked SHARE ROW EXCLUSIVE until the transaction ends
+- `CREATE TABLE ... PARTITION OF parent` (`create-table-partition-of`): ACCESS EXCLUSIVE on the parent. Create the table on its own, then `ATTACH PARTITION`
+- `ALTER DOMAIN ... SET NOT NULL` / `VALIDATE CONSTRAINT` (`alter-domain-validate`): SHARE on every table with a column of the domain, for the whole scan
 - `ADD CONSTRAINT ... CHECK` without `NOT VALID` (ACCESS EXCLUSIVE during validation scan)
 - `ADD COLUMN ... CHECK (...)` (inline CHECK on a new column): the CHECK cannot be `NOT VALID` in column syntax, so it scans the whole table under ACCESS EXCLUSIVE just like `ADD CONSTRAINT ... CHECK`. Add the column first, then the CHECK as `NOT VALID`, then `VALIDATE CONSTRAINT`
 - `ADD CONSTRAINT ... UNIQUE` without `USING INDEX` (ACCESS EXCLUSIVE during full scan)
@@ -101,7 +106,7 @@ scan happens with SHARE UPDATE EXCLUSIVE (does not block writes).
 - `CREATE INDEX` without `CONCURRENTLY`: blocks writes for the entire build duration
 - `DROP INDEX` without `CONCURRENTLY`: ACCESS EXCLUSIVE
 - `REINDEX INDEX`: ACCESS EXCLUSIVE; prefer `REINDEX INDEX CONCURRENTLY` (PG12+)
-- `REINDEX TABLE`: SHARE lock; still blocks writes
+- `REINDEX TABLE`: SHARE on the table plus ACCESS EXCLUSIVE on each index. Writes wait, and so does nearly every read, because planning a query locks all indexes of the table
 
 Always:
 
@@ -159,9 +164,10 @@ current rule list before relying on this.
 - **`ALTER ... SET SCHEMA`** and **`ALTER INDEX` / `VIEW` / `SEQUENCE` / `TYPE` / `FUNCTION` / `TRIGGER` / `POLICY ... RENAME`, `RENAME CONSTRAINT`**: compatibility hazards. Every client that uses the old name or schema breaks when the statement commits. `ALTER INDEX ... RENAME` takes only SHARE UPDATE EXCLUSIVE on PG12+ (ACCESS EXCLUSIVE on the index before PG12, which applies when `--min-pg-version` is below 12); renames of functions and types lock the object, not any table.
 - **`ALTER TABLE t REPLICA IDENTITY NOTHING`**: UPDATE and DELETE fail on a table that a publication publishes updates or deletes for. Use the primary key or a unique non-null index.
 - **`CREATE TABLE` without a primary key** (LOW): no replica identity for logical replication, CDC and online repack tools. Not reported for temp, unlogged, partition and `LIKE` tables, or when the same file adds a key afterwards.
+- **`DROP OWNED BY role`** (`drop-owned`): drops every object the role owns, tables and data included. Use `REASSIGN OWNED BY` first.
 - **`DROP DATABASE`**: irreversible. Move this to a separate ops procedure, never put it in a migration file.
-- **`ALTER TABLE child INHERIT parent`**: catalog-bound inheritance change under ACCESS EXCLUSIVE on child and parent.
-- **`ALTER TABLE child NO INHERIT parent`**: brief ACCESS EXCLUSIVE on child and parent.
+- **`ALTER TABLE child INHERIT parent`**: ACCESS EXCLUSIVE on the child, SHARE UPDATE EXCLUSIVE on the parent. Queries on the parent start returning the child's rows.
+- **`ALTER TABLE child NO INHERIT parent`**: ACCESS EXCLUSIVE on the child, ACCESS SHARE on the parent. Queries on the parent stop returning the child's rows.
 - **`CREATE TYPE x AS ENUM (...)`**: Postgres has no `ALTER TYPE x DROP VALUE`. If you may ever need to remove a value, prefer a lookup table or a `CHECK` constraint.
 
 ### Lock held across a long operation
@@ -244,8 +250,9 @@ for the whole backfill.
 ### Add a NOT NULL column with a default
 
 ```sql
--- Migration 1: nullable, fast metadata-only on PG11+
+-- Migration 1: nullable, no table rewrite. The default covers rows inserted from now on
 ALTER TABLE t ADD COLUMN IF NOT EXISTS col text;
+ALTER TABLE t ALTER COLUMN col SET DEFAULT '<default>';
 
 -- Migration 2: batched backfill (separate file, no transaction wrapper)
 DO $$
@@ -262,6 +269,7 @@ BEGIN
     FROM batch
     WHERE t.ctid = batch.ctid;
     GET DIAGNOSTICS updated = ROW_COUNT;
+    COMMIT;  -- without this every batch stays locked until the last one is done
   END LOOP;
 END $$;
 

@@ -36,6 +36,14 @@ This tracked reference keeps the shipped open-source rule families easy to audit
 
 `Destructive operation checks` cover `DROP TABLE`, `DROP SCHEMA`, `DROP COLUMN`, `TRUNCATE`, dangerous `DELETE`, `DROP ... CASCADE`, drops of views, sequences, types, domains, extensions and functions, and similar operations where the migration is intentionally destructive or easy to misuse.
 
+### Locks on tables that already exist
+
+`Locks on tables that already exist` covers creating a new table that references another one (`create-table-foreign-key`) or becomes a partition (`create-table-partition-of`). The new table is empty, but the existing one is locked until the transaction ends.
+
+### Catalog-only changes under ACCESS EXCLUSIVE
+
+`Catalog-only changes under ACCESS EXCLUSIVE` covers `OWNER TO`, `SET STORAGE`, `SET COMPRESSION`, `REPLICA IDENTITY`, rules and `CREATE OR REPLACE VIEW` (`brief-access-exclusive`), plus `DROP OWNED BY` (`drop-owned`) and validating domain changes (`alter-domain-validate`).
+
 ### Partition operations (ATTACH/DETACH)
 
 `Partition operations (ATTACH/DETACH)` cover attach and detach operations, including the concurrency differences that matter on PostgreSQL 14 and newer.
