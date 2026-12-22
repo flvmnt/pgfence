@@ -159,7 +159,7 @@ describe.skipIf(!hasBuiltCli())('CLI e2e (built binary)', () => {
     });
 
     it('exits 1 when unknown handling blocks unanalyzable SQL', async () => {
-        const fixture = path.join(fixturesDir, 'dynamic-typeorm.ts');
+        const fixture = path.join(fixturesDir, 'runtime-typeorm.ts');
         await expect(
             execPromise(`node "${distCliPath}" analyze --ci --unknown block --max-risk critical --no-lock-timeout --no-statement-timeout --format typeorm "${fixture}"`),
         ).rejects.toMatchObject({ code: 1 });

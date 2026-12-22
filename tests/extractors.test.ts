@@ -73,12 +73,12 @@ describe('Extractor: TypeORM', () => {
         expect(result.sql).not.toContain('DROP INDEX'); // Should skip down()
     });
 
-    it('should issue a warning for dynamic SQL', async () => {
+    it('should read SQL built from a constant of the same file', async () => {
         const filePath = path.join(fixturesDir, 'dynamic-typeorm.ts');
         const result = await extractTypeORMSQL(filePath);
 
-        expect(result.warnings.length).toBeGreaterThan(0);
-        expect(result.warnings[0].message).toContain('Dynamic SQL');
+        expect(result.warnings).toEqual([]);
+        expect(result.sql).toContain('ALTER TABLE users ADD COLUMN age INT');
     });
 
     it('should warn if no up() method is found', async () => {
@@ -190,11 +190,11 @@ describe('Extractor: Knex', () => {
         expect(result.sql).toContain('age');
     });
 
-    it('should warn on dynamic SQL', async () => {
+    it('should read SQL built from a constant of the same file', async () => {
         const filePath = path.join(fixturesDir, 'knex-dynamic.ts');
         const result = await extractKnexSQL(filePath);
-        expect(result.warnings.length).toBeGreaterThan(0);
-        expect(result.warnings[0].message).toContain('Dynamic SQL');
+        expect(result.warnings).toEqual([]);
+        expect(result.sql).toContain('ALTER TABLE users ADD COLUMN age INT');
     });
 
     it('should warn if no up() function is found', async () => {
@@ -429,11 +429,11 @@ describe('Extractor: Sequelize', () => {
         expect(result.sourceRanges).toHaveLength(1);
     });
 
-    it('should warn on dynamic SQL', async () => {
+    it('should read SQL built from a constant of the same file', async () => {
         const filePath = path.join(fixturesDir, 'sequelize-dynamic.js');
         const result = await extractSequelizeSQL(filePath);
-        expect(result.warnings.length).toBeGreaterThan(0);
-        expect(result.warnings[0].message).toContain('Dynamic SQL');
+        expect(result.warnings).toEqual([]);
+        expect(result.sql).toContain('CREATE INDEX idx_users_email ON users(email)');
     });
 
     it('should warn as unanalyzable if no up() function is found', async () => {

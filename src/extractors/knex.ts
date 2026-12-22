@@ -10,6 +10,9 @@
  */
 
 import type { ExtractionResult, ExtractionWarning } from '../types.js';
+import { joinSqlPieces } from '../sql-pieces.js';
+import { StaticStrings, collectAliases, findUninspectedUses, unwrapTypeCasts } from './static-source.js';
+import type { MemberInspection } from './static-source.js';
 import { readTextMigrationFile } from './file-guards.js';
 import { transpileKnexSchemaCall } from './knex-transpiler.js';
 
@@ -19,12 +22,6 @@ interface TSNode {
   range?: [number, number];
   [key: string]: unknown;
 }
-
-const SCHEMA_BUILDER_METHODS = new Set([
-  'createTable', 'createTableIfNotExists', 'alterTable', 'table',
-  'dropTable', 'dropTableIfExists', 'renameTable',
-  'dropColumn', 'renameColumn',
-]);
 
 export async function extractKnexSQL(filePath: string): Promise<ExtractionResult> {
   const source = await readTextMigrationFile(filePath);
@@ -60,6 +57,8 @@ export async function extractKnexSQLFromSource(
     return { sql: '', warnings };
   }
 
+  unwrapTypeCasts(ast);
+  const staticStrings = new StaticStrings(ast);
   const autoCommit = detectAutoCommit(ast);
   const upFn = findUpFunction(ast);
   if (!upFn) {
@@ -87,6 +86,41 @@ export async function extractKnexSQLFromSource(
   const knexParam = params?.[0];
   const knexName = knexParam?.type === 'Identifier' ? (knexParam.name as string) : 'knex';
 
+  const knexNames = new Set([knexName]);
+  collectAliases(upFn, knexNames);
+  const followedTransactions = collectTransactionNames(upFn, knexNames);
+  const parameterNames = new Set([...knexNames, ...collectParameterNames(upFn)]);
+  const inspectedCalls = new Set<TSNode>();
+
+  // Gap 13: Transpile one schema builder call to SQL
+  const inspectSchemaCall = (call: TSNode): void => {
+    const method = ((call.callee as TSNode).property as TSNode).name as string;
+    if (KNEX_SCHEMA_READS.has(method)) return;
+    foundQuery = true;
+    const loc = call.loc?.start ?? { line: 0, column: 0 };
+    if (method === 'raw') {
+      const text = staticStrings.text((call.arguments as TSNode[])[0]);
+      if (text !== null) {
+        queries.push(text.value);
+        sourceRanges.push(text.range);
+        return;
+      }
+    }
+    const result = transpileKnexSchemaCall(call, filePath);
+    queries.push(...result.sql);
+    for (let i = 0; i < result.sql.length; i++) sourceRanges.push(nodeRange(call));
+    if (result.sql.length === 0 && result.warnings.length === 0) {
+      warnings.push({
+        filePath,
+        line: loc.line,
+        column: loc.column,
+        message: 'Schema builder call: could not transpile to SQL',
+        unanalyzable: true,
+      });
+    }
+    warnings.push(...result.warnings);
+  };
+
   walkNodeWithContext(upFn, {
     enter(node: TSNode) {
       if (conditionalTypes.has(node.type)) conditionalDepth++;
@@ -95,13 +129,18 @@ export async function extractKnexSQLFromSource(
         trackKnexAliases(node, rawFunctionNames, schemaNames);
       }
 
-      if (node.type !== 'CallExpression') return;
+      if (node.type !== 'CallExpression') {
+        return;
+      }
+      if (inspectedCalls.has(node)) return;
+      // defaultTo(knex.raw('now()')) is a piece of another statement, not a statement of its own.
+      for (const fragment of rawFragments(node, parameterNames)) inspectedCalls.add(fragment);
 
       if (isRawCall(node) || isRawFunctionCall(node, rawFunctionNames)) {
         foundQuery = true;
         const args = node.arguments as TSNode[];
         if (args.length === 0) return;
-        const extracted = extractStringLiteral(args[0]);
+        const extracted = staticStrings.text(args[0]);
         if (extracted !== null) {
           queries.push(extracted.value);
           sourceRanges.push(extracted.range);
@@ -125,7 +164,7 @@ export async function extractKnexSQLFromSource(
             unanalyzable: true,
           });
         }
-      } else if (isQueryBuilderCall(node, knexName)) {
+      } else if (isQueryBuilderCall(node, knexNames)) {
         // knex('users').del(), knex.table('t').update(...): DML pgfence cannot see.
         foundQuery = true;
         const loc = node.loc?.start ?? { line: 0, column: 0 };
@@ -136,32 +175,41 @@ export async function extractKnexSQLFromSource(
           message: 'Knex query builder call detected: pgfence can only analyze knex.raw() and knex.schema calls, any INSERT/UPDATE/DELETE it runs was not analyzed',
           unanalyzable: true,
         });
-      } else if (isSchemaBuilderCall(node, schemaNames)) {
-        foundQuery = true;
-        // Gap 13: Transpile schema builder calls to SQL
-        const result = transpileKnexSchemaCall(node, filePath);
-        if (result.sql.length > 0) {
-          queries.push(...result.sql);
-          for (let i = 0; i < result.sql.length; i++) {
-            sourceRanges.push(nodeRange(node));
-          }
-        } else if (result.warnings.length === 0) {
-          const loc = node.loc?.start ?? { line: 0, column: 0 };
-          warnings.push({
-            filePath,
-            line: loc.line,
-            column: loc.column,
-            message: 'Schema builder call: could not transpile to SQL',
-            unanalyzable: true,
-          });
+      } else {
+        const chain = schemaBuilderChain(node, schemaNames);
+        if (chain === null) return;
+        for (const call of chain) {
+          inspectedCalls.add(call);
+          inspectSchemaCall(call);
         }
-        warnings.push(...result.warnings);
       }
     },
     leave(node: TSNode) {
       if (conditionalTypes.has(node.type)) conditionalDepth--;
     },
   });
+
+  const handles = new Set([...knexNames, ...schemaNames, ...rawFunctionNames]);
+  const inspect = (member: string, access: TSNode, parent: TSNode | undefined): MemberInspection => {
+    const owner = (access.object as TSNode | undefined)?.name as string | undefined;
+    if (owner !== undefined && schemaNames.has(owner)) return 'called';
+    if (member === 'transaction') return followedTransactions.has(access) ? 'always' : 'never';
+    if (member === 'client') return isClientSetting(access, parent) ? 'always' : 'never';
+    // knex.select(knex.raw('create_hypertable(...)')) runs the function.
+    if (member === 'select') return parent?.type === 'CallExpression' && !containsRawCall(parent.arguments) ? 'always' : 'never';
+    if (KNEX_HARMLESS_MEMBERS.has(member) || /^(?:where|andWhere|orWhere)/.test(member)) return 'always';
+    return KNEX_FOLLOWED_MEMBERS.has(member) ? 'called' : 'never';
+  };
+  for (const use of findUninspectedUses(upFn, handles, inspect)) {
+    foundQuery = true;
+    warnings.push({
+      filePath,
+      line: use.line,
+      column: use.column,
+      message: `${use.description}: any SQL it runs was not analyzed, manual review required`,
+      unanalyzable: true,
+    });
+  }
 
   // Trust Contract: an up() that yielded no recognized query call is not an empty
   // migration, it is SQL pgfence could not see. Surfacing it as unanalyzable keeps it
@@ -182,7 +230,7 @@ export async function extractKnexSQLFromSource(
     });
   }
 
-  return { sql: queries.join(';\n'), warnings, autoCommit, sourceRanges, sourceText: source, statements: queries };
+  return { sql: joinSqlPieces(queries), warnings, autoCommit, sourceRanges, sourceText: source, statements: queries };
 }
 
 function findUpFunction(ast: TSNode): TSNode | null {
@@ -418,57 +466,145 @@ const KNEX_QUERY_BUILDER_MEMBERS = new Set([
   'table', 'from', 'into', 'queryBuilder', 'insert', 'update', 'del', 'delete', 'truncate', 'upsert',
 ]);
 
-function isQueryBuilderCall(node: TSNode, knexName: string): boolean {
+function isQueryBuilderCall(node: TSNode, knexNames: ReadonlySet<string>): boolean {
   const callee = node.callee as TSNode;
   // knex('users')
-  if (callee?.type === 'Identifier') return (callee.name as string) === knexName;
+  if (callee?.type === 'Identifier') return knexNames.has(callee.name as string);
   // knex.table('users'), knex.from('users'), ...
   if (callee?.type !== 'MemberExpression') return false;
   const obj = callee.object as TSNode;
   const prop = callee.property as TSNode;
-  return obj?.type === 'Identifier' && (obj.name as string) === knexName &&
+  return obj?.type === 'Identifier' && knexNames.has(obj.name as string) &&
     prop?.type === 'Identifier' && KNEX_QUERY_BUILDER_MEMBERS.has(prop.name as string);
 }
 
-function isSchemaBuilderCall(node: TSNode, schemaNames: Set<string>): boolean {
-  const callee = node.callee as TSNode;
-  if (callee?.type !== 'MemberExpression') return false;
-  const prop = callee.property as TSNode;
-  if (prop?.type !== 'Identifier') return false;
-  const name = prop.name as string;
-  if (!SCHEMA_BUILDER_METHODS.has(name)) return false;
-  // Check if callee object looks like knex.schema.X
-  const obj = callee.object as TSNode;
-  if (obj?.type === 'Identifier' && schemaNames.has(obj.name as string)) return true;
-  if (obj?.type === 'MemberExpression') {
-    const schemaProp = obj.property as TSNode;
-    return schemaProp?.type === 'Identifier' && (schemaProp.name as string) === 'schema';
-  }
-  return false;
+/** Schema builder methods that only read the catalog. */
+const KNEX_SCHEMA_READS = new Set(['hasTable', 'hasColumn']);
+
+/** Members of the knex handle that are looked at above when they are called. */
+const KNEX_FOLLOWED_MEMBERS = new Set(['()', 'raw', 'schema', ...KNEX_QUERY_BUILDER_MEMBERS]);
+
+/** Members that build an expression, end a transaction or describe the connection. */
+const KNEX_HARMLESS_MEMBERS = new Set(['fn', 'ref', 'isTransaction', 'userParams', 'commit', 'rollback', 'isCompleted']);
+
+/** `knex.client.config` and the like describe the connection; `knex.client.query()` runs SQL. */
+function isClientSetting(access: TSNode, parent: TSNode | undefined): boolean {
+  return parent?.type === 'MemberExpression' && parent.object === access &&
+    ['config', 'version', 'dialect', 'driverName'].includes((parent.property as TSNode).name as string);
 }
 
-function extractStringLiteral(node: TSNode): { value: string; range: { startOffset: number; endOffset: number } } | null {
-  if (node.type === 'Literal' && typeof node.value === 'string') {
-    return { value: node.value, range: literalContentRange(node) };
+function isFunctionNode(node: TSNode | undefined): boolean {
+  return node?.type === 'ArrowFunctionExpression' || node?.type === 'FunctionExpression';
+}
+
+/** The first argument of every callback: a table builder, a transaction, a join clause. */
+function collectParameterNames(root: TSNode): Set<string> {
+  const names = new Set<string>();
+  walkNode(root, (node) => {
+    const param = isFunctionNode(node) || node === root ? (node.params as TSNode[] | undefined)?.[0] : undefined;
+    if (param?.type === 'Identifier') names.add(param.name as string);
+  });
+  return names;
+}
+
+/** The calls of `knex.schema.a(...).b(...)` in the order they run, or null for any other call. */
+function schemaBuilderChain(node: TSNode, schemaNames: ReadonlySet<string>): TSNode[] | null {
+  const calls: TSNode[] = [];
+  let current: TSNode | undefined = node;
+  while (current?.type === 'CallExpression') {
+    const callee = current.callee as TSNode;
+    const property = callee?.type === 'MemberExpression' ? (callee.property as TSNode) : undefined;
+    if (property?.type !== 'Identifier') return null;
+    // A promise continuation is not a schema change.
+    if (!['then', 'catch', 'finally'].includes(property.name as string)) calls.unshift(current);
+    current = callee.object as TSNode;
   }
-  if (node.type === 'TemplateLiteral') {
-    const quasis = node.quasis as TSNode[];
-    const expressions = node.expressions as TSNode[];
-    if (expressions.length === 0) {
-      return {
-        value: quasis.map((q) => (q.value as { cooked: string }).cooked).join(''),
-        range: literalContentRange(node),
-      };
+  const isSchema = current?.type === 'Identifier'
+    ? schemaNames.has(current.name as string)
+    : current !== undefined && isSchemaMember(current);
+  return isSchema && calls.length > 0 ? calls : null;
+}
+
+/**
+ * Adds the handle of every transaction: the parameter of `knex.transaction(async (trx) => ...)` and
+ * the variable of `const trx = await knex.transaction()`. Returns the `knex.transaction` nodes that
+ * were followed; for any other form the statements inside are not visible.
+ */
+function collectTransactionNames(root: TSNode, names: Set<string>): Set<TSNode> {
+  const followed = new Set<TSNode>();
+  const transactionCall = (node: TSNode | null | undefined): TSNode | null => {
+    const call = node?.type === 'AwaitExpression' ? (node.argument as TSNode) : node;
+    const callee = call?.type === 'CallExpression' ? (call.callee as TSNode) : undefined;
+    return call && callee?.type === 'MemberExpression' && (callee.property as TSNode)?.name === 'transaction' ? call : null;
+  };
+  walkNode(root, (node) => {
+    if (node.type === 'VariableDeclarator') {
+      const call = transactionCall(node.init as TSNode | null);
+      const id = node.id as TSNode;
+      if (call && id.type === 'Identifier' && !isFunctionNode((call.arguments as TSNode[])[0])) {
+        names.add(id.name as string);
+        followed.add(call.callee as TSNode);
+      }
+      return;
     }
-    return null;
-  }
-  return null;
+    const call = transactionCall(node.type === 'CallExpression' ? node : null);
+    const callback = (call?.arguments as TSNode[] | undefined)?.[0];
+    if (!call || !isFunctionNode(callback)) return;
+    const param = (callback?.params as TSNode[])[0] as TSNode | undefined;
+    if (param && param.type !== 'Identifier') return;
+    if (param) names.add(param.name as string);
+    followed.add(call.callee as TSNode);
+  });
+  return followed;
 }
 
-function literalContentRange(node: TSNode): { startOffset: number; endOffset: number } {
-  if (!node.range) return { startOffset: 0, endOffset: 0 };
-  const [start, end] = node.range;
-  return { startOffset: start + 1, endOffset: Math.max(start + 1, end - 1) };
+/** Builder methods that take a raw SQL expression as part of their own statement. */
+const KNEX_EXPRESSION_METHODS = new Set([
+  'defaultTo', 'select', 'where', 'andWhere', 'orWhere', 'whereIn', 'insert', 'update', 'orderBy', 'groupBy',
+  'join', 'leftJoin', 'on', 'from', 'with', 'index', 'unique', 'specificType', 'having',
+]);
+
+/** The name a call chain starts from: `knex` in `knex('users').where(...)`, or `this`. */
+function chainRoot(node: TSNode): string | null {
+  let current: TSNode | undefined = node;
+  while (current?.type === 'CallExpression' || current?.type === 'MemberExpression') {
+    current = (current.type === 'CallExpression' ? current.callee : current.object) as TSNode;
+  }
+  if (current?.type === 'ThisExpression') return 'this';
+  return current?.type === 'Identifier' ? (current.name as string) : null;
+}
+
+function containsRawCall(node: unknown): boolean {
+  let found = false;
+  walkNode(node, (inner) => {
+    if (inner.type === 'CallExpression' && isRawCall(inner)) found = true;
+  });
+  return found;
+}
+
+function rawFragments(node: TSNode, parameterNames: ReadonlySet<string>): TSNode[] {
+  const callee = node.callee as TSNode;
+  if (callee?.type !== 'MemberExpression') return [];
+  const method = (callee.property as TSNode)?.name as string | undefined;
+  if (method === undefined || !KNEX_EXPRESSION_METHODS.has(method)) return [];
+  // Array.from(names, () => knex.raw(...)) has the name of a builder method, but is not one.
+  const root = chainRoot(node);
+  if (root !== 'this' && (root === null || !parameterNames.has(root))) return [];
+  const found: TSNode[] = [];
+  const collect = (inner: unknown): void => {
+    if (Array.isArray(inner)) {
+      inner.forEach(collect);
+      return;
+    }
+    if (!inner || typeof inner !== 'object' || isFunctionNode(inner as TSNode)) return;
+    const child = inner as TSNode;
+    if (child.type === 'CallExpression' && isRawCall(child)) found.push(child);
+    for (const [key, value] of Object.entries(child)) {
+      if (key !== 'parent' && key !== 'loc' && key !== 'range') collect(value);
+    }
+  };
+  collect(node.arguments);
+  return found;
 }
 
 function nodeRange(node: TSNode): { startOffset: number; endOffset: number } {

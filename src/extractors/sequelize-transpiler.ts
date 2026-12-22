@@ -237,6 +237,21 @@ function transpileCreateTable(args: TSNode[], filePath: string): TranspileResult
   return { sql, warnings };
 }
 
+const SERIAL_TYPES: Readonly<Record<string, string>> = {
+  smallint: 'smallserial', integer: 'serial', bigint: 'bigserial',
+};
+
+/** `{ ...base, allowNull: false }`: what `base` holds is not visible here. */
+function pushUnreadAttributes(warnings: ExtractionWarning[], filePath: string, node: TSNode): void {
+  warnings.push({
+    filePath,
+    line: node.loc?.start?.line ?? 0,
+    column: node.loc?.start?.column ?? 0,
+    message: 'Sequelize column definition uses a spread: the attributes it adds were not analyzed, manual review required',
+    unanalyzable: true,
+  });
+}
+
 function parseSequelizeColumnDef(
   node: TSNode,
   filePath: string,
@@ -254,9 +269,13 @@ function parseSequelizeColumnDef(
     let modifiers = '';
     let unresolvedForeignKey = false;
     let defaultNode: TSNode | null = null;
+    let isAutoIncrement = false;
 
     for (const prop of props) {
-      if (prop.type !== 'Property') continue;
+      if (prop.type !== 'Property') {
+        pushUnreadAttributes(warnings, filePath, prop);
+        continue;
+      }
       const key = prop.key as TSNode;
       const keyName = key.type === 'Identifier' ? (key.name as string) : null;
       const value = prop.value as TSNode;
@@ -288,7 +307,7 @@ function parseSequelizeColumnDef(
           }
           break;
         case 'autoIncrement':
-          // Handled by SERIAL type
+          isAutoIncrement = value.type === 'Literal' && value.value === true;
           break;
         case 'references':
           if (value.type === 'ObjectExpression') {
@@ -334,6 +353,11 @@ function parseSequelizeColumnDef(
           break;
         }
       }
+    }
+
+    // On an existing table this is a serial column: a sequence default, and a rewrite of every row.
+    if (isAutoIncrement && warnOnUnresolvedDefault) {
+      type = SERIAL_TYPES[type.toLowerCase()] ?? type;
     }
 
     if (defaultNode) {
@@ -652,8 +676,21 @@ function transpileChangeColumn(args: TSNode[], filePath: string): TranspileResul
     // for changes that were really just a nullability or default change.
     const props = typeDef.properties as TSNode[];
     let emitted = false;
+    const unread = (node: TSNode, attribute: string): void => {
+      warnings.push({
+        filePath,
+        line: node.loc?.start?.line ?? 0,
+        column: node.loc?.start?.column ?? 0,
+        message: `changeColumn attribute "${attribute}" for "${tableName}"."${colName}" was not analyzed, manual review required`,
+        unanalyzable: true,
+      });
+    };
     for (const prop of props) {
-      if (prop.type !== 'Property') continue;
+      if (prop.type !== 'Property') {
+        pushUnreadAttributes(warnings, filePath, prop);
+        emitted = true;
+        continue;
+      }
       const key = prop.key as TSNode;
       const keyName = key.type === 'Identifier' ? (key.name as string) : null;
       const value = prop.value as TSNode;
@@ -661,8 +698,10 @@ function transpileChangeColumn(args: TSNode[], filePath: string): TranspileResul
         const resolved = resolveSequelizeType(value);
         if (resolved) {
           sql.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" TYPE ${resolved}`);
-          emitted = true;
+        } else {
+          unread(value, 'type');
         }
+        emitted = true;
       } else if (keyName === 'allowNull' && value.type === 'Literal') {
         if (value.value === false) {
           sql.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" SET NOT NULL`);
@@ -677,6 +716,14 @@ function transpileChangeColumn(args: TSNode[], filePath: string): TranspileResul
           sql.push(`ALTER TABLE "${tableName}" ALTER COLUMN "${colName}" SET DEFAULT ${def}`);
           emitted = true;
         }
+      } else if (keyName === 'unique' && value.type === 'Literal') {
+        if (value.value === true) sql.push(`ALTER TABLE "${tableName}" ADD UNIQUE ("${colName}")`);
+        emitted = true;
+      } else if (keyName !== 'comment' && keyName !== 'field' && keyName !== 'onDelete' && keyName !== 'onUpdate' &&
+        !(value.type === 'Literal' && value.value === false)) {
+        // references adds a foreign key, autoIncrement a sequence default: neither is transpiled.
+        unread(prop, keyName ?? '<computed>');
+        emitted = true;
       }
     }
     if (!emitted) {

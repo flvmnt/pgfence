@@ -3,7 +3,21 @@ import { readFile, stat } from 'node:fs/promises';
 const DEFAULT_MAX_MIGRATION_BYTES = 10 * 1024 * 1024;
 
 export async function readTextMigrationFile(filePath: string): Promise<string> {
-  const stats = await stat(filePath);
+  let stats;
+  try {
+    stats = await stat(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    throw new Error(
+      /[*?[]/.test(filePath)
+        ? `No file matches ${filePath}. Your shell expands the pattern before pgfence sees it, so check the path and that it is not inside quotes`
+        : `File not found: ${filePath}`,
+      { cause: err },
+    );
+  }
+  if (stats.isDirectory()) {
+    throw new Error(`${filePath} is a directory. Pass the migration files themselves, for example ${filePath.replace(/\/+$/, '')}/*.sql`);
+  }
   const maxBytes = Number.parseInt(process.env.PGFENCE_MAX_MIGRATION_BYTES ?? '', 10) || DEFAULT_MAX_MIGRATION_BYTES;
 
   if (stats.size > maxBytes) {

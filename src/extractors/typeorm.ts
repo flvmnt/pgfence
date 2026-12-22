@@ -9,6 +9,9 @@
 
 import type { ExtractionResult, ExtractionWarning } from '../types.js';
 import { readTextMigrationFile } from './file-guards.js';
+import { joinSqlPieces } from '../sql-pieces.js';
+import { StaticStrings, findUninspectedUses, unwrapTypeCasts } from './static-source.js';
+import type { MemberInspection } from './static-source.js';
 
 interface TSNode {
   type: string;
@@ -90,6 +93,9 @@ export async function extractTypeORMSQLFromSource(
     return { sql: '', warnings };
   }
 
+  unwrapTypeCasts(ast);
+  const staticStrings = new StaticStrings(ast);
+
   // Find the up() method in the class
   const upInfo = findUpMethod(ast);
   if (!upInfo) {
@@ -170,7 +176,7 @@ export async function extractTypeORMSQLFromSource(
           if (args.length === 0) return;
 
           const arg = args[0];
-          const extracted = extractStringLiteral(arg);
+          const extracted = staticStrings.text(arg);
           if (extracted !== null) {
             queries.push(extracted.value);
             sourceRanges.push(extracted.range);
@@ -202,6 +208,21 @@ export async function extractTypeORMSQLFromSource(
     },
   });
 
+  for (const use of findUninspectedUses(
+    upInfo.body,
+    new Set([...queryRunnerNames, ...managerNames, ...queryFunctionNames]),
+    (member, access, parent) => isInspectedMember(member, access, parent, managerNames),
+  )) {
+    foundQuery = true;
+    warnings.push({
+      filePath,
+      line: use.line,
+      column: use.column,
+      message: `${use.description}: any SQL it runs was not analyzed, manual review required`,
+      unanalyzable: true,
+    });
+  }
+
   // Trust Contract: an up() that yielded no recognized query call is not an empty
   // migration, it is SQL pgfence could not see. Surfacing it as unanalyzable keeps it
   // out of a [SAFE] report and inside the --unknown warn/block policy. Sequelize has
@@ -221,7 +242,7 @@ export async function extractTypeORMSQLFromSource(
     });
   }
 
-  return { sql: queries.join(';\n'), warnings, autoCommit: upInfo.autoCommit, sourceRanges, sourceText: source, statements: queries };
+  return { sql: joinSqlPieces(queries), warnings, autoCommit: upInfo.autoCommit, sourceRanges, sourceText: source, statements: queries };
 }
 
 function findUpMethod(ast: TSNode): UpMethodInfo | null {
@@ -337,6 +358,51 @@ function getManagerDataMethod(node: TSNode, queryRunnerNames: Set<string>, manag
   return null;
 }
 
+// QueryRunner members that cannot change the schema or data: catalog reads and transaction control.
+const TYPEORM_HARMLESS_RUNNER_MEMBERS = new Set([
+  'hasTable', 'hasColumn', 'hasSchema', 'hasDatabase', 'getTable', 'getTables', 'getView', 'getViews',
+  'getSchemas', 'getDatabases', 'getCurrentSchema', 'getCurrentDatabase', 'getVersion',
+  'connect', 'release', 'isReleased', 'isTransactionActive',
+  'startTransaction', 'commitTransaction', 'rollbackTransaction', 'getReplicationMode', 'data',
+]);
+
+const TYPEORM_HARMLESS_MANAGER_MEMBERS = new Set([
+  'find', 'findBy', 'findAndCount', 'findAndCountBy', 'findOne', 'findOneBy', 'findOneOrFail', 'findOneByOrFail',
+  'count', 'countBy', 'exists', 'existsBy', 'sum', 'average', 'minimum', 'maximum',
+  'create', 'merge', 'preload', 'hasId', 'getId',
+]);
+
+function isInspectedMember(
+  member: string,
+  access: TSNode,
+  parent: TSNode | undefined,
+  managerNames: ReadonlySet<string>,
+): MemberInspection {
+  const ownerName = (access.object as TSNode | undefined)?.name as string;
+  if (managerNames.has(ownerName)) {
+    if (TYPEORM_HARMLESS_MANAGER_MEMBERS.has(member) || isConnectionSetting(member, access, parent)) return 'always';
+    return member === 'query' || TYPEORM_MANAGER_DATA_METHODS.has(member) ? 'called' : 'never';
+  }
+  if (member === '()') return 'called';
+  if (member === 'manager') {
+    // queryRunner.manager on its own (passed on, returned) is as opaque as the runner itself.
+    if (parent?.type === 'VariableDeclarator') return 'called';
+    if (parent?.type !== 'MemberExpression' || parent.object !== access) return 'never';
+    const method = parent.property as TSNode;
+    const name = method.type === 'Identifier' ? (method.name as string) : '';
+    return name === 'query' || TYPEORM_MANAGER_DATA_METHODS.has(name) || TYPEORM_HARMLESS_MANAGER_MEMBERS.has(name) ? 'called' : 'never';
+  }
+  if (TYPEORM_HARMLESS_RUNNER_MEMBERS.has(member) || isConnectionSetting(member, access, parent)) return 'always';
+  return member === 'query' || TYPEORM_BUILDER_METHODS.has(member) ? 'called' : 'never';
+}
+
+/** `connection.options` and the like describe the connection; `connection.query()` runs SQL. */
+function isConnectionSetting(member: string, access: TSNode, parent: TSNode | undefined): boolean {
+  return (member === 'connection' || member === 'dataSource') &&
+    parent?.type === 'MemberExpression' && parent.object === access &&
+    ['options', 'driver', 'name', 'isInitialized', 'getMetadata', 'entityMetadatas'].includes((parent.property as TSNode).name as string);
+}
+
 function isQueryFunctionCall(node: TSNode, queryFunctionNames: Set<string>): boolean {
   const callee = node.callee as TSNode;
   return callee?.type === 'Identifier' && queryFunctionNames.has(callee.name as string);
@@ -411,32 +477,6 @@ function isManagerMember(node: TSNode, queryRunnerNames: Set<string>): boolean {
   if (prop?.type !== 'Identifier' || prop.name !== 'manager') return false;
   const obj = node.object as TSNode;
   return obj?.type === 'Identifier' && queryRunnerNames.has(obj.name as string);
-}
-
-function extractStringLiteral(node: TSNode): { value: string; range: { startOffset: number; endOffset: number } } | null {
-  if (node.type === 'Literal' && typeof node.value === 'string') {
-    return { value: node.value, range: literalContentRange(node) };
-  }
-  if (node.type === 'TemplateLiteral') {
-    const quasis = node.quasis as TSNode[];
-    const expressions = node.expressions as TSNode[];
-    if (expressions.length === 0) {
-      // No interpolations - safe to extract
-      return {
-        value: quasis.map((q) => (q.value as { cooked: string }).cooked).join(''),
-        range: literalContentRange(node),
-      };
-    }
-    // Has interpolations - extract what we can but this is incomplete
-    return null;
-  }
-  return null;
-}
-
-function literalContentRange(node: TSNode): { startOffset: number; endOffset: number } {
-  if (!node.range) return { startOffset: 0, endOffset: 0 };
-  const [start, end] = node.range;
-  return { startOffset: start + 1, endOffset: Math.max(start + 1, end - 1) };
 }
 
 function walkNode(node: unknown, visitor: (n: TSNode) => void): void {
