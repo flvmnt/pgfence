@@ -3,7 +3,7 @@
  *
  * This is an explicit allowlist, NOT a generic "apply every safeRewrite" function.
  * pgfence's own documented safe rewrites are mostly multi-migration campaigns (see
- * CLAUDE.md's Safe Rewrite Recipes), so blindly concatenating safeRewrite.steps and
+ * RULES.md, Safe rewrite patterns), so blindly concatenating safeRewrite.steps and
  * writing it back would silently produce wrong or incomplete SQL for most rules.
  * Only a rule whose fix is a pure, unambiguous, mechanically-derivable single
  * statement (or single SET to prepend) belongs here.
@@ -94,7 +94,7 @@
  *   "schedule in a maintenance window", "no concurrent alternative exists").
  *   Three of them (add-column-not-null-no-default, add-constraint-fk-no-
  *   not-valid, add-constraint-unique) graduate into Tier 2 instead, matching
- *   CLAUDE.md's documented recipes exactly.
+ *   the recipes documented in RULES.md exactly.
  */
 
 import type { ParsedStatement } from '../parser.js';

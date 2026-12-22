@@ -2,7 +2,7 @@
  * Tier 2 (--fix --split): multi-file migration scaffolds.
  *
  * pgfence's documented safe rewrites for these three findings are multi-migration
- * campaigns (CLAUDE.md's "Safe Rewrite Recipes"), not single-statement edits. This
+ * campaigns (RULES.md, "Safe rewrite patterns"), not single-statement edits. This
  * module NEVER edits the original migration file: it only generates new sibling
  * files that implement the documented expand/backfill/contract sequence, and it
  * refuses (skips, with a reason) rather than guesses whenever the original
@@ -14,7 +14,7 @@
  * on the CheckResult in isolation (never the original multi-statement file), so it
  * needs no access to the source file or its offsets.
  *
- * Covers exactly the three recipes CLAUDE.md documents:
+ * Covers exactly these three recipes from RULES.md:
  * - add-column-not-null-no-default -> ADD COLUMN with NOT NULL (+ optional DEFAULT)
  * - add-constraint-fk-no-not-valid -> ADD FOREIGN KEY
  * - add-constraint-unique          -> ADD UNIQUE CONSTRAINT
@@ -27,7 +27,7 @@
  *   the NOT NULL recipe but needs a <fill_value> pgfence cannot infer for the
  *   SET DEFAULT step; left as a manual recipe.
  * - add-pk-without-using-index: same shape as add-constraint-unique but for
- *   PRIMARY KEY; not in CLAUDE.md's documented list, left as a manual recipe.
+ *   PRIMARY KEY; not one of the three, left as a manual recipe.
  */
 
 import type { ParsedStatement } from '../parser.js';

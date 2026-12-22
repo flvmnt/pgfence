@@ -16,8 +16,8 @@ sessions can still do during the statement.
 
 | Lock mode | What it blocks | Severity |
 |---|---|---|
-| ACCESS SHARE | Nothing concurrent runs slower | Safe |
-| ROW SHARE | Other ROW EXCLUSIVE+ holders | Low |
+| ACCESS SHARE | ACCESS EXCLUSIVE only | Safe |
+| ROW SHARE | EXCLUSIVE and ACCESS EXCLUSIVE | Low |
 | ROW EXCLUSIVE | Other SHARE+ holders | Low |
 | SHARE UPDATE EXCLUSIVE | Concurrent SHARE UPDATE EXCLUSIVE+ | Medium |
 | SHARE | Writes blocked, reads allowed | Medium |
@@ -239,7 +239,7 @@ for the whole backfill.
 - `MERGE ... WHEN MATCHED THEN DELETE` with an always-true `ON` condition: same as `DELETE` without `WHERE` (`delete-without-where`); the unconditional `UPDATE` form is `update-in-migration`.
 - Repeated `ALTER TABLE` on one table (`merge-alter-table`): actions in one statement share a single scan or rewrite (`SET NOT NULL`, `CHECK`, column type changes), so combine consecutive ones. Keep `NOT VALID` adds and `VALIDATE CONSTRAINT` separate on purpose.
 
-## Safe rewrite patterns (memorize these)
+## Safe rewrite patterns
 
 ### Add a NOT NULL column with a default
 
@@ -307,7 +307,6 @@ ALTER TABLE t ADD CONSTRAINT uq_t_col UNIQUE USING INDEX uq_t_col;
 -- 3. Make new column NOT NULL via the safe pattern above
 -- 4. Update application reads to use new_col, writes to write both
 -- 5. Stop writing old_col, then DROP it
--- See: https://pgfence.com/docs/recipes/alter-column-type
 ```
 
 ### Create an index

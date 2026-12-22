@@ -11,6 +11,8 @@ These examples are small, copyable demos for docs, testing, and sales conversati
 - `demo-5-complex-plpgsql.sql`: unsupported dynamic SQL example.
 - `pr-review-demo/`: a polished before-and-after migration review bundle with the risky migration, safe rollout files, and generated reporter artifacts.
 
+- `try-this/`: one short migration with several hidden footguns, with its own README.
+
 ## Usage
 
 ```bash

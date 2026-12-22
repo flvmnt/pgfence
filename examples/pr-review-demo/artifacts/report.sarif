@@ -3,6 +3,7 @@
   "version": "2.1.0",
   "runs": [
     {
+      "columnKind": "utf16CodeUnits",
       "tool": {
         "driver": {
           "name": "pgfence",
@@ -12,14 +13,24 @@
               "id": "add-column-non-constant-default",
               "name": "AddColumnNonConstantDefault",
               "shortDescription": {
-                "text": "ADD COLUMN \"last_seen_at\" with non-constant DEFAULT: causes table rewrite under ACCESS EXCLUSIVE lock. Column is also NOT NULL, requiring an additional constraint step"
+                "text": "ADD COLUMN with a volatile default"
               },
-              "helpUri": "https://pgfence.com/docs/checks/lock-safety",
+              "fullDescription": {
+                "text": "A volatile DEFAULT (for example clock_timestamp() or random()) forces a full table rewrite under an ACCESS EXCLUSIVE lock. Add the column without a default and backfill in batches."
+              },
+              "helpUri": "https://pgfence.com/docs/checks/lock-safety/#add-column-non-constant-default",
+              "help": {
+                "text": "A volatile DEFAULT (for example clock_timestamp() or random()) forces a full table rewrite under an ACCESS EXCLUSIVE lock. Add the column without a default and backfill in batches.\n\nDocumentation: https://pgfence.com/docs/checks/lock-safety/#add-column-non-constant-default",
+                "markdown": "A volatile DEFAULT (for example clock_timestamp() or random()) forces a full table rewrite under an ACCESS EXCLUSIVE lock. Add the column without a default and backfill in batches.\n\n[Documentation](https://pgfence.com/docs/checks/lock-safety/#add-column-non-constant-default)"
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
               "properties": {
                 "tags": [
                   "postgres",
                   "migration",
-                  "locks"
+                  "lock-safety"
                 ]
               }
             },
@@ -27,14 +38,24 @@
               "id": "create-index-not-concurrent",
               "name": "CreateIndexNotConcurrent",
               "shortDescription": {
-                "text": "CREATE INDEX \"idx_users_last_seen_at\" without CONCURRENTLY: acquires SHARE lock, blocking all writes on \"users\""
+                "text": "CREATE INDEX without CONCURRENTLY"
               },
-              "helpUri": "https://pgfence.com/docs/checks/lock-safety",
+              "fullDescription": {
+                "text": "A regular index build blocks writes to the table for its whole duration. Use CREATE INDEX CONCURRENTLY, outside a transaction."
+              },
+              "helpUri": "https://pgfence.com/docs/checks/lock-safety/#create-index-not-concurrent",
+              "help": {
+                "text": "A regular index build blocks writes to the table for its whole duration. Use CREATE INDEX CONCURRENTLY, outside a transaction.\n\nDocumentation: https://pgfence.com/docs/checks/lock-safety/#create-index-not-concurrent",
+                "markdown": "A regular index build blocks writes to the table for its whole duration. Use CREATE INDEX CONCURRENTLY, outside a transaction.\n\n[Documentation](https://pgfence.com/docs/checks/lock-safety/#create-index-not-concurrent)"
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
               "properties": {
                 "tags": [
                   "postgres",
                   "migration",
-                  "locks"
+                  "lock-safety"
                 ]
               }
             },
@@ -42,9 +63,19 @@
               "id": "policy-missing-lock-timeout",
               "name": "PolicyMissingLockTimeout",
               "shortDescription": {
-                "text": "Missing SET lock_timeout: without this, an ACCESS EXCLUSIVE lock will queue behind running queries and every new query queues behind it, causing a lock queue death spiral"
+                "text": "Missing SET lock_timeout"
               },
-              "helpUri": "https://pgfence.com/docs/checks/policy",
+              "fullDescription": {
+                "text": "Without a lock_timeout a migration can queue behind a long transaction and block all traffic to the table behind it."
+              },
+              "helpUri": "https://pgfence.com/docs/checks/policy/#missing-lock-timeout",
+              "help": {
+                "text": "Without a lock_timeout a migration can queue behind a long transaction and block all traffic to the table behind it.\n\nDocumentation: https://pgfence.com/docs/checks/policy/#missing-lock-timeout",
+                "markdown": "Without a lock_timeout a migration can queue behind a long transaction and block all traffic to the table behind it.\n\n[Documentation](https://pgfence.com/docs/checks/policy/#missing-lock-timeout)"
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
               "properties": {
                 "tags": [
                   "postgres",
@@ -57,9 +88,19 @@
               "id": "policy-missing-statement-timeout",
               "name": "PolicyMissingStatementTimeout",
               "shortDescription": {
-                "text": "Missing SET statement_timeout: long-running operations can block other queries indefinitely"
+                "text": "Missing SET statement_timeout"
               },
-              "helpUri": "https://pgfence.com/docs/checks/policy",
+              "fullDescription": {
+                "text": "Without a statement_timeout a long operation can hold its locks indefinitely."
+              },
+              "helpUri": "https://pgfence.com/docs/checks/policy/#missing-statement-timeout",
+              "help": {
+                "text": "Without a statement_timeout a long operation can hold its locks indefinitely.\n\nDocumentation: https://pgfence.com/docs/checks/policy/#missing-statement-timeout",
+                "markdown": "Without a statement_timeout a long operation can hold its locks indefinitely.\n\n[Documentation](https://pgfence.com/docs/checks/policy/#missing-statement-timeout)"
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
               "properties": {
                 "tags": [
                   "postgres",
@@ -72,9 +113,19 @@
               "id": "policy-missing-application-name",
               "name": "PolicyMissingApplicationName",
               "shortDescription": {
-                "text": "Missing SET application_name: makes it harder to identify migration locks in pg_stat_activity"
+                "text": "Missing SET application_name"
               },
-              "helpUri": "https://pgfence.com/docs/checks/policy",
+              "fullDescription": {
+                "text": "Setting application_name makes migration sessions identifiable in pg_stat_activity."
+              },
+              "helpUri": "https://pgfence.com/docs/checks/policy/#missing-application-name",
+              "help": {
+                "text": "Setting application_name makes migration sessions identifiable in pg_stat_activity.\n\nDocumentation: https://pgfence.com/docs/checks/policy/#missing-application-name",
+                "markdown": "Setting application_name makes migration sessions identifiable in pg_stat_activity.\n\n[Documentation](https://pgfence.com/docs/checks/policy/#missing-application-name)"
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
               "properties": {
                 "tags": [
                   "postgres",
@@ -87,9 +138,19 @@
               "id": "policy-missing-idle-timeout",
               "name": "PolicyMissingIdleTimeout",
               "shortDescription": {
-                "text": "Missing SET idle_in_transaction_session_timeout: orphaned connections with open transactions can hold locks indefinitely"
+                "text": "Missing SET idle_in_transaction_session_timeout"
               },
-              "helpUri": "https://pgfence.com/docs/checks/policy",
+              "fullDescription": {
+                "text": "Without it, a stalled migration session can hold locks indefinitely."
+              },
+              "helpUri": "https://pgfence.com/docs/checks/policy/#missing-idle-timeout",
+              "help": {
+                "text": "Without it, a stalled migration session can hold locks indefinitely.\n\nDocumentation: https://pgfence.com/docs/checks/policy/#missing-idle-timeout",
+                "markdown": "Without it, a stalled migration session can hold locks indefinitely.\n\n[Documentation](https://pgfence.com/docs/checks/policy/#missing-idle-timeout)"
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
               "properties": {
                 "tags": [
                   "postgres",
@@ -114,10 +175,19 @@
                 "artifactLocation": {
                   "uri": "examples/pr-review-demo/migrations/20260415_add_last_seen_at.sql",
                   "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 89
                 }
               }
             }
-          ]
+          ],
+          "partialFingerprints": {
+            "pgfence/v1": "729e51df29ae6065651a623be1b820f746ebf853eacad52cc4aacfca8c224b33"
+          }
         },
         {
           "ruleId": "create-index-not-concurrent",
@@ -131,10 +201,19 @@
                 "artifactLocation": {
                   "uri": "examples/pr-review-demo/migrations/20260415_add_last_seen_at.sql",
                   "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 2,
+                  "startColumn": 1,
+                  "endLine": 2,
+                  "endColumn": 60
                 }
               }
             }
-          ]
+          ],
+          "partialFingerprints": {
+            "pgfence/v1": "afaf335d0ae47445f73438e5dd54c05f43d3a39406b452b9a50168afc1f513a4"
+          }
         },
         {
           "ruleId": "policy-missing-lock-timeout",
@@ -151,7 +230,10 @@
                 }
               }
             }
-          ]
+          ],
+          "partialFingerprints": {
+            "pgfence/v1": "d708467751178144a2426490ce7ac028444598b98ebaee09ab69eeaad0797374"
+          }
         },
         {
           "ruleId": "policy-missing-statement-timeout",
@@ -168,7 +250,10 @@
                 }
               }
             }
-          ]
+          ],
+          "partialFingerprints": {
+            "pgfence/v1": "c3e660e6ed346e1396bfc2e17e8cf24f0bced650a8d8b3747e3a3cb2367a001c"
+          }
         },
         {
           "ruleId": "policy-missing-application-name",
@@ -185,7 +270,10 @@
                 }
               }
             }
-          ]
+          ],
+          "partialFingerprints": {
+            "pgfence/v1": "5cb85bbbef10d22f90e3c8c00fb5dda75e704e85532d4081d46f371584089bec"
+          }
         },
         {
           "ruleId": "policy-missing-idle-timeout",
@@ -202,7 +290,10 @@
                 }
               }
             }
-          ]
+          ],
+          "partialFingerprints": {
+            "pgfence/v1": "0ad1ee2e0a5f3f06b21d667ccf8852d7a091c5c74495fc711bc33d32aca6a3dc"
+          }
         }
       ],
       "properties": {
@@ -211,7 +302,9 @@
           "analyzedStatements": 2,
           "dynamicStatements": 0,
           "dynamicStatementLines": [],
-          "coveragePercent": 100
+          "coveragePercent": 100,
+          "analyzedNothing": false,
+          "filesWithNoStatements": []
         }
       }
     }

@@ -8,7 +8,7 @@
   <td>
     <h1>pgfence</h1>
     <p>Postgres migration safety CLI. Know your lock modes, risk levels, and safe rewrite recipes before you merge.</p>
-    <p><strong>ORM-aware migration safety for TypeORM, Prisma, Knex, Drizzle, and Sequelize.</strong></p>
+    <p><strong>ORM-aware migration safety for TypeORM, Prisma, Knex, Kysely, Drizzle, and Sequelize.</strong></p>
     <p>
       <a href="https://github.com/flvmnt/pgfence/actions/workflows/ci.yml"><img src="https://github.com/flvmnt/pgfence/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
       <a href="https://www.npmjs.com/package/@flvmnt/pgfence"><img src="https://img.shields.io/npm/v/@flvmnt/pgfence" alt="npm" /></a>
@@ -43,12 +43,12 @@ pgfence analyzes your SQL migration files **before they hit production** and tel
 2. **Risk level** for each operation, optionally adjusted by actual table size from your database
 3. **Safe rewrite recipes**, the exact expand/contract sequence to run instead
 
-Works with **raw SQL**, **TypeORM**, **Prisma**, **Knex**, **Drizzle**, and **Sequelize** migrations. No Ruby, no Rust, no Go. Just TypeScript.
+Works with **raw SQL**, **TypeORM**, **Prisma**, **Knex**, **Kysely**, **Drizzle**, and **Sequelize** migrations. No Ruby, no Rust, no Go. Just TypeScript.
 
 ## Shipped Surfaces
 
 - Prisma support is real, not aspirational, with a dedicated extractor and tests in the repo.
-- TypeORM, Knex, Drizzle, and Sequelize support are also shipped with dedicated extractors and extractor coverage in the repo.
+- TypeORM, Knex, Kysely, Drizzle, and Sequelize support are also shipped with dedicated extractors and extractor coverage in the repo.
 - GitLab Code Quality output is shipped in the repo, with reporter tests covering repeated findings, extraction warnings, and coverage visibility.
 - The public changelog records major shipped surfaces such as GitHub PR comments, SARIF, LSP, and trace mode.
 - The tracked rule-family reference lives in [checks-overview.md](checks-overview.md), and the concrete risky-migration walkthrough lives in [examples/pr-review-demo](examples/pr-review-demo/README.md).
@@ -514,7 +514,7 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 18 | `RENAME TABLE` | ACCESS EXCLUSIVE | HIGH | Rename + create view for backwards compat |
 | 19 | `VACUUM FULL` | ACCESS EXCLUSIVE | HIGH | Use pg_repack |
 | 20 | `ALTER TYPE ... ADD VALUE` (PG < 12) | EXCLUSIVE (type object only) | MEDIUM | Cannot run inside a transaction block on PG < 12: run it in its own non-transactional migration |
-| | `ALTER TYPE ... ADD VALUE` (PG12+) | EXCLUSIVE (instant) | LOW | Safe; cannot run inside transaction |
+| | `ALTER TYPE ... ADD VALUE` (PG12+) | EXCLUSIVE (instant) | LOW | Safe; the new value cannot be used until the transaction commits |
 | | `ALTER TYPE ... RENAME VALUE` | EXCLUSIVE on the type object (metadata-only) | MEDIUM | Ship code that accepts both labels, rename, then drop the old label from code |
 | 21 | `ATTACH PARTITION` (PG < 12) | ACCESS EXCLUSIVE | HIGH | Create matching CHECK constraint first |
 | | `ATTACH PARTITION` (PG12+) | SHARE UPDATE EXCLUSIVE on parent, ACCESS EXCLUSIVE on partition | HIGH | CHECK constraint helps skip validation scan |
@@ -672,7 +672,7 @@ Use a concrete migration path or a glob here. The composite action expands `path
     max-risk: medium
 ```
 
-`v1` is a moving major tag, so it picks up fixes to the action itself. Pin `@v0.8.0` if you want it frozen. Do not pin any tag older than `v0.8.0`: every earlier tag runs the CLI through an npx symlink, and CLI versions 0.5.0 through 0.7.0 skipped analysis entirely when launched that way, so the gate reported success without checking anything.
+`v1` is a moving major tag, so it picks up fixes to the action itself. Pin a release such as `@v0.9.0` if you want it frozen. Do not pin any tag older than `v0.8.0`: every earlier tag runs the CLI through an npx symlink, and CLI versions 0.5.0 through 0.7.0 skipped analysis entirely when launched that way, so the gate reported success without checking anything.
 
 ### GitHub PR Comments
 
