@@ -43,6 +43,7 @@ import { checkMerge } from './rules/merge-statements.js';
 import { checkMergeAlterTable } from './rules/merge-alter-table.js';
 import { checkLockHeldAcrossLongOperation } from './rules/lock-held-across-long-operation.js';
 import { resolveImplicitTransaction } from './prisma-version.js';
+import { resolveRunnerBehavior } from './runner-transaction.js';
 import type { PrismaVersion } from './prisma-version.js';
 import { fetchTableStats } from './db-stats.js';
 import { getAnalysisHooks } from './analysis-hooks.js';
@@ -372,6 +373,7 @@ export async function analyze(
         // A file that says otherwise itself (TypeORM `transaction = false`) wins.
         autoCommit: extraction.autoCommit ?? (config.assumeInTransaction ? false : undefined),
         accessExclusiveStatements,
+        runner: await resolveRunnerBehavior(extraction.format, stmts, filePath, config.prismaVersion, prismaVersionCache),
         onSuppressed: suppressions.policySuppressed,
       });
       // Gap 14: Run plugin policies alongside built-in policies

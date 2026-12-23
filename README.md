@@ -116,6 +116,7 @@ pgfence performs static analysis. The following are not supported:
 
 - **Dynamic SQL**: anything computed at run time. In raw SQL calls of TypeORM, Knex and Sequelize, template literals and concatenation are read when every part is a literal or a `const` of the same file
 - **PL/pgSQL and stored procedures**: DDL inside `DO $$ ... $$` blocks, and whatever `CALL` or `EXECUTE` runs, is reported as not analyzed
+- **Prisma version**: `CREATE INDEX CONCURRENTLY` next to other statements fails before Prisma 7.4. pgfence reports it when it finds the Prisma version in `package.json` or you pass `--prisma-version`
 - **DDL inside functions**: `CREATE FUNCTION` bodies are not parsed for migration safety
 - **Non-migration SQL**: arbitrary application queries, not just DDL
 

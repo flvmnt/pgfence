@@ -29,6 +29,7 @@ import { findActiveDirective } from '../ignores.js';
 import type { IgnoreDirective } from '../ignores.js';
 import { hasTrueOption } from '../def-elem.js';
 import type { DefElemNode } from '../def-elem.js';
+import type { RunnerBehavior } from '../runner-transaction.js';
 import { hasTrueOption, type DefElemNode } from '../def-elem.js';
 import { nestedDataStatements } from '../nested-statements.js';
 import { getVisibilityTableKeys } from '../table-ref.js';
@@ -127,6 +128,8 @@ export function checkPolicies(
   options?: {
     autoCommit?: boolean;
     accessExclusiveStatements?: Set<string>;
+    /** What the migration runner does with this file, see runner-transaction.ts. */
+    runner?: RunnerBehavior;
     /** Called for each violation an ignore comment suppresses, so it is counted, not dropped. */
     onSuppressed?: (suppression: PolicySuppression) => void;
   },
@@ -199,7 +202,8 @@ export function checkPolicies(
     const lockSetting = timeoutSettingOf(stmt, 'lock_timeout');
     if (lockSetting) {
       // Outside a transaction SET LOCAL only raises a warning and changes nothing.
-      const hasNoEffect = lockSetting.isLocal && options?.autoCommit === true && !txState.active;
+      const hasNoEffect = lockSetting.isLocal && !txState.active &&
+        (options?.autoCommit === true || options?.runner?.ignoresSetLocal === true);
       if (!hasNoEffect) lockTimeout.apply(lockSetting, i);
       const ms = checkTimeoutValue('lock_timeout', lockSetting.value, i);
       const threshold = config.maxLockTimeoutMs ?? 5000;
@@ -370,13 +374,14 @@ export function checkPolicies(
     }
 
     // Operations that require autocommit must not run inside explicit transactions.
-    if (statementRunsInTransaction) {
+    const runnerTransaction = statementRunsInTransaction ? undefined : options?.runner?.transaction;
+    if (statementRunsInTransaction || runnerTransaction) {
       const autocommitOnlyOp = getAutocommitOnlyOperation(stmt, config.minPostgresVersion);
       if (autocommitOnlyOp && !stmtIgnored(stmt, 'concurrent-in-transaction', i)) {
         violations.push({
           ruleId: 'concurrent-in-transaction',
-          message: `${autocommitOnlyOp} inside a transaction: this will fail at runtime`,
-          suggestion: 'Run CONCURRENTLY operations outside of BEGIN/COMMIT blocks',
+          message: `${autocommitOnlyOp} inside a transaction: this will fail at runtime${runnerTransaction ? `. ${runnerTransaction.reason}` : ''}`,
+          suggestion: runnerTransaction?.suggestion ?? 'Run CONCURRENTLY operations outside of BEGIN/COMMIT blocks',
           severity: 'error',
           statementIndex: i,
         });
@@ -386,13 +391,13 @@ export function checkPolicies(
     // Statements PostgreSQL refuses to run inside a transaction block (VACUUM, ALTER SYSTEM,
     // CREATE/DROP DATABASE and TABLESPACE, multi-table CLUSTER, REINDEX SCHEMA/DATABASE/SYSTEM, ...).
     // The CONCURRENTLY forms are reported by concurrent-in-transaction above.
-    if (statementRunsInTransaction) {
+    if (statementRunsInTransaction || runnerTransaction) {
       const nonTransactionalOp = getNonTransactionalOperation(stmt);
       if (nonTransactionalOp && !stmtIgnored(stmt, 'non-transactional-in-transaction', i)) {
         violations.push({
           ruleId: 'non-transactional-in-transaction',
-          message: `${nonTransactionalOp} inside a transaction: PostgreSQL refuses to run it in a transaction block, so this migration will fail at runtime`,
-          suggestion: 'Move the statement to its own migration that runs outside BEGIN/COMMIT, or mark that migration as non-transactional in your migration runner',
+          message: `${nonTransactionalOp} inside a transaction: PostgreSQL refuses to run it in a transaction block, so this migration will fail at runtime${runnerTransaction ? `. ${runnerTransaction.reason}` : ''}`,
+          suggestion: runnerTransaction?.suggestion ?? 'Move the statement to its own migration that runs outside BEGIN/COMMIT, or mark that migration as non-transactional in your migration runner',
           severity: 'error',
           statementIndex: i,
         });
@@ -507,7 +512,8 @@ export function checkPolicies(
     });
   }
 
-  if (!hasApplicationName && !fileIgnored('missing-application-name')) {
+  // A SET next to CONCURRENTLY can break it: Prisma before 7.4 then runs both in one transaction.
+  if (!hasApplicationName && !concurrentOnly && !fileIgnored('missing-application-name')) {
     violations.push({
       ruleId: 'missing-application-name',
       message: 'Missing SET application_name: makes it harder to identify migration locks in pg_stat_activity',
@@ -516,7 +522,7 @@ export function checkPolicies(
     });
   }
 
-  if (!hasIdleTimeout && !fileIgnored('missing-idle-timeout')) {
+  if (!hasIdleTimeout && !concurrentOnly && !fileIgnored('missing-idle-timeout')) {
     violations.push({
       ruleId: 'missing-idle-timeout',
       message: 'Missing SET idle_in_transaction_session_timeout: orphaned connections with open transactions can hold locks indefinitely',

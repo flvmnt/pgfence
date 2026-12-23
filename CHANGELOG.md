@@ -12,6 +12,8 @@ An accuracy release: 6 new rules (131 in total). The lock modes changed here wer
 - `alter-domain-validate` (HIGH): `ALTER DOMAIN ... SET NOT NULL` and `VALIDATE CONSTRAINT` scan every table that uses the domain.
 - `drop-owned` (CRITICAL): `DROP OWNED BY`.
 - `invalid-timeout-value` (error): PostgreSQL rejects `'2 seconds'`; pgfence used to accept it.
+- Prisma and Drizzle: `CONCURRENTLY` in a file that the tool runs as one transaction is an error (`concurrent-in-transaction`). For Drizzle that is every file, for Prisma before 7.4 a file with more than one statement, and for every Prisma version `DROP INDEX CONCURRENTLY` next to another statement.
+- Prisma 7.4 and later: `SET LOCAL lock_timeout` without `BEGIN` has no effect and no longer counts.
 - A `lock_timeout` that is no longer in force (`SET LOCAL` after its transaction, `RESET`, `DISCARD ALL`) no longer counts.
 - `DO`, `CALL` and `EXECUTE` count as not analyzed. Data changes inside a CTE, `PREPARE` or `EXPLAIN ANALYZE` are seen.
 - TypeORM, Knex and Sequelize: raw SQL built from literals and constants of the same file is read.

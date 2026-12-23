@@ -54,7 +54,7 @@ function rewriteBody(sql: string, rewrite: (body: string) => string): string {
  * recipes never recommend that form: they drop the leftover explicitly instead.
  */
 export function concurrentIndexRetryNote(indexName: string): string {
-  return `-- If a previous CONCURRENTLY build failed it left an INVALID index named ${indexName}: run DROP INDEX CONCURRENTLY IF EXISTS ${indexName}; before retrying (do not use IF NOT EXISTS, it would silently skip the invalid index).`;
+  return `-- If a previous CONCURRENTLY build failed it left an INVALID index named ${indexName}: run DROP INDEX CONCURRENTLY IF EXISTS ${indexName}; before retrying (do not use IF NOT EXISTS, it would silently skip the invalid index). With Prisma, put that DROP in a migration of its own.`;
 }
 
 /** Note appended to CONCURRENTLY index recipes: Postgres rejects it on a partitioned parent. */

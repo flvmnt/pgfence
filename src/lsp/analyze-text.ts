@@ -16,6 +16,7 @@ import { checkMergeAlterTable } from '../rules/merge-alter-table.js';
 import { applyCheckSeverityOverrides, applyPolicySeverityOverrides } from '../severity.js';
 import { checkLockHeldAcrossLongOperation } from '../rules/lock-held-across-long-operation.js';
 import { resolveImplicitTransaction } from '../prisma-version.js';
+import { resolveRunnerBehavior } from '../runner-transaction.js';
 import { collectCreatedTypes } from '../created-types.js';
 import { findActiveDirective, scanFileIgnores } from '../ignores.js';
 import { getCheckVisibilityKey, getStatementTableKey, getVisibilityTableKeys } from '../table-ref.js';
@@ -342,7 +343,11 @@ export async function analyzeText(options: AnalyzeTextOptions): Promise<AnalyzeT
       .filter((check) => check.lockMode === 'ACCESS EXCLUSIVE')
       .map((check) => check.statement),
   );
-  const builtInPolicies = checkPolicies(stmts, config, { autoCommit, accessExclusiveStatements });
+  const builtInPolicies = checkPolicies(stmts, config, {
+    autoCommit,
+    accessExclusiveStatements,
+    runner: await resolveRunnerBehavior(format, stmts, filePath, config.prismaVersion),
+  });
   if (plugins.policies.length > 0) {
     builtInPolicies.push(...runPluginPolicies(plugins.policies, stmts, config, result.extractionWarnings, filePath));
   }
