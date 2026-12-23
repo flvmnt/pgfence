@@ -252,7 +252,7 @@ describe('Extractor: Knex', () => {
 
     it('should warn on dynamic Knex builder column names', async () => {
         await withTempFile('pgfence-knex-dynamic-column-', '.js', `exports.up = async function(knex) {
-  const columnName = 'old_name';
+  const columnName = process.env.OLD_COLUMN;
   await knex.schema.alterTable('users', function(table) {
     table.dropColumn(columnName);
   });
@@ -356,7 +356,7 @@ describe('Extractor: Knex', () => {
 
     it('should fail closed for dynamic Knex table index option values', async () => {
         await withTempFile('pgfence-knex-dynamic-table-option-', '.js', `exports.up = async function(knex) {
-  const indexName = 'idx_users_email';
+  const indexName = process.env.INDEX_NAME;
   await knex.schema.alterTable('users', function(table) {
     table.index(['email'], indexName);
     table.unique(['slug'], { indexName });

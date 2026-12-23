@@ -182,7 +182,7 @@ describe('PostgreSQL 18 syntax: NOT ENFORCED / ENFORCED', () => {
     expect(lax).toBeDefined();
     expect(lax!.risk).toBe(RiskLevel.LOW);
     expect(lax!.message).toContain('NOT ENFORCED');
-    expect(lax!.message).toContain('SHARE ROW EXCLUSIVE on users');
+    expect(lax!.message).toMatch(/SHARE ROW EXCLUSIVE on "?users"?,/);
     expect(lax!.message).toContain('not for new rows either');
     expect(ruleIds(notEnforced)).not.toContain('add-column-inline-foreign-key');
 

@@ -30,7 +30,6 @@ import type { IgnoreDirective } from '../ignores.js';
 import { hasTrueOption } from '../def-elem.js';
 import type { DefElemNode } from '../def-elem.js';
 import type { RunnerBehavior } from '../runner-transaction.js';
-import { hasTrueOption, type DefElemNode } from '../def-elem.js';
 import { nestedDataStatements } from '../nested-statements.js';
 import { getVisibilityTableKeys } from '../table-ref.js';
 import { classifyDefaultExpression } from './default-volatility.js';
@@ -374,7 +373,10 @@ export function checkPolicies(
     }
 
     // Operations that require autocommit must not run inside explicit transactions.
-    const runnerTransaction = statementRunsInTransaction ? undefined : options?.runner?.transaction;
+    // A marker in the file itself (goose NO TRANSACTION in a folder named drizzle) wins.
+    const runnerTransaction = statementRunsInTransaction || options?.autoCommit !== undefined
+      ? undefined
+      : options?.runner?.transaction;
     if (statementRunsInTransaction || runnerTransaction) {
       const autocommitOnlyOp = getAutocommitOnlyOperation(stmt, config.minPostgresVersion);
       if (autocommitOnlyOp && !stmtIgnored(stmt, 'concurrent-in-transaction', i)) {
