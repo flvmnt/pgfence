@@ -109,8 +109,12 @@ function normalizeStatementRanges(
     const endByte = len > 0 ? loc + len : buf.length;
     let startByte = 0;
     if (i > 0) {
-      const terminated = findStatementTerminator(buf, prevEnd, loc);
-      startByte = terminated === -1 ? loc : terminated;
+      // Empty statements (`;;`) are not reported by the parser: start after the last semicolon.
+      startByte = -1;
+      for (let from = findStatementTerminator(buf, prevEnd, loc); from !== -1; from = findStatementTerminator(buf, from, loc)) {
+        startByte = from;
+      }
+      if (startByte === -1) startByte = loc;
     }
     ranges.push({ startByte, endByte });
     prevEnd = endByte;
@@ -137,14 +141,24 @@ export async function parseSQL(sql: string): Promise<ParsedStatement[]> {
 
   const byteRanges = normalizeStatementRanges(buf, stmts);
 
+  // The ranges only move forward, so decode each stretch of the file once instead of from the start.
+  let decodedBytes = 0;
+  let decodedChars = 0;
+  const toCharOffset = (byteOffset: number): number => {
+    if (byteOffset < decodedBytes) return buf.subarray(0, byteOffset).toString('utf8').length;
+    decodedChars += buf.subarray(decodedBytes, byteOffset).toString('utf8').length;
+    decodedBytes = byteOffset;
+    return decodedChars;
+  };
+
   for (let i = 0; i < stmts.length; i++) {
     const entry = stmts[i];
     const nodeType = Object.keys(entry.stmt)[0];
     const node = entry.stmt[nodeType] as Record<string, unknown>;
 
     const { startByte, endByte } = byteRanges[i];
-    const start = buf.subarray(0, startByte).toString('utf8').length;
-    const end = buf.subarray(0, endByte).toString('utf8').length;
+    const start = toCharOffset(startByte);
+    const end = toCharOffset(endByte);
 
     let rawSql = sql.slice(start, end).trim();
     // Strip trailing semicolon for cleaner display

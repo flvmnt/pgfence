@@ -901,7 +901,7 @@ describe.skipIf(!hasBuiltCli)('zero-analysis gate', () => {
       // not read this" versus "there was nothing here".
       const warn = await runNode(distCliPath, ['analyze', '--ci', '--format', 'typeorm', 'silent.ts'], work);
       expect(warn.stdout).toContain('[UNANALYZABLE]');
-      expect(warn.stdout).toContain('No queryRunner.query() calls found');
+      expect(warn.stdout).toContain('queryRunner is passed to helper.applyMigration()');
       expect(warn.stdout).toContain('Coverage: 0%');
       expect(warn.stdout).not.toContain('[SAFE]');
       expect(warn.stderr).not.toContain('nothing was analyzed');

@@ -60,9 +60,9 @@ export function checkTrigger(stmt: ParsedStatement): CheckResult[] {
       if (node.removeType !== 'OBJECT_TRIGGER') break;
 
       const items = node.objects?.[0]?.List?.items ?? [];
-      // For DROP TRIGGER: items = [tableName, triggerName]
-      const tableName = items.length >= 2 ? items[0]?.String?.sval ?? null : null;
-      const trigName = items.length >= 2 ? items[1]?.String?.sval ?? '<unknown>' : items[0]?.String?.sval ?? '<unknown>';
+      // For DROP TRIGGER: items = [schema?, tableName, triggerName]
+      const tableName = items[items.length - 2]?.String?.sval ?? null;
+      const trigName = items[items.length - 1]?.String?.sval ?? '<unknown>';
 
       results.push({
         statement: stmt.sql,

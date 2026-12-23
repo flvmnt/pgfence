@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.10.0 (2026-12-23)
+
+An accuracy release: 6 new rules (131 in total). The lock modes changed here were read from `pg_locks` on running PostgreSQL 14 and 17 servers, statement by statement. Expect some new findings on files that passed under 0.9.0.
+
+### Was reported as safe or not at all
+
+- `create-table-foreign-key` (LOW): `CREATE TABLE ... REFERENCES existing` locks the existing table SHARE ROW EXCLUSIVE.
+- `create-table-partition-of` (MEDIUM): `CREATE TABLE ... PARTITION OF` locks the parent ACCESS EXCLUSIVE.
+- `brief-access-exclusive` (LOW): `OWNER TO`, `SET STORAGE`, `SET COMPRESSION`, `REPLICA IDENTITY`, rules, `CREATE OR REPLACE VIEW` and other catalog-only changes. An `ALTER TABLE` action pgfence does not know is reported here instead of passing.
+- `alter-domain-validate` (HIGH): `ALTER DOMAIN ... SET NOT NULL` and `VALIDATE CONSTRAINT` scan every table that uses the domain.
+- `drop-owned` (CRITICAL): `DROP OWNED BY`.
+- `invalid-timeout-value` (error): PostgreSQL rejects `'2 seconds'`; pgfence used to accept it.
+- Prisma and Drizzle: `CONCURRENTLY` in a file that the tool runs as one transaction is an error (`concurrent-in-transaction`). For Drizzle that is every file, for Prisma before 7.4 a file with more than one statement, and for every Prisma version `DROP INDEX CONCURRENTLY` next to another statement.
+- Prisma 7.4 and later: `SET LOCAL lock_timeout` without `BEGIN` has no effect and no longer counts.
+- A `lock_timeout` that is no longer in force (`SET LOCAL` after its transaction, `RESET`, `DISCARD ALL`) no longer counts.
+- `DO`, `CALL` and `EXECUTE` count as not analyzed. Data changes inside a CTE, `PREPARE` or `EXPLAIN ANALYZE` are seen.
+- TypeORM, Knex and Sequelize: raw SQL built from literals and constants of the same file is read.
+- Knex and Sequelize: builder calls that use such constants (`dropTable(TABLE)`, `table.string(COLUMN, 40)`) are read. They used to be reported as dynamic.
+- TypeORM, Knex, Kysely and Sequelize: when the database handle goes somewhere pgfence does not follow, such as a helper function, that is reported.
+
+### Corrected
+
+- `REINDEX TABLE` also blocks reads. `INHERIT` and `NO INHERIT` lock the child, not the parent, ACCESS EXCLUSIVE.
+- TypeORM: `transaction = false as const` is understood. `CREATE INDEX CONCURRENTLY` in such a file was reported as an error.
+- A `RESET lock_timeout` at the end of a file no longer cancels the `SET` at its start.
+- `missing-lock-timeout` is no longer an error on a migration that only changes data. INSERT needs no `lock_timeout`; UPDATE, DELETE, MERGE and upserts give a warning about row locks.
+- Knex: `knex.fn.now()` is a stable default, so adding such a column is no longer reported as a table rewrite.
+- Suggested rewrites keep the schema, the quoting and every clause (`ON DELETE`, `INCLUDE`, `DEFERRABLE`), also when a comment precedes the statement.
+- `ADD COLUMN ... REFERENCES ... NOT ENFORCED` (PG18): the message no longer says the check is deferred. PostgreSQL never makes it, and the referenced table is locked too.
+- The replica identity advice says that the index cannot be partial or deferrable, and no longer gives an amplification figure without a source.
+- `lock-held-across-long-operation` compares schema-qualified names exactly.
+
+### `--fix`
+
+- **0.9.0 could remove the rollback section** of a goose, dbmate or sql-migrate file. Check files you changed with `--fix`. It now edits the original file, so the Down section, comments and a byte order mark survive. The result is parsed again before it is written.
+- No longer adds `lock_timeout = '2s'` and `statement_timeout = '5min'` to a file that builds, drops or rebuilds an index with `CONCURRENTLY`. These commands wait for older transactions, and a timeout partway through leaves an invalid index. A file with only such commands no longer gets the missing-timeout findings.
+- Does not add `CONCURRENTLY` to a file its runner wraps in a transaction.
+
+### Setup
+
+- `pgfence init`: the hook checks only staged migrations and finds the common migration folders, in a subdirectory of the repository too.
+- Wrong options exit with 2, so CI can tell a usage error from a finding (1).
+- A directory, or a pattern that matches nothing, gives an error that says what to pass.
+- The terminal table fits the window.
+- Dependencies are up to date within what Node.js 20 supports.
+
 ## 0.9.0 (2026-12-01)
 
 33 new rules (125 in total), a PostgreSQL 18 parser, line-accurate findings, and the configuration a team needs to adopt pgfence on an existing codebase. Every lock mode added or changed in this release was checked against the PostgreSQL source (REL_17_STABLE and REL_18_STABLE, plus REL_11 and REL_12 where behavior is version dependent), and the citation sits next to the rule in the code.

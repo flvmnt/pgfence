@@ -12,6 +12,7 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult, PgfenceConfig } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { sqlIdentifier, sqlRelation } from '../sql-names.js';
 
 export function checkRenameColumn(
   stmt: ParsedStatement,
@@ -21,7 +22,7 @@ export function checkRenameColumn(
 
   const node = stmt.node as {
     renameType: string;
-    relation?: { relname: string };
+    relation?: { schemaname?: string; relname: string };
     subname?: string;
     newname?: string;
   };
@@ -67,18 +68,17 @@ export function checkRenameColumn(
       lockMode: LockMode.ACCESS_EXCLUSIVE,
       blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
       risk: RiskLevel.HIGH,
-      message: `RENAME TABLE "${oldName}" TO "${newName}": acquires ACCESS EXCLUSIVE lock and breaks all queries, views, and foreign keys referencing the old name`,
+      message: `RENAME TABLE "${oldName}" TO "${newName}": acquires ACCESS EXCLUSIVE lock and breaks every query that still uses the old name. Views and foreign keys keep working: they follow the table, not its name`,
       ruleId: 'rename-table',
       safeRewrite: {
         description: 'Use a view to maintain backwards compatibility during transition',
         steps: [
-          `-- 1. Rename the table:`,
-          `ALTER TABLE ${oldName} RENAME TO ${newName};`,
-          `-- 2. Create a view with the old name for backwards compatibility:`,
-          `CREATE VIEW ${oldName} AS SELECT * FROM ${newName};`,
+          `-- 1. In ONE transaction, rename the table and put a view in its place, so the old name never disappears:`,
+          `ALTER TABLE ${sqlRelation(node.relation)} RENAME TO ${sqlIdentifier(newName)};`,
+          `CREATE VIEW ${sqlRelation(node.relation)} AS SELECT * FROM ${sqlRelation({ ...node.relation, relname: newName })};`,
           `-- This simple view is auto-updatable: SELECT, INSERT, UPDATE, DELETE all work through it.`,
-          `-- 3. Migrate all application references to the new name`,
-          `-- 4. Drop the view after all references are updated`,
+          `-- 2. Migrate all application references to the new name`,
+          `-- 3. Drop the view after all references are updated`,
         ],
       },
     });
@@ -92,9 +92,10 @@ export function checkRenameColumn(
       statementPreview: makePreview(stmt.sql),
       tableName: null,
       lockMode: LockMode.ACCESS_EXCLUSIVE,
-      blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
+      // RenameSchema() (schemacmds.c) locks the schema object, not the relations in it.
+      blocks: { reads: false, writes: false, otherDdl: true },
       risk: RiskLevel.HIGH,
-      message: `RENAME SCHEMA "${oldName}" TO "${newName}": acquires ACCESS EXCLUSIVE lock and breaks all schema-qualified queries, views, functions, and ORM configs that reference "${oldName}"`,
+      message: `RENAME SCHEMA "${oldName}" TO "${newName}": locks only the schema itself, but breaks all schema-qualified queries, views, functions, and ORM configs that reference "${oldName}"`,
       ruleId: 'rename-schema',
       safeRewrite: {
         description: 'Schema renames have no non-blocking alternative. Prefer creating a new schema and migrating objects.',

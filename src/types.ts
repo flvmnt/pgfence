@@ -75,6 +75,8 @@ export interface CheckResult {
   safeRewrite?: SafeRewrite;
   /** If true, this check fires even on tables created in the same migration */
   appliesToNewTables?: boolean;
+  /** Editor only: safeRewrite covers one action of several, so it cannot replace the statement. */
+  rewriteIsPartial?: boolean;
   /** Where the statement sits in the original source file, when known */
   location?: SourceLocation;
 }

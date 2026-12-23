@@ -8,6 +8,9 @@
  */
 
 import type { ExtractionResult, ExtractionWarning } from '../types.js';
+import { joinSqlPieces } from '../sql-pieces.js';
+import { StaticStrings, collectAliases, findUninspectedUses, unwrapTypeCasts } from './static-source.js';
+import type { MemberInspection } from './static-source.js';
 import { readTextMigrationFile } from './file-guards.js';
 import { transpileSequelizeCall } from './sequelize-transpiler.js';
 
@@ -53,6 +56,8 @@ export async function extractSequelizeSQLFromSource(
         return { sql: '', warnings };
     }
 
+    unwrapTypeCasts(ast);
+    const staticStrings = new StaticStrings(ast);
     const upFn = findUpFunction(ast);
     if (!upFn) {
         warnings.push({
@@ -74,6 +79,10 @@ export async function extractSequelizeSQLFromSource(
     const builderObjName = getFirstParamName(upFn) ?? 'queryInterface';
 
     let foundQuery = false;
+    const builderNames = new Set([builderObjName]);
+    collectAliases(upFn, builderNames);
+    const sequelizeNames = new Set<string>();
+    walkNode(upFn, (node) => trackSequelizeAlias(node, builderNames, sequelizeNames));
 
     // Gap 11: track conditional depth to warn about conditional SQL
     const conditionalTypes = new Set(['IfStatement', 'ConditionalExpression', 'SwitchCase']);
@@ -85,13 +94,13 @@ export async function extractSequelizeSQLFromSource(
             if (conditionalTypes.has(node.type)) conditionalDepth++;
 
             if (node.type === 'CallExpression') {
-                if (isSequelizeQuery(node)) {
+                if (isSequelizeQuery(node, sequelizeNames)) {
                     foundQuery = true;
                     const args = node.arguments as TSNode[];
                     if (args.length === 0) return;
 
                     const arg = args[0];
-                    const extracted = extractStringLiteral(arg);
+                    const extracted = staticStrings.text(arg);
                     if (extracted !== null) {
                         queries.push(extracted.value);
                         sourceRanges.push(extracted.range);
@@ -115,10 +124,10 @@ export async function extractSequelizeSQLFromSource(
                             unanalyzable: true,
                         });
                     }
-                } else if (isQueryInterfaceBuilder(node, builderObjName)) {
+                } else if (isQueryInterfaceBuilder(node, builderNames)) {
                     // Gap 13: Transpile queryInterface builder calls to SQL
                     foundQuery = true;
-                    const result = transpileSequelizeCall(node, filePath);
+                    const result = transpileSequelizeCall(staticStrings.withConstants(node), filePath);
                     if (result.sql.length > 0) {
                         queries.push(...result.sql);
                         for (let i = 0; i < result.sql.length; i++) {
@@ -148,7 +157,7 @@ export async function extractSequelizeSQLFromSource(
                 } else {
                     // bulkDelete/bulkUpdate/bulkInsert and other queryInterface methods run SQL
                     // pgfence does not transpile. Surface them instead of silently skipping.
-                    const method = getUnhandledQueryInterfaceMethod(node, builderObjName);
+                    const method = getUnhandledQueryInterfaceMethod(node, builderNames);
                     if (method === null) return;
                     foundQuery = true;
                     const loc = node.loc?.start ?? { line: 0, column: 0 };
@@ -167,6 +176,21 @@ export async function extractSequelizeSQLFromSource(
         },
     });
 
+    for (const use of findUninspectedUses(
+        upFn,
+        new Set([...builderNames, ...sequelizeNames]),
+        (member, access, parent) => isInspectedMember(member, access, parent, builderNames),
+    )) {
+      foundQuery = true;
+      warnings.push({
+        filePath,
+        line: use.line,
+        column: use.column,
+        message: `${use.description}: any SQL it runs was not analyzed, manual review required`,
+        unanalyzable: true,
+      });
+    }
+
     if (!foundQuery) {
         warnings.push({
             filePath,
@@ -177,10 +201,10 @@ export async function extractSequelizeSQLFromSource(
         });
     }
 
-    return { sql: queries.join(';\n'), warnings, sourceRanges, sourceText: source, statements: queries };
+    return { sql: joinSqlPieces(queries), warnings, sourceRanges, sourceText: source, statements: queries };
 }
 
-function isSequelizeQuery(node: TSNode): boolean {
+function isSequelizeQuery(node: TSNode, sequelizeNames: ReadonlySet<string>): boolean {
     const callee = node.callee as TSNode;
     if (callee?.type !== 'MemberExpression') return false;
 
@@ -189,6 +213,7 @@ function isSequelizeQuery(node: TSNode): boolean {
     if (prop?.type !== 'Identifier' || (prop.name as string) !== 'query') return false;
 
     const obj = callee.object as TSNode;
+    if (obj?.type === 'Identifier' && sequelizeNames.has(obj.name as string)) return true;
     if (obj?.type === 'MemberExpression') {
         const innerProp = obj.property as TSNode;
         if (innerProp?.type === 'Identifier' && (innerProp.name as string) === 'sequelize') {
@@ -213,11 +238,11 @@ const QUERY_INTERFACE_READ_ONLY_METHODS = new Set([
     'quoteIdentifier', 'quoteIdentifiers', 'quoteTable', 'escape',
 ]);
 
-function getUnhandledQueryInterfaceMethod(node: TSNode, objName: string): string | null {
+function getUnhandledQueryInterfaceMethod(node: TSNode, builderNames: ReadonlySet<string>): string | null {
     const callee = node.callee as TSNode;
     if (callee?.type !== 'MemberExpression') return null;
     const obj = callee.object as TSNode;
-    if (obj?.type !== 'Identifier' || (obj.name as string) !== objName) return null;
+    if (obj?.type !== 'Identifier' || !builderNames.has(obj.name as string)) return null;
     const prop = callee.property as TSNode;
     if (prop?.type !== 'Identifier') return null;
     const method = prop.name as string;
@@ -232,7 +257,7 @@ function getFirstParamName(fn: TSNode): string | null {
     return null;
 }
 
-function isQueryInterfaceBuilder(node: TSNode, objName: string): boolean {
+function isQueryInterfaceBuilder(node: TSNode, builderNames: ReadonlySet<string>): boolean {
     const callee = node.callee as TSNode;
     if (callee?.type !== 'MemberExpression') return false;
 
@@ -243,37 +268,49 @@ function isQueryInterfaceBuilder(node: TSNode, objName: string): boolean {
     // Check that the object is the bound queryInterface parameter (which may be
     // named anything, e.g. `qi`), not the literal identifier "queryInterface".
     const obj = callee.object as TSNode;
-    if (obj?.type === 'Identifier' && (obj.name as string) === objName) {
+    if (obj?.type === 'Identifier' && builderNames.has(obj.name as string)) {
         return true;
     }
 
     return false;
 }
 
-function extractStringLiteral(node: TSNode): { value: string; range: { startOffset: number; endOffset: number } } | null {
-    if (node.type === 'Literal' && typeof node.value === 'string') {
-        return { value: node.value, range: literalContentRange(node) };
+/** `const { sequelize } = queryInterface` and `const db = queryInterface.sequelize`. */
+function trackSequelizeAlias(node: TSNode, builderNames: ReadonlySet<string>, names: Set<string>): void {
+    if (node.type !== 'VariableDeclarator') return;
+    const id = node.id as TSNode;
+    const init = node.init as TSNode | null;
+    if (id.type === 'Identifier' && init?.type === 'MemberExpression') {
+        const owner = init.object as TSNode;
+        if (builderNames.has(owner.name as string) && (init.property as TSNode).name === 'sequelize') names.add(id.name as string);
     }
-    if (node.type === 'TemplateLiteral') {
-        const quasis = node.quasis as TSNode[];
-        const expressions = node.expressions as TSNode[];
-        if (expressions.length === 0) {
-            // No interpolations - safe to extract
-            return {
-                value: quasis.map((q) => (q.value as { cooked: string }).cooked).join(''),
-                range: literalContentRange(node),
-            };
+    if (id.type === 'ObjectPattern' && init?.type === 'Identifier' && builderNames.has(init.name as string)) {
+        for (const prop of id.properties as TSNode[]) {
+            const value = prop.value as TSNode | undefined;
+            if ((prop.key as TSNode | undefined)?.name === 'sequelize' && value?.type === 'Identifier') names.add(value.name as string);
         }
-        // Has interpolations - extract what we can but this is incomplete
-        return null;
     }
-    return null;
 }
 
-function literalContentRange(node: TSNode): { startOffset: number; endOffset: number } {
-    if (!node.range) return { startOffset: 0, endOffset: 0 };
-    const [start, end] = node.range;
-    return { startOffset: start + 1, endOffset: Math.max(start + 1, end - 1) };
+// Members of the Sequelize instance that build expressions or open a transaction, but run no SQL here.
+const SEQUELIZE_HARMLESS_MEMBERS = new Set([
+    'transaction', 'literal', 'fn', 'col', 'cast', 'escape', 'options', 'config', 'getDialect',
+    'QueryTypes', 'Sequelize', 'constructor', 'dialect',
+]);
+
+function inspectSequelizeMember(member: string): MemberInspection {
+    if (SEQUELIZE_HARMLESS_MEMBERS.has(member)) return 'always';
+    return member === 'query' ? 'called' : 'never';
+}
+
+function isInspectedMember(member: string, access: TSNode, parent: TSNode | undefined, builderNames: ReadonlySet<string>): MemberInspection {
+    const owner = (access.object as TSNode | undefined)?.name as string | undefined;
+    if (owner !== undefined && !builderNames.has(owner)) return inspectSequelizeMember(member);
+    if (QUERY_INTERFACE_READ_ONLY_METHODS.has(member)) return 'always';
+    if (member !== 'sequelize') return 'called'; // Every other method is transpiled or reported above.
+    if (parent?.type === 'VariableDeclarator') return 'called';
+    if (parent?.type !== 'MemberExpression' || parent.object !== access) return 'never';
+    return inspectSequelizeMember((parent.property as TSNode).name as string) === 'never' ? 'never' : 'called';
 }
 
 function nodeRange(node: TSNode): { startOffset: number; endOffset: number } {

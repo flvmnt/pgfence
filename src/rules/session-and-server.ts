@@ -35,6 +35,10 @@ import type { CheckResult } from '../types.js';
 import type { BlockedOperations } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { sqlRelation } from '../sql-names.js';
+import type { RelationNode } from '../sql-names.js';
+import { hasTrueOption } from '../def-elem.js';
+import type { DefElemNode } from '../def-elem.js';
 
 /**
  * For findings that take no table lock (server settings, naming, security, durability).
@@ -108,7 +112,7 @@ function lockTableRisk(mode: LockMode, nowait: boolean): RiskLevel {
 
 function checkLockTable(stmt: ParsedStatement): CheckResult[] {
   const node = stmt.node as {
-    relations?: Array<{ RangeVar?: { relname?: string } }>;
+    relations?: Array<{ RangeVar?: RelationNode }>;
     nowait?: boolean;
   };
   const mode = getLockStmtMode(stmt) ?? LockMode.ACCESS_EXCLUSIVE;
@@ -118,7 +122,7 @@ function checkLockTable(stmt: ParsedStatement): CheckResult[] {
   const relations = node.relations ?? [];
   const tableNames = relations.length > 0 ? relations.map((rel) => rel.RangeVar?.relname ?? null) : [null];
 
-  return tableNames.map((tableName) => ({
+  return tableNames.map((tableName, index) => ({
     statement: stmt.sql,
     statementPreview: makePreview(stmt.sql),
     tableName,
@@ -133,7 +137,7 @@ function checkLockTable(stmt: ParsedStatement): CheckResult[] {
         `-- Prefer deleting LOCK TABLE: the statements that follow already acquire the lock they need.`,
         `-- If you must serialize writers, use the weakest self-conflicting mode and fail fast:`,
         `SET lock_timeout = '2s';`,
-        `LOCK TABLE ${tableName} IN SHARE UPDATE EXCLUSIVE MODE NOWAIT;`,
+        `LOCK TABLE ${sqlRelation(relations[index]?.RangeVar)} IN SHARE UPDATE EXCLUSIVE MODE NOWAIT;`,
         `-- Retry the migration if NOWAIT or lock_timeout fires.`,
       ],
     },
@@ -311,8 +315,8 @@ export function getNonTransactionalOperation(stmt: ParsedStatement): string | nu
       return node.relation === undefined ? 'CLUSTER (without a table name)' : null;
     }
     case 'ReindexStmt': {
-      const node = stmt.node as { kind?: string; params?: Array<{ DefElem?: { defname?: string } }> };
-      if ((node.params ?? []).some((p) => p.DefElem?.defname === 'concurrently')) return null;
+      const node = stmt.node as { kind?: string; params?: DefElemNode[] };
+      if (hasTrueOption(node.params, 'concurrently')) return null;
       if (node.kind === 'REINDEX_OBJECT_SCHEMA') return 'REINDEX SCHEMA';
       if (node.kind === 'REINDEX_OBJECT_DATABASE') return 'REINDEX DATABASE';
       if (node.kind === 'REINDEX_OBJECT_SYSTEM') return 'REINDEX SYSTEM';

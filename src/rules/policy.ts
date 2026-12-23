@@ -14,6 +14,8 @@
  * Transaction tracking uses a state machine (from transaction-state.ts) that handles savepoints, lock accumulation, and wide-lock-window detection.
  */
 
+import { serialBaseType } from '../sql-names.js';
+import type { TypeNameNode } from '../sql-names.js';
 import type { ParsedStatement } from '../parser.js';
 import { makePreview } from '../parser.js';
 import type { PgfenceConfig, PolicyViolation } from '../types.js';
@@ -25,6 +27,13 @@ import { mergeJoinIsTautology, unconditionalMatchedCommand } from './merge-state
 import type { MergeNode } from './merge-statements.js';
 import { findActiveDirective } from '../ignores.js';
 import type { IgnoreDirective } from '../ignores.js';
+import { hasTrueOption } from '../def-elem.js';
+import type { DefElemNode } from '../def-elem.js';
+import type { RunnerBehavior } from '../runner-transaction.js';
+import { nestedDataStatements } from '../nested-statements.js';
+import { getVisibilityTableKeys } from '../table-ref.js';
+import { classifyDefaultExpression } from './default-volatility.js';
+import { TimeoutTracker, timeoutSettingOf } from './timeout-tracker.js';
 
 /** A violation that an inline ignore comment suppressed, reported through `onSuppressed`. */
 export interface PolicySuppression {
@@ -37,42 +46,27 @@ export interface PolicySuppression {
   /** The directive that suppressed it, when it can be identified. */
   directive?: IgnoreDirective;
 }
-import { classifyDefaultExpression } from './default-volatility.js';
+
+const TIMEOUT_UNITS_MS: Readonly<Record<string, number>> = {
+  us: 0.001, ms: 1, s: 1000, min: 60_000, h: 3_600_000, d: 86_400_000,
+};
 
 /**
- * Parse a Postgres timeout string to milliseconds.
- * Supports: '2s', '2000', '2000ms', '5min', '1h', '2 seconds', etc.
- * Returns null if the format is unrecognized.
+ * Parse a Postgres timeout string to milliseconds: '2s', '2000', '2000ms', '5min', '1h'.
+ * The units are the ones PostgreSQL accepts for a setting, and they are case-sensitive
+ * (time_unit_conversion_table in src/backend/utils/misc/guc.c). '2 seconds' is an interval, not a
+ * setting: the server answers "invalid value for parameter". Returns null for anything it rejects.
  */
 export function parseTimeoutString(value: string): number | null {
-  const trimmed = value.trim().toLowerCase();
-  if (trimmed === '0') return 0;
-
-  // Pure numeric - Postgres interprets as milliseconds
-  if (/^\d+$/.test(trimmed)) return parseInt(trimmed, 10);
-
-  const match = trimmed.match(/^(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|min|minutes?|h|hours?)$/);
+  const match = value.trim().match(/^(\d+(?:\.\d*)?|\.\d+)\s*(us|ms|s|min|h|d)?$/);
   if (!match) return null;
-
-  const num = parseFloat(match[1]);
-  const unit = match[2];
-
-  if (unit.startsWith('ms') || unit.startsWith('millisecond')) return Math.round(num);
-  if (unit.startsWith('s')) return Math.round(num * 1000);
-  if (unit.startsWith('min')) return Math.round(num * 60 * 1000);
-  if (unit.startsWith('h')) return Math.round(num * 3600 * 1000);
-
-  return null;
+  return Math.round(parseFloat(match[1]) * TIMEOUT_UNITS_MS[match[2] ?? 'ms']);
 }
 
-function parsePostgresTimeoutMs(node: { kind?: string; args?: unknown[] }): { ms: number; raw: string } | null {
-  // kind must be VAR_SET_VALUE (not RESET or DEFAULT)
-  if (node.kind !== undefined && node.kind !== 'VAR_SET_VALUE') return null;
-  if (!node.args || node.args.length === 0) return null;
+function parsePostgresTimeoutMs(args: unknown[] | null): { ms: number | null; raw: string } | null {
+  const arg = args?.[0] as Record<string, unknown> | undefined;
 
-  const arg = node.args[0] as Record<string, unknown>;
-
-  if (arg.A_Const) {
+  if (arg?.A_Const) {
     const aConst = arg.A_Const as { ival?: { ival: number }; sval?: { sval: string } };
     if (aConst.ival !== undefined) {
       // Protobuf encodes 0 as an empty object (default value), so ival.ival may be undefined
@@ -80,16 +74,51 @@ function parsePostgresTimeoutMs(node: { kind?: string; args?: unknown[] }): { ms
       return { ms, raw: String(ms) };
     }
     if (aConst.sval?.sval) {
-      const ms = parseTimeoutString(aConst.sval.sval);
-      if (ms !== null) return { ms, raw: aConst.sval.sval };
+      return { ms: parseTimeoutString(aConst.sval.sval), raw: aConst.sval.sval };
     }
   }
 
   return null;
 }
 
-function isSetToValue(kind?: string): boolean {
-  return kind === undefined || kind === 'VAR_SET_VALUE';
+/**
+ * CREATE INDEX, DROP INDEX and REINDEX with CONCURRENTLY. They wait for older transactions on
+ * purpose (WaitForLockers and WaitForOlderSnapshots in indexcmds.c, index_drop in index.c), and
+ * lock_timeout and statement_timeout count those waits: a short value stops the command halfway
+ * and leaves an INVALID index. While they wait they block neither reads nor writes.
+ */
+export function isConcurrentIndexCommand(stmt: ParsedStatement): boolean {
+  if (stmt.nodeType === 'ReindexStmt') {
+    return hasTrueOption((stmt.node as { params?: DefElemNode[] }).params, 'concurrently');
+  }
+  return (stmt.nodeType === 'IndexStmt' || stmt.nodeType === 'DropStmt') &&
+    (stmt.node as { concurrent?: boolean }).concurrent === true;
+}
+
+function runsOnlyConcurrentIndexCommands(stmts: ParsedStatement[]): boolean {
+  const commands = stmts.filter((stmt) => stmt.nodeType !== 'VariableSetStmt' && stmt.nodeType !== 'TransactionStmt');
+  return commands.length > 0 && commands.every(isConcurrentIndexCommand);
+}
+
+/**
+ * Files that only change data never queue for ACCESS EXCLUSIVE, which is what the lock_timeout
+ * error is about. INSERT takes ROW EXCLUSIVE and only conflicts with schema changes; UPDATE,
+ * DELETE, MERGE and INSERT ... ON CONFLICT DO UPDATE can also wait for row locks.
+ * Anything else, a function call in a SELECT included, may run DDL: null.
+ */
+function dataOnlyKind(stmts: ParsedStatement[]): 'insert' | 'row-locks' | null {
+  let kind: 'insert' | 'row-locks' | null = null;
+  for (const stmt of stmts) {
+    if (stmt.nodeType === 'VariableSetStmt' || stmt.nodeType === 'TransactionStmt') continue;
+    const changesRows = (item: ParsedStatement): boolean =>
+      ['UpdateStmt', 'DeleteStmt', 'MergeStmt'].includes(item.nodeType) ||
+      (item.node as { onConflictClause?: { action?: string } }).onConflictClause?.action === 'ONCONFLICT_UPDATE';
+    if (changesRows(stmt)) kind = 'row-locks';
+    else if (stmt.nodeType !== 'InsertStmt') return null;
+    else if (nestedDataStatements(stmt).some(changesRows)) kind = 'row-locks';
+    else kind ??= 'insert';
+  }
+  return kind;
 }
 
 export function checkPolicies(
@@ -98,6 +127,8 @@ export function checkPolicies(
   options?: {
     autoCommit?: boolean;
     accessExclusiveStatements?: Set<string>;
+    /** What the migration runner does with this file, see runner-transaction.ts. */
+    runner?: RunnerBehavior;
     /** Called for each violation an ignore comment suppresses, so it is counted, not dropped. */
     onSuppressed?: (suppression: PolicySuppression) => void;
   },
@@ -118,8 +149,9 @@ export function checkPolicies(
   };
 
   // Index-based tracking for ordering validation (Gap 2)
-  const lockTimeoutState = { active: false, index: -1 };
-  const statementTimeoutState = { active: false, index: -1 };
+  const lockTimeout = new TimeoutTracker();
+  const statementTimeout = new TimeoutTracker();
+  const createdTables = new Set<string>();
   let hasApplicationName = false;
   let hasIdleTimeout = false;
 
@@ -129,9 +161,25 @@ export function checkPolicies(
   // Track whether an explicit BEGIN was seen (for unclosed-transaction detection)
   let hadExplicitBegin = false;
 
-  // Track first dangerous statement position for ordering validation
-  let firstDangerousIndex = -1;
-  let firstDangerousSql = '';
+  // First ACCESS EXCLUSIVE statement that runs while no lock_timeout is in force
+  let hasDangerousStatement = false;
+  let firstUnprotectedIndex = -1;
+  let firstUnprotectedSql = '';
+
+  const checkTimeoutValue = (name: string, args: unknown[] | null, index: number): number | null => {
+    const parsed = parsePostgresTimeoutMs(args);
+    if (parsed === null) return null;
+    if (parsed.ms === null && !stmtIgnored(stmts[index], 'invalid-timeout-value', index)) {
+      violations.push({
+        ruleId: 'invalid-timeout-value',
+        message: `${name} = '${parsed.raw}' is not a value PostgreSQL accepts, so this statement fails. The units are us, ms, s, min, h and d, in lower case`,
+        suggestion: `Write the value as in SET ${name} = '2s';`,
+        severity: 'error',
+        statementIndex: index,
+      });
+    }
+    return parsed.ms;
+  };
 
   // Track ACCESS EXCLUSIVE for compounding danger detection (Eugene's E4)
   let hasAccessExclusive = false;
@@ -143,62 +191,62 @@ export function checkPolicies(
   for (let i = 0; i < stmts.length; i++) {
     const stmt = stmts[i];
 
-    // Track VariableSetStmt
-    if (stmt.nodeType === 'VariableSetStmt') {
-      const node = stmt.node as { name: string; kind?: string; args?: unknown[] };
-      const isValueSet = isSetToValue(node.kind);
-      switch (node.name) {
-        case 'lock_timeout': {
-          lockTimeoutState.active = isValueSet;
-          lockTimeoutState.index = isValueSet ? i : -1;
-          // Gap 5: timeout value validation
-          const parsed = parsePostgresTimeoutMs(node);
-          const threshold = config.maxLockTimeoutMs ?? 5000;
-          // lock_timeout=0 means "wait indefinitely", effectively disabling the timeout
-          if (parsed !== null && parsed.ms === 0) {
-            violations.push({
-              ruleId: 'lock-timeout-zero',
-              message: 'lock_timeout is set to 0 (disabled): this is equivalent to having no lock_timeout at all, allowing indefinite waits',
-              suggestion: "Set lock_timeout to a positive value, e.g. SET lock_timeout = '2s';",
-              severity: 'warning',
-              statementIndex: i,
-            });
-          }
-          if (parsed !== null && parsed.ms > threshold) {
-            violations.push({
-              ruleId: 'lock-timeout-too-long',
-              message: `lock_timeout is set to ${parsed.ms}ms ('${parsed.raw}'), exceeds recommended maximum of ${threshold}ms. A long lock_timeout means ACCESS EXCLUSIVE locks will block all reads and writes for up to ${parsed.ms}ms`,
-              suggestion: `Reduce lock_timeout to ${threshold}ms or less. If the DDL needs more time, split it into smaller operations`,
-              severity: 'warning',
-              statementIndex: i,
-            });
-          }
-          break;
-        }
-        case 'statement_timeout': {
-          statementTimeoutState.active = isValueSet;
-          statementTimeoutState.index = isValueSet ? i : -1;
-          const parsed = parsePostgresTimeoutMs(node);
-          const threshold = config.maxStatementTimeoutMs ?? 600000;
-          if (parsed !== null && parsed.ms > threshold) {
-            violations.push({
-              ruleId: 'statement-timeout-too-long',
-              message: `statement_timeout is set to ${parsed.ms}ms ('${parsed.raw}'), exceeds recommended maximum of ${threshold}ms`,
-              suggestion: `Reduce statement_timeout to ${threshold}ms or less`,
-              severity: 'warning',
-              statementIndex: i,
-            });
-          }
-          break;
-        }
-        case 'application_name':
-          hasApplicationName = isValueSet;
-          break;
-        case 'idle_in_transaction_session_timeout':
-          hasIdleTimeout = isValueSet;
-          break;
+    if (stmt.nodeType === 'CreateStmt' && (stmt.node as { if_not_exists?: boolean }).if_not_exists !== true) {
+      for (const key of getVisibilityTableKeys(stmt)) createdTables.add(key);
+    }
+    // Nobody else uses a table this file created, so its locks block no one.
+    const tableKeys = getVisibilityTableKeys(stmt);
+    const onNewTable = tableKeys.length > 0 && tableKeys.every((key) => createdTables.has(key));
+
+    const lockSetting = timeoutSettingOf(stmt, 'lock_timeout');
+    if (lockSetting) {
+      // Outside a transaction SET LOCAL only raises a warning and changes nothing.
+      const hasNoEffect = lockSetting.isLocal && !txState.active &&
+        (options?.autoCommit === true || options?.runner?.ignoresSetLocal === true);
+      if (!hasNoEffect) lockTimeout.apply(lockSetting, i);
+      const ms = checkTimeoutValue('lock_timeout', lockSetting.value, i);
+      const threshold = config.maxLockTimeoutMs ?? 5000;
+      // lock_timeout=0 means "wait indefinitely", effectively disabling the timeout
+      if (ms === 0 && !stmtIgnored(stmt, 'lock-timeout-zero', i)) {
+        violations.push({
+          ruleId: 'lock-timeout-zero',
+          message: 'lock_timeout is set to 0 (disabled): this is equivalent to having no lock_timeout at all, allowing indefinite waits',
+          suggestion: "Set lock_timeout to a positive value, e.g. SET lock_timeout = '2s';",
+          severity: 'warning',
+          statementIndex: i,
+        });
+      }
+      if (ms !== null && ms > threshold && !stmtIgnored(stmt, 'lock-timeout-too-long', i)) {
+        violations.push({
+          ruleId: 'lock-timeout-too-long',
+          message: `lock_timeout is set to ${ms}ms, exceeds recommended maximum of ${threshold}ms. While the migration waits for an ACCESS EXCLUSIVE lock, every later query on the table waits behind it, for up to ${ms}ms`,
+          suggestion: `Reduce lock_timeout to ${threshold}ms or less and retry the migration when it expires`,
+          severity: 'warning',
+          statementIndex: i,
+        });
       }
     }
+
+    const statementSetting = timeoutSettingOf(stmt, 'statement_timeout');
+    if (statementSetting) {
+      statementTimeout.apply(statementSetting, i);
+      const ms = checkTimeoutValue('statement_timeout', statementSetting.value, i);
+      const threshold = config.maxStatementTimeoutMs ?? 600000;
+      if (ms !== null && ms > threshold && !stmtIgnored(stmt, 'statement-timeout-too-long', i)) {
+        violations.push({
+          ruleId: 'statement-timeout-too-long',
+          message: `statement_timeout is set to ${ms}ms, exceeds recommended maximum of ${threshold}ms`,
+          suggestion: `Reduce statement_timeout to ${threshold}ms or less`,
+          severity: 'warning',
+          statementIndex: i,
+        });
+      }
+    }
+
+    const nameSetting = timeoutSettingOf(stmt, 'application_name');
+    if (nameSetting) hasApplicationName = nameSetting.value !== null;
+    const idleSetting = timeoutSettingOf(stmt, 'idle_in_transaction_session_timeout');
+    if (idleSetting) hasIdleTimeout = idleSetting.value !== null;
 
     // Gap 12: Transaction state machine (replaces simple txDepth counter)
     if (stmt.nodeType === 'TransactionStmt') {
@@ -212,6 +260,10 @@ export function checkPolicies(
 
       const wasActive = txState.active;
       processTransactionStmt(txState, node.kind, savepointName, node.chain === true);
+      if (!wasActive && txState.active) {
+        lockTimeout.begin();
+        statementTimeout.begin();
+      }
 
       // Reset per-transaction state on commit/rollback (including AND CHAIN,
       // which ends the transaction before opening a fresh one)
@@ -221,6 +273,8 @@ export function checkPolicies(
         hasAccessExclusive = false;
         accessExclusiveStmt = null;
         notValidConstraintsInTx.clear();
+        lockTimeout.end(node.kind === 'TRANS_STMT_ROLLBACK');
+        statementTimeout.end(node.kind === 'TRANS_STMT_ROLLBACK');
       }
     }
 
@@ -228,13 +282,13 @@ export function checkPolicies(
 
     // Track ACCESS EXCLUSIVE statements for compounding danger (Eugene E4)
     // Also track the first dangerous statement for ordering validation (Gap 2)
-    const statementTakesAccessExclusive = isAccessExclusiveStatement(stmt);
+    const statementTakesAccessExclusive = !onNewTable && isAccessExclusiveStatement(stmt, config.minPostgresVersion);
     const statementNeedsTimeoutOrdering = statementTakesAccessExclusive || options?.accessExclusiveStatements?.has(stmt.sql) === true;
     if (statementNeedsTimeoutOrdering) {
-      // Track first dangerous statement position
-      if (firstDangerousIndex === -1) {
-        firstDangerousIndex = i;
-        firstDangerousSql = makePreview(stmt.sql, 60);
+      hasDangerousStatement = true;
+      if (firstUnprotectedIndex === -1 && !lockTimeout.active) {
+        firstUnprotectedIndex = i;
+        firstUnprotectedSql = makePreview(stmt.sql, 60);
       }
     }
 
@@ -263,8 +317,8 @@ export function checkPolicies(
     // Gap 12: Record locks in transaction state and detect wide lock windows
     if (statementRunsInTransaction && !options?.autoCommit) {
       const tableName = getStatementTable(stmt);
-      const lockMode = getStatementLockMode(stmt);
-      if (tableName && lockMode) {
+      const lockMode = getStatementLockMode(stmt, config.minPostgresVersion);
+      if (tableName && lockMode && !onNewTable) {
         const result = recordLock(txState, tableName, lockMode);
         if (result.wideLockWindow) {
           if (!stmtIgnored(stmt, 'wide-lock-window', i)) {
@@ -319,13 +373,17 @@ export function checkPolicies(
     }
 
     // Operations that require autocommit must not run inside explicit transactions.
-    if (statementRunsInTransaction) {
+    // A marker in the file itself (goose NO TRANSACTION in a folder named drizzle) wins.
+    const runnerTransaction = statementRunsInTransaction || options?.autoCommit !== undefined
+      ? undefined
+      : options?.runner?.transaction;
+    if (statementRunsInTransaction || runnerTransaction) {
       const autocommitOnlyOp = getAutocommitOnlyOperation(stmt, config.minPostgresVersion);
       if (autocommitOnlyOp && !stmtIgnored(stmt, 'concurrent-in-transaction', i)) {
         violations.push({
           ruleId: 'concurrent-in-transaction',
-          message: `${autocommitOnlyOp} inside a transaction: this will fail at runtime`,
-          suggestion: 'Run CONCURRENTLY operations outside of BEGIN/COMMIT blocks',
+          message: `${autocommitOnlyOp} inside a transaction: this will fail at runtime${runnerTransaction ? `. ${runnerTransaction.reason}` : ''}`,
+          suggestion: runnerTransaction?.suggestion ?? 'Run CONCURRENTLY operations outside of BEGIN/COMMIT blocks',
           severity: 'error',
           statementIndex: i,
         });
@@ -335,13 +393,13 @@ export function checkPolicies(
     // Statements PostgreSQL refuses to run inside a transaction block (VACUUM, ALTER SYSTEM,
     // CREATE/DROP DATABASE and TABLESPACE, multi-table CLUSTER, REINDEX SCHEMA/DATABASE/SYSTEM, ...).
     // The CONCURRENTLY forms are reported by concurrent-in-transaction above.
-    if (statementRunsInTransaction) {
+    if (statementRunsInTransaction || runnerTransaction) {
       const nonTransactionalOp = getNonTransactionalOperation(stmt);
-      if (nonTransactionalOp && !isIgnored(stmt, 'non-transactional-in-transaction')) {
+      if (nonTransactionalOp && !stmtIgnored(stmt, 'non-transactional-in-transaction', i)) {
         violations.push({
           ruleId: 'non-transactional-in-transaction',
-          message: `${nonTransactionalOp} inside a transaction: PostgreSQL refuses to run it in a transaction block, so this migration will fail at runtime`,
-          suggestion: 'Move the statement to its own migration that runs outside BEGIN/COMMIT, or mark that migration as non-transactional in your migration runner',
+          message: `${nonTransactionalOp} inside a transaction: PostgreSQL refuses to run it in a transaction block, so this migration will fail at runtime${runnerTransaction ? `. ${runnerTransaction.reason}` : ''}`,
+          suggestion: runnerTransaction?.suggestion ?? 'Move the statement to its own migration that runs outside BEGIN/COMMIT, or mark that migration as non-transactional in your migration runner',
           severity: 'error',
           statementIndex: i,
         });
@@ -353,7 +411,7 @@ export function checkPolicies(
     if (stmt.nodeType === 'MergeStmt') {
       const mergeNode = stmt.node as MergeNode;
       if (unconditionalMatchedCommand(mergeNode) === 'CMD_UPDATE' && mergeJoinIsTautology(mergeNode)) {
-        if (!isIgnored(stmt, 'update-in-migration')) {
+        if (!stmtIgnored(stmt, 'update-in-migration', i)) {
           violations.push({
             ruleId: 'update-in-migration',
             message: 'MERGE with an always-true ON condition and an unconditional WHEN MATCHED THEN UPDATE in migration: this still updates every matched row and should run out-of-band in batches',
@@ -366,24 +424,22 @@ export function checkPolicies(
     }
 
     // UPDATE inside migration → warning (flag bulk updates without an effective WHERE clause)
-    if (stmt.nodeType === 'UpdateStmt') {
-      const updateNode = stmt.node as { whereClause?: unknown };
+    for (const update of [stmt, ...nestedDataStatements(stmt)].filter((item) => item.nodeType === 'UpdateStmt')) {
+      const updateNode = update.node as { whereClause?: unknown };
       const hasWhere = updateNode.whereClause && typeof updateNode.whereClause === 'object' && Object.keys(updateNode.whereClause as Record<string, unknown>).length > 0;
       const hasTautologicalWhere = updateNode.whereClause
         ? isAlwaysTrueWhereClause(updateNode.whereClause)
         : false;
-      if (!hasWhere || hasTautologicalWhere) {
-        if (!stmtIgnored(stmt, 'update-in-migration', i)) {
-          violations.push({
-            ruleId: 'update-in-migration',
-            message: hasTautologicalWhere
-              ? 'UPDATE with a tautological WHERE clause in migration: this still updates every row and should run out-of-band in batches'
-              : 'UPDATE without WHERE in migration: bulk backfills should run out-of-band in batches',
-            suggestion: 'Move data backfill to an out-of-band job using batched UPDATE with FOR UPDATE SKIP LOCKED',
-            severity: 'warning',
-            statementIndex: i,
-          });
-        }
+      if ((!hasWhere || hasTautologicalWhere) && !stmtIgnored(stmt, 'update-in-migration', i)) {
+        violations.push({
+          ruleId: 'update-in-migration',
+          message: hasTautologicalWhere
+            ? 'UPDATE with a tautological WHERE clause in migration: this still updates every row and should run out-of-band in batches'
+            : 'UPDATE without WHERE in migration: bulk backfills should run out-of-band in batches',
+          suggestion: 'Move data backfill to an out-of-band job using batched UPDATE with FOR UPDATE SKIP LOCKED',
+          severity: 'warning',
+          statementIndex: i,
+        });
       }
     }
   }
@@ -420,28 +476,36 @@ export function checkPolicies(
     });
   }
 
-  // Gap 2: lock_timeout ordering validation
-  if (lockTimeoutState.active && lockTimeoutState.index >= 0 && firstDangerousIndex >= 0 && firstDangerousIndex < lockTimeoutState.index
-    && !fileIgnored('lock-timeout-after-dangerous-statement')) {
+  // The SET is there, but only after the statement it should protect.
+  const setTooLate = firstUnprotectedIndex >= 0 && lockTimeout.lastSetIndex > firstUnprotectedIndex;
+  if (setTooLate && !fileIgnored('lock-timeout-after-dangerous-statement')) {
     violations.push({
       ruleId: 'lock-timeout-after-dangerous-statement',
-      message: `SET lock_timeout appears AFTER the first ACCESS EXCLUSIVE statement ("${firstDangerousSql}"): the dangerous DDL runs without timeout protection`,
+      message: `SET lock_timeout appears AFTER the first ACCESS EXCLUSIVE statement ("${firstUnprotectedSql}"): the dangerous DDL runs without timeout protection`,
       suggestion: "Move SET lock_timeout = '2s'; to the very start of the migration, before any DDL statements",
       severity: 'error',
     });
   }
 
   // Check required policies
-  if (config.requireLockTimeout && !lockTimeoutState.active && !fileIgnored('missing-lock-timeout')) {
+  const expiredTooEarly = firstUnprotectedIndex >= 0 && !setTooLate && lockTimeout.lastSetIndex >= 0;
+  const neverSet = hasDangerousStatement ? lockTimeout.lastSetIndex < 0 : !lockTimeout.lastWasSet;
+  const dataOnly = dataOnlyKind(stmts);
+  const concurrentOnly = runsOnlyConcurrentIndexCommands(stmts);
+  if (config.requireLockTimeout && (neverSet || expiredTooEarly) && dataOnly !== 'insert' && !concurrentOnly && !fileIgnored('missing-lock-timeout')) {
     violations.push({
       ruleId: 'missing-lock-timeout',
-      message: 'Missing SET lock_timeout: without this, an ACCESS EXCLUSIVE lock will queue behind running queries and every new query queues behind it, causing a lock queue death spiral',
+      message: dataOnly === 'row-locks'
+        ? 'Missing SET lock_timeout: UPDATE, DELETE and MERGE wait without a limit for rows that another transaction has locked, and keep their own row locks while they wait'
+        : expiredTooEarly
+        ? `lock_timeout is no longer in force when "${firstUnprotectedSql}" runs: SET LOCAL ends with its transaction, and RESET or ROLLBACK removes the setting`
+        : 'Missing SET lock_timeout: without this, an ACCESS EXCLUSIVE lock will queue behind running queries and every new query queues behind it, causing a lock queue death spiral',
       suggestion: "Add SET lock_timeout = '2s'; at the start of the migration",
-      severity: 'error',
+      severity: dataOnly === 'row-locks' ? 'warning' : 'error',
     });
   }
 
-  if (config.requireStatementTimeout && !statementTimeoutState.active && !fileIgnored('missing-statement-timeout')) {
+  if (config.requireStatementTimeout && !statementTimeout.lastWasSet && !concurrentOnly && !fileIgnored('missing-statement-timeout')) {
     violations.push({
       ruleId: 'missing-statement-timeout',
       message: 'Missing SET statement_timeout: long-running operations can block other queries indefinitely',
@@ -450,7 +514,8 @@ export function checkPolicies(
     });
   }
 
-  if (!hasApplicationName && !fileIgnored('missing-application-name')) {
+  // A SET next to CONCURRENTLY can break it: Prisma before 7.4 then runs both in one transaction.
+  if (!hasApplicationName && !concurrentOnly && !fileIgnored('missing-application-name')) {
     violations.push({
       ruleId: 'missing-application-name',
       message: 'Missing SET application_name: makes it harder to identify migration locks in pg_stat_activity',
@@ -459,7 +524,7 @@ export function checkPolicies(
     });
   }
 
-  if (!hasIdleTimeout && !fileIgnored('missing-idle-timeout')) {
+  if (!hasIdleTimeout && !concurrentOnly && !fileIgnored('missing-idle-timeout')) {
     violations.push({
       ruleId: 'missing-idle-timeout',
       message: 'Missing SET idle_in_transaction_session_timeout: orphaned connections with open transactions can hold locks indefinitely',
@@ -492,7 +557,12 @@ function addConstraintAccessExclusive(cmd: {
   return constraint.contype !== 'CONSTR_FOREIGN';
 }
 
-function isAccessExclusiveStatement(stmt: ParsedStatement): boolean {
+const ACCESS_EXCLUSIVE_RENAMES: ReadonlySet<string> = new Set([
+  'OBJECT_TABLE', 'OBJECT_COLUMN', 'OBJECT_VIEW', 'OBJECT_MATVIEW', 'OBJECT_SEQUENCE',
+  'OBJECT_FOREIGN_TABLE', 'OBJECT_TABCONSTRAINT', 'OBJECT_TRIGGER', 'OBJECT_POLICY', 'OBJECT_RULE',
+]);
+
+function isAccessExclusiveStatement(stmt: ParsedStatement, minPostgresVersion: number): boolean {
   switch (stmt.nodeType) {
     case 'AlterTableStmt': {
       // Only flag ALTER TABLE commands that hold ACCESS EXCLUSIVE for a significant duration.
@@ -556,8 +626,12 @@ function isAccessExclusiveStatement(stmt: ParsedStatement): boolean {
     }
     case 'TruncateStmt':
       return true;
-    case 'RenameStmt':
-      return true;
+    case 'RenameStmt': {
+      // Roles, schemas, types and functions are not relations. Renaming an index took ACCESS
+      // EXCLUSIVE only before PostgreSQL 12.
+      const kind = (stmt.node as { renameType?: string }).renameType ?? '';
+      return ACCESS_EXCLUSIVE_RENAMES.has(kind) || (kind === 'OBJECT_INDEX' && minPostgresVersion < 12);
+    }
     case 'LockStmt':
       // Explicit LOCK TABLE (the default mode is ACCESS EXCLUSIVE) holds the lock until commit.
       return getLockStmtMode(stmt) === 'ACCESS EXCLUSIVE';
@@ -568,8 +642,8 @@ function isAccessExclusiveStatement(stmt: ParsedStatement): boolean {
       // CREATE TRIGGER takes SHARE ROW EXCLUSIVE, not ACCESS EXCLUSIVE
       return false;
     case 'ReindexStmt': {
-      const node = stmt.node as { kind?: string; params?: Array<{ DefElem: { defname: string } }> };
-      if ((node.params ?? []).some((p) => p.DefElem?.defname === 'concurrently')) return false;
+      const node = stmt.node as { kind?: string; params?: DefElemNode[] };
+      if (hasTrueOption(node.params, 'concurrently')) return false;
       // REINDEX TABLE takes SHARE lock, not ACCESS EXCLUSIVE (only each index is ACCESS EXCLUSIVE)
       if (node.kind === 'REINDEX_OBJECT_TABLE') return false;
       return true;
@@ -591,6 +665,7 @@ export function isAddColumnRewriteRisk(cmd: {
   subtype: string;
   def?: {
     ColumnDef?: {
+      typeName?: TypeNameNode;
       constraints?: Array<{
         Constraint?: {
           contype?: string;
@@ -607,6 +682,8 @@ export function isAddColumnRewriteRisk(cmd: {
   // (generated_kind 'v'). An absent kind (older parse trees) can only be STORED.
   if (constraints.some((con) => con.Constraint?.contype === 'CONSTR_GENERATED' && con.Constraint.generated_kind !== 'v')) return true;
   if (constraints.some((con) => con.Constraint?.contype === 'CONSTR_IDENTITY')) return true;
+  // serial is DEFAULT nextval(...) NOT NULL
+  if (serialBaseType(cmd.def?.ColumnDef?.typeName) !== null) return true;
   const hasNotNull = constraints.some((con) => con.Constraint?.contype === 'CONSTR_NOTNULL');
   const defaultConstraint = constraints.find((con) => con.Constraint?.contype === 'CONSTR_DEFAULT');
   const defaultExpr = defaultConstraint?.Constraint?.raw_expr;
@@ -624,8 +701,14 @@ function isFastDefault(expr: Record<string, unknown>): boolean {
 function getStatementTable(stmt: ParsedStatement): string | null {
   switch (stmt.nodeType) {
     case 'AlterTableStmt': {
-      const n = stmt.node as { relation?: { relname?: string } };
-      return n.relation?.relname?.toLowerCase() ?? null;
+      const n = stmt.node as {
+        relation?: { relname?: string };
+        cmds?: Array<{ AlterTableCmd?: { subtype?: string; def?: { PartitionCmd?: { name?: { relname?: string } } } } }>;
+      };
+      // ATTACH PARTITION takes ACCESS EXCLUSIVE on the partition. The parent keeps serving queries.
+      const attached = n.cmds?.find((cmd) => cmd.AlterTableCmd?.subtype === 'AT_AttachPartition')
+        ?.AlterTableCmd?.def?.PartitionCmd?.name?.relname;
+      return (attached ?? n.relation?.relname)?.toLowerCase() ?? null;
     }
     case 'IndexStmt': {
       const n = stmt.node as { relation?: { relname?: string } };
@@ -639,9 +722,9 @@ function getStatementTable(stmt: ParsedStatement): string | null {
         if (n.removeType === 'OBJECT_TABLE' && items && items.length > 0) {
           return items[items.length - 1].String?.sval?.toLowerCase() ?? null;
         }
-        // DROP TRIGGER items = [tableName, triggerName]
+        // DROP TRIGGER items = [schema?, tableName, triggerName]
         if (n.removeType === 'OBJECT_TRIGGER' && items && items.length >= 2) {
-          return items[0]?.String?.sval?.toLowerCase() ?? null;
+          return items[items.length - 2]?.String?.sval?.toLowerCase() ?? null;
         }
       }
       return null;
@@ -677,8 +760,8 @@ function getStatementTable(stmt: ParsedStatement): string | null {
 /**
  * Determine the lock mode a statement acquires (simplified for tracking).
  */
-function getStatementLockMode(stmt: ParsedStatement): LockMode | null {
-  if (isAccessExclusiveStatement(stmt)) return 'ACCESS EXCLUSIVE' as LockMode;
+function getStatementLockMode(stmt: ParsedStatement, minPostgresVersion: number): LockMode | null {
+  if (isAccessExclusiveStatement(stmt, minPostgresVersion)) return 'ACCESS EXCLUSIVE' as LockMode;
 
   switch (stmt.nodeType) {
     case 'IndexStmt': {
@@ -698,8 +781,6 @@ function getStatementLockMode(stmt: ParsedStatement): LockMode | null {
       return null;
     }
     case 'TruncateStmt':
-      return 'ACCESS EXCLUSIVE' as LockMode;
-    case 'RenameStmt':
       return 'ACCESS EXCLUSIVE' as LockMode;
     case 'CreateTrigStmt':
       return 'SHARE ROW EXCLUSIVE' as LockMode;
@@ -725,10 +806,7 @@ function getAutocommitOnlyOperation(stmt: ParsedStatement, minPostgresVersion: n
   }
 
   if (stmt.nodeType === 'ReindexStmt') {
-    const node = stmt.node as { params?: Array<{ DefElem?: { defname?: string } }> };
-    const isConcurrent = (node.params ?? []).some(
-      (p) => p.DefElem?.defname === 'concurrently',
-    );
+    const isConcurrent = hasTrueOption((stmt.node as { params?: DefElemNode[] }).params, 'concurrently');
     return isConcurrent ? 'REINDEX CONCURRENTLY' : null;
   }
 

@@ -28,6 +28,7 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { sqlRelation } from '../sql-names.js';
 import { getStatementTableKey } from '../table-ref.js';
 import { isAddColumnRewriteRisk } from './policy.js';
 
@@ -115,7 +116,7 @@ export function checkMergeAlterTable(stmts: ParsedStatement[]): Map<ParsedStatem
       safeRewrite: {
         description: 'Combine the actions into one ALTER TABLE statement',
         steps: [
-          `ALTER TABLE ${tableName} <action 1>, <action 2>;`,
+          `ALTER TABLE ${sqlRelation(node.relation)} <action 1>, <action 2>;`,
           `-- Keep ADD CONSTRAINT ... NOT VALID and VALIDATE CONSTRAINT as separate statements.`,
         ],
       },

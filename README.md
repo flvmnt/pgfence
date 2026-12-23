@@ -7,115 +7,87 @@
   </td>
   <td>
     <h1>pgfence</h1>
-    <p>Postgres migration safety CLI. Know your lock modes, risk levels, and safe rewrite recipes before you merge.</p>
-    <p><strong>ORM-aware migration safety for TypeORM, Prisma, Knex, Drizzle, and Sequelize.</strong></p>
+    <p>Shows what each statement of a Postgres migration locks, what that blocks, and the safe way to write it.</p>
+    <p><strong>Reads SQL, Prisma, TypeORM, Knex, Kysely, Drizzle and Sequelize migrations.</strong></p>
     <p>
       <a href="https://github.com/flvmnt/pgfence/actions/workflows/ci.yml"><img src="https://github.com/flvmnt/pgfence/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
       <a href="https://www.npmjs.com/package/@flvmnt/pgfence"><img src="https://img.shields.io/npm/v/@flvmnt/pgfence" alt="npm" /></a>
-      <a href="https://www.npmjs.com/package/@flvmnt/pgfence"><img src="https://img.shields.io/npm/dw/@flvmnt/pgfence" alt="npm downloads" /></a>
       <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
-      <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg" alt="Node.js" /></a>
-      <a href="https://marketplace.visualstudio.com/items?itemName=flvmnt.pgfence"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-007ACC?logo=visualstudiocode&logoColor=white" alt="VS Code Marketplace" /></a>
-      <a href="https://pgfence.com"><img src="https://img.shields.io/badge/website-pgfence.com-blue" alt="Website" /></a>
+      <a href="https://marketplace.visualstudio.com/items?itemName=flvmnt.pgfence"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-007ACC" alt="VS Code Marketplace" /></a>
     </p>
   </td>
 </tr></table>
 
----
+## Try it
 
-## Enforce it on pull requests
-
-The CLI stays free and works locally or in your existing CI. [pgfence Cloud](https://pgfence.com) runs the same analyzer as a required GitHub check, with hosted history and explicit, expiring exemptions, so a migration author cannot bypass the gate with a local suppression.
-
-## The Problem
-
-Your ORM migration just took down production for 47 seconds.
-
-A seemingly innocent `ALTER TABLE users ADD COLUMN last_seen_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()` grabbed an `ACCESS EXCLUSIVE` lock on your 12M-row users table. Every query queued behind it. Your healthchecks failed. Pods restarted. Customers noticed.
-
-This happens because ORMs hide the Postgres lock semantics from you. You can't fix what you can't see.
-
-## What pgfence Does
-
-pgfence analyzes your SQL migration files **before they hit production** and tells you:
-
-1. **What lock mode** each DDL statement acquires and **what it blocks** (reads, writes, or both)
-2. **Risk level** for each operation, optionally adjusted by actual table size from your database
-3. **Safe rewrite recipes**, the exact expand/contract sequence to run instead
-
-Works with **raw SQL**, **TypeORM**, **Prisma**, **Knex**, **Drizzle**, and **Sequelize** migrations. No Ruby, no Rust, no Go. Just TypeScript.
-
-## Shipped Surfaces
-
-- Prisma support is real, not aspirational, with a dedicated extractor and tests in the repo.
-- TypeORM, Knex, Drizzle, and Sequelize support are also shipped with dedicated extractors and extractor coverage in the repo.
-- GitLab Code Quality output is shipped in the repo, with reporter tests covering repeated findings, extraction warnings, and coverage visibility.
-- The public changelog records major shipped surfaces such as GitHub PR comments, SARIF, LSP, and trace mode.
-- The tracked rule-family reference lives in [checks-overview.md](checks-overview.md), and the concrete risky-migration walkthrough lives in [examples/pr-review-demo](examples/pr-review-demo/README.md).
-- [RULES.md](RULES.md) is a curated single-file rule catalog. Drop it into your repo so your in-editor coding assistant learns pgfence conventions and suggests safe migrations from the first keystroke.
-- `pgfence explain "<statement>"` returns the lock mode, what it blocks, and the safe rewrite for a single SQL statement (handy in Slack/Discord threads).
-- pgfence sends an anonymous usage count so we can tell how many people actually use it. No SQL, file names, paths, table or column names, or rule ids, ever. Turn it off with `PGFENCE_TELEMETRY=0`, `DO_NOT_TRACK=1`, or `pgfence telemetry disable`. Every field it does send is documented in [docs/telemetry.md](docs/telemetry.md).
-
-## External Mentions
-
-- Prisma documents pgfence as a pre-deploy migration safety check before `prisma migrate deploy`: [Prisma deployment docs](https://www.prisma.io/docs/orm/prisma-client/deployment/deploy-database-changes-with-prisma-migrate#pre-deploy-migration-safety-checks).
-- Prisma also maintains a dedicated pgfence setup page: [Prisma integration guide](https://www.prisma.io/docs/guides/integrations/pgfence).
-- pgfence is listed in the public [pglt Related Work](https://github.com/supabase-community/postgres-language-server/blob/main/docs/reference/related_work.md) page.
-
-## Quick Demo
-
-```
-$ pgfence analyze migrations/add-email-verified.sql
-
-pgfence - Migration Safety Report
-
-┌─────────────────────────────────────────────────┬──────────────────┬──────────┬────────┐
-│ Statement                                       │ Lock Mode        │ Blocks   │ Risk   │
-├─────────────────────────────────────────────────┼──────────────────┼──────────┼────────┤
-│ ALTER TABLE users ADD COLUMN last_seen_at       │ ACCESS EXCLUSIVE │ R + W    │ HIGH   │
-│ TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()  │                  │          │        │
-├─────────────────────────────────────────────────┼──────────────────┼──────────┼────────┤
-│ CREATE INDEX idx_users_email ON users(email)    │ SHARE            │ W        │ MEDIUM │
-└─────────────────────────────────────────────────┴──────────────────┴──────────┴────────┘
-
-Policy Violations:
-  ✗ Missing SET lock_timeout: add SET lock_timeout = '2s' at the start
-
-Safe Rewrites:
-  1. ADD COLUMN with NOT NULL + volatile DEFAULT → split into expand/backfill/contract:
-     • ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
-     • Backfill in batches: WITH batch AS (SELECT ctid FROM users WHERE email_verified IS NULL LIMIT 1000 FOR UPDATE SKIP LOCKED) UPDATE users t SET email_verified = <fill_value> FROM batch WHERE t.ctid = batch.ctid;
-     • ALTER TABLE users ADD CONSTRAINT ... CHECK (email_verified IS NOT NULL) NOT VALID;
-     • ALTER TABLE users VALIDATE CONSTRAINT ...;
-
-  2. CREATE INDEX → use CONCURRENTLY:
-     • CREATE INDEX CONCURRENTLY idx_users_email ON users(email);
-     • -- retrying after a failed build: DROP INDEX CONCURRENTLY IF EXISTS idx_users_email; first
-
-=== Coverage ===
-Analyzed 2 SQL statements. 0 dynamic statements not analyzable. Coverage: 100%
-```
-
-## Try pgfence in 30 seconds
-
-Clone the repo and run pgfence on a real-feeling migration that hides four production-grade footguns:
+Nothing to install, no database needed. Node.js 20 or newer.
 
 ```bash
-git clone https://github.com/flvmnt/pgfence.git
-cd pgfence
-npx @flvmnt/pgfence analyze examples/try-this/dangerous-migration.sql
+npx @flvmnt/pgfence explain "CREATE INDEX i ON users(email)"
 ```
 
-You will see eight findings on three statements: lock modes, risk levels, the safe rewrite for each one, and four policy violations. See [`examples/try-this/`](examples/try-this/README.md) for the walkthrough.
+```
+[MEDIUM] create-index-not-concurrent
+  CREATE INDEX "i" without CONCURRENTLY: acquires SHARE lock, blocking all writes on "users"
+  Lock: SHARE
+  Blocks: writes, other DDL
 
-Want to try it on your own migrations?
+  Safe rewrite:
+  Use CREATE INDEX CONCURRENTLY to allow reads and writes during index build.
+    CREATE INDEX CONCURRENTLY i ON users(email);
+```
+
+(The full output adds notes on failed builds and partitioned tables.)
+
+Now your own migrations. The format is detected from the file:
 
 ```bash
-npm install -g @flvmnt/pgfence
-pgfence analyze path/to/your/migrations/*.sql
+npx @flvmnt/pgfence analyze migrations/*.sql                       # SQL, Drizzle
+npx @flvmnt/pgfence analyze prisma/migrations/*/migration.sql      # Prisma
+npx @flvmnt/pgfence analyze src/migrations/*.ts                    # TypeORM, Knex, Kysely, Sequelize
 ```
 
-If pgfence missed something dangerous, or flagged something safe, [open an issue](https://github.com/flvmnt/pgfence/issues/new/choose) with the SQL. Templates exist for false negatives, false positives, and unsupported ORM patterns. Every dangerous-migration pattern in the rules table below started as someone's incident, and we want yours.
+You get one row per statement, a rewrite for each risky one, and a coverage line. SQL that pgfence cannot read is listed there, never counted as safe.
+
+## Block risky migrations in CI
+
+```yaml
+- uses: actions/checkout@v4
+- uses: flvmnt/pgfence@v1
+  with:
+    path: migrations/*.sql
+    max-risk: medium
+```
+
+In any other CI, run `npx @flvmnt/pgfence analyze --ci --max-risk medium migrations/*.sql`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Nothing above `--max-risk` |
+| 1 | A finding above `--max-risk`, or a policy error such as a missing `lock_timeout` |
+| 2 | Nothing was checked: wrong options, a missing file, or no SQL found |
+
+SQL that pgfence cannot read is reported but does not fail the run. Add `--unknown block` to make it fail.
+
+An old project has old findings. `--write-baseline` records them, and `--changed-since origin/main` checks only new files. Both are described under [Usage](#usage).
+
+## Why this matters
+
+```sql
+ALTER TABLE users ADD COLUMN last_seen_at timestamptz NOT NULL DEFAULT clock_timestamp();
+```
+
+This looks harmless and is instant in development. In production Postgres rewrites the whole table under `ACCESS EXCLUSIVE`, so every read and write on `users` waits until it is done. With `DEFAULT now()` there is no rewrite at all. An ORM hides that difference, and pgfence shows it.
+
+It goes on top of your migration tool: it reads files, runs nothing, and needs no database credentials. With `--db-url` or `--stats-file` it also raises the risk for large tables.
+
+[`examples/try-this`](examples/try-this/README.md) has a migration with four such problems. [`RULES.md`](RULES.md) holds all rules in one file, for your team or your coding assistant. [checks-overview.md](checks-overview.md) lists the rule families.
+
+If pgfence missed something dangerous, or flagged something safe, [open an issue](https://github.com/flvmnt/pgfence/issues/new/choose) with the SQL.
+
+**Telemetry:** pgfence sends an anonymous usage count, never SQL, names or paths. `DO_NOT_TRACK=1` turns it off. [Details](#telemetry).
+
+**Mentioned by:** the Prisma docs, as a [check before `prisma migrate deploy`](https://www.prisma.io/docs/orm/prisma-client/deployment/deploy-database-changes-with-prisma-migrate#pre-deploy-migration-safety-checks) and in a [setup guide](https://www.prisma.io/docs/guides/integrations/pgfence), and the [Postgres Language Server](https://github.com/supabase-community/postgres-language-server) docs.
 
 ## Postgres Version Support
 
@@ -136,14 +108,15 @@ Version-sensitive behavior:
 
 ### SQL parser
 
-pgfence parses SQL with [libpg-query](https://github.com/pganalyze/libpg-query-node) 18, which embeds the PostgreSQL 18 grammar. Migrations written for older servers parse as before. Syntax that is newer than PostgreSQL 18 (for example the PG19 `REPACK` command) is reported as unanalyzable rather than skipped silently, and `--min-pg-version` controls which lock and rewrite behaviors are assumed, not which syntax is accepted.
+pgfence parses SQL with [libpg-query](https://github.com/constructive-io/libpg-query-node) 18, which embeds the PostgreSQL 18 grammar. Migrations written for older servers parse as before. Syntax that is newer than PostgreSQL 18 (for example the PG19 `REPACK` command) is reported as unanalyzable rather than skipped silently, and `--min-pg-version` controls which lock and rewrite behaviors are assumed, not which syntax is accepted.
 
 ## Known Limitations
 
 pgfence performs static analysis. The following are not supported:
 
-- **Dynamic SQL**: template literals, string concatenation, runtime-computed table or column names
-- **PL/pgSQL and stored procedures**: DDL inside `DO $$ ... $$` blocks is not analyzed
+- **Dynamic SQL**: anything computed at run time. In raw SQL calls of TypeORM, Knex and Sequelize, template literals and concatenation are read when every part is a literal or a `const` of the same file
+- **PL/pgSQL and stored procedures**: DDL inside `DO $$ ... $$` blocks, and whatever `CALL` or `EXECUTE` runs, is reported as not analyzed
+- **Prisma version**: `CREATE INDEX CONCURRENTLY` next to other statements fails before Prisma 7.4. pgfence reports it when it finds the Prisma version in `package.json` or you pass `--prisma-version`
 - **DDL inside functions**: `CREATE FUNCTION` bodies are not parsed for migration safety
 - **Non-migration SQL**: arbitrary application queries, not just DDL
 
@@ -178,9 +151,10 @@ Other tools in this space worth knowing about:
 | [Eugene](https://github.com/kaaveland/eugene) | Rust | Raw SQL teams that want trace-style verification | DDL linting and trace-based verification |
 | [strong_migrations](https://github.com/ankane/strong_migrations) | Ruby | Rails / ActiveRecord teams | Runtime migration safety checks |
 | [pgroll](https://github.com/xataio/pgroll) | Go | Teams that need a migration executor | Migration **execution** with rollback support |
+| [Atlas](https://atlasgo.io) | Go | Teams that manage the whole schema with one tool | Schema management with migration linting |
 | **pgfence** | **TypeScript** | **Node.js and TypeScript teams using SQL or ORMs** | **Multi-ORM migration safety, risk scoring, and safe rewrite guidance** |
 
-pgfence analyzes ORM migration files (TypeORM, Prisma, Knex, Kysely, Drizzle, Sequelize) directly, which is the wedge over SQL-only linters. It also provides DB-size-aware risk scoring and safe rewrite guidance for common migration patterns.
+pgfence analyzes ORM migration files (TypeORM, Prisma, Knex, Kysely, Drizzle, Sequelize) directly, without a build step that turns them into SQL first. It also provides DB-size-aware risk scoring and safe rewrite guidance for common migration patterns.
 
 pgroll is not a competitor: it is a runtime executor (runs migrations with automatic rollback). pgfence analyzes before you run; pgroll handles how you run. They are complementary.
 
@@ -210,24 +184,14 @@ pnpm add -g @flvmnt/pgfence
 
 ## Usage
 
-### Install pre-commit or pre-push hook
+### Install a pre-commit hook
 
-Prevent footguns locally before committing or pushing by installing a git hook.
-
-To install a **pre-commit** hook:
 ```bash
 pgfence init
 ```
 *(Automatically detects `.husky/` or `.git/hooks/` and creates a pre-commit hook.)*
 
-If you prefer to run checks only when pushing to remote, simply rename the generated file:
-```bash
-# Standard Git
-mv .git/hooks/pre-commit .git/hooks/pre-push
-
-# Husky
-mv .husky/pre-commit .husky/pre-push
-```
+The hook checks only the migrations staged in the commit. It looks for `prisma/migrations`, `supabase/migrations`, `drizzle`, `db/migrations`, `src/migrations` and `migrations`; for any other folder, edit `pgfence_staged()` at the top of the hook.
 
 ### Add Prisma migration safety to GitHub Actions
 
@@ -240,10 +204,10 @@ pgfence init --prisma-github-action
 This writes `.github/workflows/pgfence-prisma.yml`. The workflow runs on pull requests that touch `prisma/migrations/**/migration.sql`, finds every Prisma `migration.sql` file, and checks them with:
 
 ```bash
-npx --yes @flvmnt/pgfence@0.8.0 analyze --format prisma --ci --max-risk medium
+npx --yes @flvmnt/pgfence@<version> analyze --format prisma --ci --max-risk medium
 ```
 
-The generated workflow pins the version of pgfence that wrote it, so the number above is whatever `pgfence init` you ran, not a fixed value.
+`<version>` is the pgfence version that generated the file.
 
 The command refuses to overwrite an existing `pgfence-prisma.yml`, so you can review or rename your current workflow first.
 
@@ -514,20 +478,24 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | 18 | `RENAME TABLE` | ACCESS EXCLUSIVE | HIGH | Rename + create view for backwards compat |
 | 19 | `VACUUM FULL` | ACCESS EXCLUSIVE | HIGH | Use pg_repack |
 | 20 | `ALTER TYPE ... ADD VALUE` (PG < 12) | EXCLUSIVE (type object only) | MEDIUM | Cannot run inside a transaction block on PG < 12: run it in its own non-transactional migration |
-| | `ALTER TYPE ... ADD VALUE` (PG12+) | EXCLUSIVE (instant) | LOW | Safe; cannot run inside transaction |
+| | `ALTER TYPE ... ADD VALUE` (PG12+) | EXCLUSIVE (instant) | LOW | Safe; the new value cannot be used until the transaction commits |
 | | `ALTER TYPE ... RENAME VALUE` | EXCLUSIVE on the type object (metadata-only) | MEDIUM | Ship code that accepts both labels, rename, then drop the old label from code |
 | 21 | `ATTACH PARTITION` (PG < 12) | ACCESS EXCLUSIVE | HIGH | Create matching CHECK constraint first |
 | | `ATTACH PARTITION` (PG12+) | SHARE UPDATE EXCLUSIVE on parent, ACCESS EXCLUSIVE on partition | HIGH | CHECK constraint helps skip validation scan |
 | 22 | `DETACH PARTITION` (non-concurrent) | ACCESS EXCLUSIVE | HIGH | `DETACH PARTITION CONCURRENTLY` (PG14+) |
 | 23 | `REFRESH MATERIALIZED VIEW` | ACCESS EXCLUSIVE | HIGH | `REFRESH MATERIALIZED VIEW CONCURRENTLY` |
 | | `REFRESH MATERIALIZED VIEW CONCURRENTLY` | EXCLUSIVE | LOW | Blocks writes and DDL; requires unique index |
-| 24a | `REINDEX TABLE` (non-concurrent) | SHARE | HIGH | `REINDEX TABLE CONCURRENTLY` (PG12+) |
+| 24a | `REINDEX TABLE` (non-concurrent) | SHARE, plus ACCESS EXCLUSIVE on each index (reads wait too) | HIGH | `REINDEX TABLE CONCURRENTLY` (PG12+) |
 | 24b | `REINDEX INDEX` (non-concurrent) | ACCESS EXCLUSIVE | HIGH | `REINDEX INDEX CONCURRENTLY` (PG12+) |
 | 24c | `REINDEX SCHEMA/DATABASE` (non-concurrent) | ACCESS EXCLUSIVE | CRITICAL | `REINDEX CONCURRENTLY` (PG12+) |
 | 25 | `CREATE TRIGGER` | SHARE ROW EXCLUSIVE | MEDIUM | Use `lock_timeout` to bound lock wait |
 | 26 | `DROP TRIGGER` | ACCESS EXCLUSIVE | MEDIUM | Use `lock_timeout` to bound lock wait |
 | 27 | `ENABLE/DISABLE TRIGGER` (including `ENABLE REPLICA TRIGGER` and `ENABLE ALWAYS TRIGGER`) | SHARE ROW EXCLUSIVE | LOW | Blocks writes and concurrent DDL on the table |
 | 28 | `SET LOGGED/UNLOGGED` | ACCESS EXCLUSIVE | HIGH | Full table rewrite; no non-blocking alternative |
+| | `CREATE TABLE ... REFERENCES existing` (`create-table-foreign-key`) | SHARE ROW EXCLUSIVE on the referenced table | LOW | Locks on tables that already exist: nothing to scan, but keep the transaction short and set `lock_timeout` |
+| | `CREATE TABLE ... PARTITION OF` (`create-table-partition-of`) | ACCESS EXCLUSIVE on the parent (and the default partition) | MEDIUM | Create the table on its own, then `ATTACH PARTITION` |
+| | `ALTER DOMAIN ... SET NOT NULL` / `VALIDATE CONSTRAINT` (`alter-domain-validate`) | SHARE on every table that uses the domain | HIGH | Blocks writes for the whole scan |
+| | `OWNER TO`, `SET STORAGE`, `SET COMPRESSION`, `REPLICA IDENTITY`, `CREATE/DROP RULE`, `ENABLE/DISABLE RULE`, `CREATE OR REPLACE VIEW` (`brief-access-exclusive`) | ACCESS EXCLUSIVE (brief) | LOW | Catalog-only changes under ACCESS EXCLUSIVE: set `lock_timeout` |
 
 ### Data Type Best Practices
 
@@ -546,6 +514,7 @@ pgfence checks a broad set of DDL patterns against Postgres's lock mode semantic
 | # | Pattern | Lock Mode | Risk | Safe Alternative |
 |---|---------|-----------|------|------------------|
 | 36 | `DROP DATABASE` | ACCESS EXCLUSIVE | CRITICAL | Irreversible, requires separate process |
+| | `DROP OWNED BY` (`drop-owned`) | ACCESS EXCLUSIVE | CRITICAL | `REASSIGN OWNED BY` first |
 | 37 | `ALTER DOMAIN ADD CONSTRAINT` | SHARE | HIGH | Validates against all tables using domain |
 | 38 | `CREATE DOMAIN` with constraint | ACCESS SHARE | LOW | Use table-level CHECK constraints instead |
 
@@ -556,10 +525,10 @@ These ship in v0.6. Some overlap with other linters: `CLUSTER` is also flagged b
 | # | Pattern | Lock Mode | Risk | Safe Alternative |
 |---|---------|-----------|------|------------------|
 | 43 | `CLUSTER table USING idx` | ACCESS EXCLUSIVE | HIGH | Use `pg_repack` for online reclustering |
-| 44 | `REPLICA IDENTITY FULL` | ACCESS EXCLUSIVE (brief) | HIGH | Use primary key (default) or unique non-null index; FULL amplifies WAL 10x-100x |
+| 44 | `REPLICA IDENTITY FULL` | ACCESS EXCLUSIVE (brief) | HIGH | Use primary key (default) or a unique, non-partial index on NOT NULL columns; FULL writes the whole old row to WAL |
 | 45 | `ENABLE ROW LEVEL SECURITY` | ACCESS EXCLUSIVE | HIGH | Create policies BEFORE enabling RLS or affected non-owner roles lose access |
 | 46 | `DISABLE ROW LEVEL SECURITY` | ACCESS EXCLUSIVE | HIGH | Audit which rows were gated by policies before disabling |
-| 47 | `ALTER TABLE ... INHERIT/NO INHERIT` | ACCESS EXCLUSIVE (both tables) | HIGH | Catalog-bound change; schedule in maintenance window with lock_timeout |
+| 47 | `ALTER TABLE ... INHERIT/NO INHERIT` | ACCESS EXCLUSIVE on the child only | HIGH | Changes what queries on the parent return; set `lock_timeout` |
 | 48 | `CREATE POLICY` | ACCESS EXCLUSIVE (brief) | MEDIUM | Inert until RLS is enabled; verify ordering with `ALTER TABLE ENABLE ROW LEVEL SECURITY` |
 | 49 | `CREATE TYPE ... AS ENUM` | n/a | LOW | Postgres has no `ALTER TYPE ... DROP VALUE`; prefer lookup table or CHECK constraint for evolving sets |
 
@@ -575,7 +544,7 @@ These ship in v0.6. Some overlap with other linters: `CLUSTER` is also flagged b
 | 65 | `DROP VIEW` / `MATERIALIZED VIEW` / `SEQUENCE` / `TYPE` / `DOMAIN` / `EXTENSION` / `FUNCTION` (`drop-object`) | ACCESS EXCLUSIVE on the object | MEDIUM | Remove all uses first, drop in a later release; objects created earlier in the same file are not reported |
 | 66 | `ALTER ... SET SCHEMA` (`set-schema`) | ACCESS EXCLUSIVE | HIGH | Expand and contract: keep the old path working until callers have moved |
 | 67 | `ALTER INDEX` / `VIEW` / `SEQUENCE` / `TYPE` / `FUNCTION` / `TRIGGER` / `POLICY ... RENAME`, `RENAME CONSTRAINT` (`rename-object`) | ACCESS EXCLUSIVE (SHARE UPDATE EXCLUSIVE for `ALTER INDEX` on PG12+, ACCESS EXCLUSIVE on the index before PG12) | MEDIUM | Compatibility hazard: introduce the new name, migrate callers, retire the old name |
-| 68 | `REPLICA IDENTITY NOTHING` (`replica-identity-nothing`) | ACCESS EXCLUSIVE (brief) | MEDIUM | Use the primary key (`DEFAULT`) or `USING INDEX` on a unique NOT NULL index |
+| 68 | `REPLICA IDENTITY NOTHING` (`replica-identity-nothing`) | ACCESS EXCLUSIVE (brief) | MEDIUM | Use the primary key (`DEFAULT`) or `USING INDEX` on a unique, non-partial index on NOT NULL columns |
 | 69 | `CREATE TABLE` without a primary key or unique NOT NULL key (`create-table-no-primary-key`) | none | LOW | Declare a key; not reported for temp, unlogged, partition and `LIKE` tables or when the same file adds a key later |
 
 ### Session, server, storage and statement-shape checks
@@ -612,7 +581,9 @@ Added in 0.9. Several of these are not table-lock hazards (server settings, dura
 
 Beyond DDL analysis, pgfence enforces operational best practices:
 
-- **Missing `SET lock_timeout`**: prevents lock queue death spirals
+- **Missing `SET lock_timeout`**: prevents lock queue death spirals. A migration that only inserts rows does not need it; one that only updates or deletes rows gets a warning about row locks instead of the error. A file with only `CONCURRENTLY` index commands should not have a short one: these commands wait for older transactions, and a timeout partway through leaves an invalid index
+- **`lock_timeout` not in force** when a dangerous statement runs: set too late, ended with its transaction (`SET LOCAL`), or reset
+- **A timeout value PostgreSQL rejects**, such as `'2 seconds'` (`invalid-timeout-value`)
 - **Missing `SET statement_timeout`**: aborts statements that run past the threshold instead of holding locks indefinitely
 - **Missing `SET application_name`**: enables `pg_stat_activity` visibility
 - **Missing `SET idle_in_transaction_session_timeout`**: prevents orphaned locks
@@ -639,8 +610,9 @@ ALTER TABLE users ADD COLUMN last_seen_at TIMESTAMPTZ NOT NULL DEFAULT clock_tim
 
 **Safe (expand/contract):**
 ```sql
--- Migration 1: Add nullable column (instant, no lock)
+-- Migration 1: add the column without a value (brief lock, no rewrite), then the default for new rows
 ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
+ALTER TABLE users ALTER COLUMN last_seen_at SET DEFAULT clock_timestamp();
 
 -- Migration 2: Create index (non-blocking)
 CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON users(last_seen_at);
@@ -672,7 +644,7 @@ Use a concrete migration path or a glob here. The composite action expands `path
     max-risk: medium
 ```
 
-`v1` is a moving major tag, so it picks up fixes to the action itself. Pin `@v0.8.0` if you want it frozen. Do not pin any tag older than `v0.8.0`: every earlier tag runs the CLI through an npx symlink, and CLI versions 0.5.0 through 0.7.0 skipped analysis entirely when launched that way, so the gate reported success without checking anything.
+`v1` is a moving major tag, so it picks up fixes to the action itself. Pin a release such as `@v0.10.0` if you want it frozen. Do not pin any tag older than `v0.8.0`: every earlier tag runs the CLI through an npx symlink, and CLI versions 0.5.0 through 0.7.0 skipped analysis entirely when launched that way, so the gate reported success without checking anything.
 
 ### GitHub PR Comments
 

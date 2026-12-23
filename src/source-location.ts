@@ -21,6 +21,7 @@
 import type { ParsedStatement } from './parser.js';
 import type { ExtractionResult, SourceLocation } from './types.js';
 import { findStatementExtent } from './sql-scan.js';
+import { joinSqlPieces, sqlPieceOffsets } from './sql-pieces.js';
 
 export interface SourceRange {
   startOffset: number;
@@ -75,20 +76,13 @@ type LocatableExtraction = Pick<ExtractionResult, 'sql' | 'sourceRanges' | 'sour
 
 /**
  * Offsets at which each extracted query starts inside the joined SQL, or null when the
- * joined SQL is not the plain ";\n" join of `statements` (then the caller falls back to
+ * joined SQL is not the join of `statements` (then the caller falls back to
  * index-based mapping).
  */
 function pieceStartOffsets(extraction: LocatableExtraction): number[] | null {
   const pieces = extraction.statements;
   if (!pieces || pieces.length === 0) return null;
-  if (pieces.join(';\n') !== extraction.sql) return null;
-  const starts: number[] = [];
-  let offset = 0;
-  for (const piece of pieces) {
-    starts.push(offset);
-    offset += piece.length + 2;
-  }
-  return starts;
+  return joinSqlPieces(pieces) === extraction.sql ? sqlPieceOffsets(pieces) : null;
 }
 
 function pieceIndexAt(starts: number[], offset: number): number {

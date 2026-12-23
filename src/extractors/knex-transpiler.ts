@@ -243,6 +243,7 @@ function transpileAlterTable(args: TSNode[], filePath: string): TranspileResult 
   if (warnings.some((warning) => warning.unanalyzable)) {
     return { sql, warnings };
   }
+  warnings.push(...columns.flatMap((col) => col.partialWarnings ?? []));
   for (const col of columns) {
     if (col.modifiers.includes('__PGFENCE_ALTER__')) {
       // .alter() modifies an existing column. serial/bigserial are pseudo-types
@@ -273,6 +274,9 @@ function transpileAlterTable(args: TSNode[], filePath: string): TranspileResult 
       }
     } else {
       sql.push(`ALTER TABLE "${tableName}" ADD COLUMN "${col.name}" ${col.type}${col.modifiers}`);
+    }
+    for (const indexName of col.indexNames ?? []) {
+      sql.push(`CREATE INDEX "${indexName ?? defaultIndexName(tableName, [col.name], 'index')}" ON "${tableName}" ("${col.name}")`);
     }
   }
 
@@ -418,6 +422,10 @@ interface ColumnDef {
   notNull?: boolean;
   /** Structured, already-quoted DEFAULT expression; used by the .alter() path. */
   defaultSql?: string;
+  /** One entry per .index() on the column: the given name, or null for the default one. */
+  indexNames?: Array<string | null>;
+  /** Modifiers that were not read. The column itself is still analyzed. */
+  partialWarnings?: ExtractionWarning[];
 }
 
 function getCallbackParamName(callback: TSNode): string | null {
@@ -596,6 +604,8 @@ function parseColumnChain(
   let sawInTable = false;
   let fkUnresolved = false;
   const fkActions: string[] = [];
+  const indexNames: Array<string | null> = [];
+  const partialWarnings: ExtractionWarning[] = [];
   for (let i = 1; i < chain.length; i++) {
     const call = chain[i];
     switch (call.method) {
@@ -669,9 +679,25 @@ function parseColumnChain(
       case 'comment':
         // Skip comments in SQL generation
         break;
-      case 'index':
-        // Index is typically a separate operation
+      case 'index': {
+        const indexName = call.args[0] ? getStringArg(call.args[0]) : null;
+        indexNames.push(indexName);
         break;
+      }
+      case 'first':
+      case 'after':
+        // Column order is MySQL only
+        break;
+      default:
+        // A modifier may add a CHECK, a generated expression or a collation, all of which change the
+        // lock or the rewrite. Keep the column, and say that part of it was not read.
+        partialWarnings.push({
+          filePath,
+          line: node.loc?.start?.line ?? 0,
+          column: node.loc?.start?.column ?? 0,
+          message: `Knex column modifier ${call.method}() on "${colName}" is not analyzed by pgfence, manual review required`,
+          unanalyzable: true,
+        });
     }
   }
 
@@ -698,6 +724,8 @@ function parseColumnChain(
     column: node.loc?.start?.column ?? 0,
     notNull,
     defaultSql,
+    indexNames,
+    partialWarnings,
   };
 }
 
@@ -1005,6 +1033,21 @@ function pushTableOperationWarning(
   });
 }
 
+/** SQL of `knex.fn.now()`, `knex.fn.uuid()` and `knex.raw('...')`, or null for any other expression. */
+function knownDefaultExpression(node: TSNode): string | null {
+  const callee = node.type === 'CallExpression' ? (node.callee as TSNode) : undefined;
+  if (callee?.type !== 'MemberExpression') return null;
+  const method = (callee.property as TSNode).name;
+  const owner = callee.object as TSNode;
+  const args = node.arguments as TSNode[];
+  if (method === 'raw' && args.length === 1) return getStringArg(args[0]);
+  if (owner.type !== 'MemberExpression' || (owner.property as TSNode).name !== 'fn') return null;
+  // The SQL knex itself writes: lib/knex-builder/FunctionHelper.js
+  if (method === 'now') return 'CURRENT_TIMESTAMP';
+  if (method === 'uuid') return 'gen_random_uuid()';
+  return null;
+}
+
 function extractDefaultValue(node: TSNode): string {
   if (node.type === 'Literal') {
     if (typeof node.value === 'string') return `'${node.value.replace(/'/g, "''")}'`;
@@ -1012,7 +1055,9 @@ function extractDefaultValue(node: TSNode): string {
     if (typeof node.value === 'boolean') return String(node.value);
     if (node.value === null) return 'NULL';
   }
-  // For complex expressions (e.g. knex.fn.now()), use a volatile marker
+  const known = knownDefaultExpression(node);
+  if (known !== null) return known;
+  // For any other expression, use a volatile marker
   // so the analyzer treats it as a non-constant default
   return 'pgfence_volatile_expr()';
 }

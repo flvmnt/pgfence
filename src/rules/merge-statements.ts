@@ -23,6 +23,7 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { sqlRelation } from '../sql-names.js';
 import { isAlwaysTrueWhereClause } from './destructive.js';
 
 export interface MergeWhenClauseNode {
@@ -76,9 +77,9 @@ export function checkMerge(stmt: ParsedStatement): CheckResult[] {
       description: 'Join on real key columns, add an AND condition to the WHEN MATCHED clause, or use batched deletion',
       steps: [
         `-- Match on the key columns instead of a constant ON condition:`,
-        `-- MERGE INTO ${tableName} t USING <source> s ON t.id = s.id WHEN MATCHED THEN DELETE;`,
+        `-- MERGE INTO ${sqlRelation(node.relation)} t USING <source> s ON t.id = s.id WHEN MATCHED THEN DELETE;`,
         `-- Or delete in batches out-of-band:`,
-        `-- DELETE FROM ${tableName} WHERE ctid IN (SELECT ctid FROM ${tableName} LIMIT 1000);`,
+        `-- DELETE FROM ${sqlRelation(node.relation)} WHERE ctid IN (SELECT ctid FROM ${sqlRelation(node.relation)} LIMIT 1000);`,
       ],
     },
   }];

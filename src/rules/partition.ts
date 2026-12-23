@@ -11,6 +11,7 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult, PgfenceConfig } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { sqlIdentifier, sqlRelation } from '../sql-names.js';
 
 export function checkPartition(
   stmt: ParsedStatement,
@@ -19,13 +20,14 @@ export function checkPartition(
   if (stmt.nodeType !== 'AlterTableStmt') return [];
 
   const node = stmt.node as {
-    relation: { relname: string };
+    relation: { schemaname?: string; relname: string };
+    objtype?: string;
     cmds: Array<{
       AlterTableCmd: {
         subtype: string;
         def?: {
           PartitionCmd?: {
-            name: { relname: string };
+            name: { schemaname?: string; relname: string };
             concurrent?: boolean;
           };
         };
@@ -41,7 +43,25 @@ export function checkPartition(
     const partCmd = cmd.AlterTableCmd?.def?.PartitionCmd;
     const partName = partCmd?.name?.relname ?? '<unknown>';
 
-    if (sub === 'AT_AttachPartition') {
+    const parentSql = sqlRelation(node.relation);
+    const partSql = sqlRelation(partCmd?.name);
+    const checkSql = sqlIdentifier(`${partName}_partition_check`);
+
+    // ALTER INDEX ... ATTACH PARTITION links an index that already exists. ATExecAttachPartitionIdx
+    // (tablecmds.c) scans no rows: SHARE UPDATE EXCLUSIVE on the parent index, a brief ACCESS
+    // EXCLUSIVE on the child index. It is the last step of the partitioned-index recipe.
+    if (sub === 'AT_AttachPartition' && node.objtype === 'OBJECT_INDEX') {
+      results.push({
+        statement: stmt.sql,
+        statementPreview: makePreview(stmt.sql),
+        tableName: null,
+        lockMode: LockMode.SHARE_UPDATE_EXCLUSIVE,
+        blocks: getBlockedOperations(LockMode.SHARE_UPDATE_EXCLUSIVE),
+        risk: RiskLevel.LOW,
+        message: `ALTER INDEX "${parentTable}" ATTACH PARTITION "${partName}": catalog-only, no rows are scanned. The child index is locked briefly with ACCESS EXCLUSIVE`,
+        ruleId: 'attach-partition',
+      });
+    } else if (sub === 'AT_AttachPartition') {
       const parentLock = config.minPostgresVersion >= 12
         ? LockMode.SHARE_UPDATE_EXCLUSIVE
         : LockMode.ACCESS_EXCLUSIVE;
@@ -55,18 +75,18 @@ export function checkPartition(
         lockMode: parentLock,
         blocks: getBlockedOperations(parentLock),
         risk: RiskLevel.HIGH,
-        message: `ATTACH PARTITION "${partName}" to "${parentTable}": acquires ${lockNote} while validating the partition constraint`,
+        message: `ATTACH PARTITION "${partName}" to "${parentTable}": acquires ${lockNote} while validating the partition constraint. A default partition, if there is one, is locked with ACCESS EXCLUSIVE and scanned too`,
         ruleId: 'attach-partition',
         safeRewrite: {
           description: 'Add a CHECK constraint matching the partition bounds before attaching to skip the validation scan',
           steps: [
             `-- 1. Add a matching CHECK constraint on the partition (skips scan during ATTACH):`,
-            `ALTER TABLE ${partName} ADD CONSTRAINT ${partName}_partition_check CHECK (...) NOT VALID;`,
-            `ALTER TABLE ${partName} VALIDATE CONSTRAINT ${partName}_partition_check;`,
+            `ALTER TABLE ${partSql} ADD CONSTRAINT ${checkSql} CHECK (...) NOT VALID;`,
+            `ALTER TABLE ${partSql} VALIDATE CONSTRAINT ${checkSql};`,
             `-- 2. Attach the partition (will skip scan since CHECK matches):`,
-            `ALTER TABLE ${parentTable} ATTACH PARTITION ${partName} FOR VALUES ...;`,
+            `ALTER TABLE ${parentSql} ATTACH PARTITION ${partSql} FOR VALUES ...;`,
             `-- 3. Drop the helper constraint (now redundant):`,
-            `ALTER TABLE ${partName} DROP CONSTRAINT ${partName}_partition_check;`,
+            `ALTER TABLE ${partSql} DROP CONSTRAINT ${checkSql};`,
           ],
         },
       });
@@ -79,7 +99,7 @@ export function checkPartition(
           lockMode: LockMode.SHARE_UPDATE_EXCLUSIVE,
           blocks: getBlockedOperations(LockMode.SHARE_UPDATE_EXCLUSIVE),
           risk: RiskLevel.LOW,
-          message: `DETACH PARTITION CONCURRENTLY "${partName}" from "${parentTable}": acquires SHARE UPDATE EXCLUSIVE lock (non-blocking)`,
+          message: `DETACH PARTITION CONCURRENTLY "${partName}" from "${parentTable}": acquires SHARE UPDATE EXCLUSIVE lock on the parent, which keeps serving reads and writes. The detached partition itself is locked with ACCESS EXCLUSIVE at the end`,
           ruleId: 'detach-partition-concurrent',
         });
       } else {
@@ -96,8 +116,8 @@ export function checkPartition(
             ? {
               description: 'Use DETACH PARTITION CONCURRENTLY (PG14+) to avoid ACCESS EXCLUSIVE lock',
               steps: [
-                `ALTER TABLE ${parentTable} DETACH PARTITION ${partName} CONCURRENTLY;`,
-                `-- Note: DETACH CONCURRENTLY requires PG14+ and must run outside a transaction block`,
+                `ALTER TABLE ${parentSql} DETACH PARTITION ${partSql} CONCURRENTLY;`,
+                `-- Note: DETACH CONCURRENTLY requires PG14+, must run outside a transaction block, and is rejected while the table has a default partition`,
               ],
             }
             : {

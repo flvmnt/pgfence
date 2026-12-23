@@ -1,11 +1,13 @@
 {
-  "version": "1.0",
+  "version": "1.2",
   "coverage": {
     "totalStatements": 2,
     "analyzedStatements": 2,
     "dynamicStatements": 0,
     "dynamicStatementLines": [],
-    "coveragePercent": 100
+    "coveragePercent": 100,
+    "analyzedNothing": false,
+    "filesWithNoStatements": []
   },
   "results": [
     {
@@ -40,7 +42,15 @@
               "ALTER TABLE users DROP CONSTRAINT chk_last_seen_at_nn;"
             ]
           },
-          "tableKey": "users"
+          "tableKey": "users",
+          "location": {
+            "startLine": 1,
+            "startColumn": 1,
+            "endLine": 1,
+            "endColumn": 89
+          },
+          "fingerprint": "729e51df29ae6065651a623be1b820f746ebf853eacad52cc4aacfca8c224b33",
+          "docsUrl": "https://pgfence.com/docs/checks/lock-safety/#add-column-non-constant-default"
         },
         {
           "statement": "CREATE INDEX idx_users_last_seen_at ON users (last_seen_at)",
@@ -58,11 +68,21 @@
           "safeRewrite": {
             "description": "Use CREATE INDEX CONCURRENTLY to allow reads and writes during index build.",
             "steps": [
-              "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_users_last_seen_at ON users (last_seen_at);",
-              "-- Note: CONCURRENTLY must run outside a transaction block (disable ORM transaction wrappers)"
+              "CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON users (last_seen_at);",
+              "-- Note: CONCURRENTLY must run outside a transaction block (disable ORM transaction wrappers)",
+              "-- If a previous CONCURRENTLY build failed it left an INVALID index named idx_users_last_seen_at: run DROP INDEX CONCURRENTLY IF EXISTS idx_users_last_seen_at; before retrying (do not use IF NOT EXISTS, it would silently skip the invalid index).",
+              "-- If the table is partitioned, CONCURRENTLY is not supported on the parent: use CREATE INDEX ON ONLY parent (cols), then CREATE INDEX CONCURRENTLY on each partition and ALTER INDEX parent_idx ATTACH PARTITION partition_idx."
             ]
           },
-          "tableKey": "users"
+          "tableKey": "users",
+          "location": {
+            "startLine": 2,
+            "startColumn": 1,
+            "endLine": 2,
+            "endColumn": 60
+          },
+          "fingerprint": "afaf335d0ae47445f73438e5dd54c05f43d3a39406b452b9a50168afc1f513a4",
+          "docsUrl": "https://pgfence.com/docs/checks/lock-safety/#create-index-not-concurrent"
         }
       ],
       "policyViolations": [
@@ -70,29 +90,38 @@
           "ruleId": "missing-lock-timeout",
           "message": "Missing SET lock_timeout: without this, an ACCESS EXCLUSIVE lock will queue behind running queries and every new query queues behind it, causing a lock queue death spiral",
           "suggestion": "Add SET lock_timeout = '2s'; at the start of the migration",
-          "severity": "error"
+          "severity": "error",
+          "fingerprint": "d708467751178144a2426490ce7ac028444598b98ebaee09ab69eeaad0797374",
+          "docsUrl": "https://pgfence.com/docs/checks/policy/#missing-lock-timeout"
         },
         {
           "ruleId": "missing-statement-timeout",
           "message": "Missing SET statement_timeout: long-running operations can block other queries indefinitely",
           "suggestion": "Add SET statement_timeout = '5min'; at the start of the migration",
-          "severity": "warning"
+          "severity": "warning",
+          "fingerprint": "c3e660e6ed346e1396bfc2e17e8cf24f0bced650a8d8b3747e3a3cb2367a001c",
+          "docsUrl": "https://pgfence.com/docs/checks/policy/#missing-statement-timeout"
         },
         {
           "ruleId": "missing-application-name",
           "message": "Missing SET application_name: makes it harder to identify migration locks in pg_stat_activity",
           "suggestion": "Add SET application_name = 'migrate:<migration_name>';",
-          "severity": "warning"
+          "severity": "warning",
+          "fingerprint": "5cb85bbbef10d22f90e3c8c00fb5dda75e704e85532d4081d46f371584089bec",
+          "docsUrl": "https://pgfence.com/docs/checks/policy/#missing-application-name"
         },
         {
           "ruleId": "missing-idle-timeout",
           "message": "Missing SET idle_in_transaction_session_timeout: orphaned connections with open transactions can hold locks indefinitely",
           "suggestion": "Add SET idle_in_transaction_session_timeout = '30s';",
-          "severity": "warning"
+          "severity": "warning",
+          "fingerprint": "0ad1ee2e0a5f3f06b21d667ccf8852d7a091c5c74495fc711bc33d32aca6a3dc",
+          "docsUrl": "https://pgfence.com/docs/checks/policy/#missing-idle-timeout"
         }
       ],
       "maxRisk": "HIGH",
-      "statementCount": 2
+      "statementCount": 2,
+      "detectedFormat": "sql"
     }
   ]
 }

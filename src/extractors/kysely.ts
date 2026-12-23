@@ -12,6 +12,8 @@
  */
 
 import type { ExtractionResult, ExtractionWarning } from '../types.js';
+import { joinSqlPieces } from '../sql-pieces.js';
+import { collectAliases, findUninspectedUses, unwrapTypeCasts } from './static-source.js';
 import { readTextMigrationFile } from './file-guards.js';
 import { transpileKyselySchemaChain, type ChainStep } from './kysely-transpiler.js';
 
@@ -56,6 +58,7 @@ export async function extractKyselySQLFromSource(
     return { sql: '', warnings };
   }
 
+  unwrapTypeCasts(ast);
   const upFn = findUpFunction(ast);
   if (!upFn) {
     warnings.push({
@@ -81,12 +84,17 @@ export async function extractKyselySQLFromSource(
   const dbParam = params?.[0];
   const dbName = dbParam?.type === 'Identifier' ? (dbParam.name as string) : 'db';
 
+  const dbNames = new Set([dbName]);
+  collectAliases(upFn, dbNames);
+  const followedTransactions = collectTransactionNames(upFn, dbNames);
+  const inspectedSchemaRoots = new Set<TSNode>();
+
   walkNodeWithContext(upFn, {
     enter(node: TSNode) {
       if (conditionalTypes.has(node.type)) conditionalDepth++;
 
       if (node.type === 'VariableDeclarator') {
-        trackSchemaAlias(node, schemaNames);
+        trackSchemaAlias(node, schemaNames, dbNames);
       }
 
       if (node.type !== 'CallExpression') return;
@@ -121,7 +129,7 @@ export async function extractKyselySQLFromSource(
         return;
       }
 
-      const dataMethod = getQueryBuilderDataMethod(node, dbName);
+      const dataMethod = getQueryBuilderDataMethod(node, dbNames);
       if (dataMethod !== null) {
         // db.deleteFrom('users').execute(): DML pgfence cannot see.
         foundQuery = true;
@@ -139,6 +147,7 @@ export async function extractKyselySQLFromSource(
       const chain = collectSchemaChain(node, schemaNames);
       if (chain) {
         foundQuery = true;
+        inspectedSchemaRoots.add(chainRootNode(node));
         const result = transpileKyselySchemaChain(chain, filePath);
         if (result.sql.length > 0) {
           queries.push(...result.sql);
@@ -173,6 +182,30 @@ export async function extractKyselySQLFromSource(
     },
   });
 
+  for (const use of findUninspectedUses(
+    upFn,
+    new Set([...dbNames, ...schemaNames]),
+    (member, access, parent) => {
+      const owner = access.object as TSNode | undefined;
+      // A schema chain runs only when .execute() ends it, so a chain kept in a variable was not read.
+      if (owner && schemaNames.has(owner.name as string)) return inspectedSchemaRoots.has(owner) ? 'always' : 'never';
+      if (member === 'schema') return inspectedSchemaRoots.has(access) || parent?.type === 'VariableDeclarator' ? 'called' : 'never';
+      if (member === 'transaction') return followedTransactions.has(access) ? 'always' : 'never';
+      if (KYSELY_HARMLESS_MEMBERS.has(member)) return 'always';
+      return KYSELY_DATA_METHODS.has(member) ? 'called' : 'never';
+    },
+    isSqlExecuteCall,
+  )) {
+    foundQuery = true;
+    warnings.push({
+      filePath,
+      line: use.line,
+      column: use.column,
+      message: `${use.description}: any SQL it runs was not analyzed, manual review required`,
+      unanalyzable: true,
+    });
+  }
+
   // Trust Contract: an up() that yielded no recognized query call is not an empty
   // migration, it is SQL pgfence could not see. Surfacing it as unanalyzable keeps it
   // out of a [SAFE] report and inside the --unknown warn/block policy. Sequelize has
@@ -192,7 +225,7 @@ export async function extractKyselySQLFromSource(
     });
   }
 
-  return { sql: queries.join(';\n'), warnings, sourceRanges, sourceText: source, statements: queries };
+  return { sql: joinSqlPieces(queries), warnings, sourceRanges, sourceText: source, statements: queries };
 }
 
 function findUpFunction(ast: TSNode): TSNode | null {
@@ -283,12 +316,50 @@ const KYSELY_DATA_METHODS = new Set([
   'executeQuery',
 ]);
 
-function getQueryBuilderDataMethod(node: TSNode, dbName: string): string | null {
+// Read above, read-only, or a step on the way to one of those.
+const KYSELY_HARMLESS_MEMBERS = new Set([
+  'selectFrom', 'selectNoFrom', 'introspection', 'dynamic', 'fn', 'isTransaction',
+]);
+
+/** The node a call chain starts from: `db.schema` or a variable that holds it. */
+function chainRootNode(node: TSNode): TSNode {
+  let current = node;
+  while (current.type === 'CallExpression') current = (current.callee as TSNode).object as TSNode;
+  return current;
+}
+
+/**
+ * Adds the parameter of every `db.transaction().execute(async (trx) => ...)` callback. Returns the
+ * `db.transaction` nodes that were followed; in any other form the statements are not visible.
+ */
+function collectTransactionNames(root: TSNode, names: Set<string>): Set<TSNode> {
+  const followed = new Set<TSNode>();
+  walkNode(root, (node) => {
+    if (node.type !== 'CallExpression') return;
+    const callee = node.callee as TSNode;
+    if (callee?.type !== 'MemberExpression' || (callee.property as TSNode)?.name !== 'execute') return;
+    const callback = (node.arguments as TSNode[])[0] as TSNode | undefined;
+    if (callback?.type !== 'ArrowFunctionExpression' && callback?.type !== 'FunctionExpression') return;
+    const param = (callback.params as TSNode[])[0] as TSNode | undefined;
+    if (param && param.type !== 'Identifier') return;
+    if (param) names.add(param.name as string);
+    let current = callee.object as TSNode;
+    while (current?.type === 'CallExpression') {
+      const inner = current.callee as TSNode;
+      if (inner?.type !== 'MemberExpression') return;
+      if ((inner.property as TSNode).name === 'transaction') followed.add(inner);
+      current = inner.object as TSNode;
+    }
+  });
+  return followed;
+}
+
+function getQueryBuilderDataMethod(node: TSNode, dbNames: ReadonlySet<string>): string | null {
   const callee = node.callee as TSNode;
   if (callee?.type !== 'MemberExpression') return null;
   const obj = callee.object as TSNode;
   const prop = callee.property as TSNode;
-  if (obj?.type !== 'Identifier' || (obj.name as string) !== dbName) return null;
+  if (obj?.type !== 'Identifier' || !dbNames.has(obj.name as string)) return null;
   if (prop?.type !== 'Identifier' || !KYSELY_DATA_METHODS.has(prop.name as string)) return null;
   return prop.name as string;
 }
@@ -340,12 +411,18 @@ function collectSchemaChain(node: TSNode, schemaNames: Set<string>): ChainStep[]
 }
 
 /** Tracks `const schema = db.schema` aliasing so `schema.createTable(...)` chains are still recognized. */
-function trackSchemaAlias(node: TSNode, schemaNames: Set<string>): void {
+function trackSchemaAlias(node: TSNode, schemaNames: Set<string>, dbNames: ReadonlySet<string>): void {
   const id = node.id as TSNode | undefined;
   const init = node.init as TSNode | undefined;
   if (!id || !init) return;
   if (id.type === 'Identifier' && isSchemaMember(init)) {
     schemaNames.add(id.name as string);
+  }
+  if (id.type === 'ObjectPattern' && init.type === 'Identifier' && dbNames.has(init.name as string)) {
+    for (const prop of id.properties as TSNode[]) {
+      const value = prop.value as TSNode | undefined;
+      if ((prop.key as TSNode | undefined)?.name === 'schema' && value?.type === 'Identifier') schemaNames.add(value.name as string);
+    }
   }
 }
 

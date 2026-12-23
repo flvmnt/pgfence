@@ -7,7 +7,7 @@
  * - CREATE TABLE without a primary key or usable unique key: no replica identity for logical replication, CDC and online repack tools (LOW).
  * - CREATE POLICY / ALTER POLICY / DROP POLICY / ALTER TABLE ENABLE | DISABLE | FORCE | NO FORCE ROW LEVEL SECURITY: toggling RLS without a
  *   policy locks users out of their own data; disabling silently exposes data.
- * - ALTER TABLE ... INHERIT | NO INHERIT: ACCESS EXCLUSIVE catalog changes on inherited tables.
+ * - ALTER TABLE ... INHERIT | NO INHERIT: ACCESS EXCLUSIVE on the child; it changes what queries on the parent return.
  * - CREATE TYPE AS ENUM: future ALTER TYPE DROP VALUE is impossible in Postgres, warn early.
  *
  * Every assignment here is justified against the PostgreSQL source (tablecmds.c, cluster.c,
@@ -18,6 +18,7 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { sqlRelation } from '../sql-names.js';
 
 type TableRef = { relname?: string; schemaname?: string };
 
@@ -121,6 +122,7 @@ export function checkProdFootguns(stmt: ParsedStatement): CheckResult[] {
         cmds?: Array<{ AlterTableCmd: { subtype: string; name?: string; def?: unknown } }>;
       };
       const tableName = tableNameOf(node.relation);
+      const tableSql = sqlRelation(node.relation);
       const cmds = node.cmds ?? [];
       for (const c of cmds) {
         const sub = c.AlterTableCmd?.subtype;
@@ -145,12 +147,12 @@ export function checkProdFootguns(stmt: ParsedStatement): CheckResult[] {
               message: `ALTER TABLE "${tableName}" REPLICA IDENTITY NOTHING: if this table is in a publication that publishes updates or deletes, every UPDATE and DELETE on it fails, and CDC consumers (Debezium, pglogical) receive no row key. Brief ACCESS EXCLUSIVE.`,
               ruleId: 'replica-identity-nothing',
               safeRewrite: {
-                description: 'Give the table a real replica identity: its primary key (the default) or a unique non-null index.',
+                description: 'Give the table a real replica identity: its primary key (the default) or a unique index on NOT NULL columns (not partial, not deferrable).',
                 steps: [
                   `-- Prefer the primary key (the default if one exists)`,
-                  `ALTER TABLE ${tableName} REPLICA IDENTITY DEFAULT;`,
-                  `-- Or a specific unique non-null index`,
-                  `ALTER TABLE ${tableName} REPLICA IDENTITY USING INDEX <unique_non_null_index>;`,
+                  `ALTER TABLE ${tableSql} REPLICA IDENTITY DEFAULT;`,
+                  `-- Or a unique index on NOT NULL columns. It cannot be partial or deferrable`,
+                  `ALTER TABLE ${tableSql} REPLICA IDENTITY USING INDEX <unique_not_null_index>;`,
                 ],
               },
             });
@@ -163,15 +165,15 @@ export function checkProdFootguns(stmt: ParsedStatement): CheckResult[] {
               lockMode: LockMode.ACCESS_EXCLUSIVE,
               blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
               risk: RiskLevel.HIGH,
-              message: `ALTER TABLE "${tableName}" REPLICA IDENTITY FULL: every UPDATE and DELETE now writes the entire old row image to WAL. This 10x to 100x amplifies WAL volume on this table and saturates logical replication consumers (Debezium, pglogical). Almost always a misconfiguration.`,
+              message: `ALTER TABLE "${tableName}" REPLICA IDENTITY FULL: every UPDATE and DELETE now writes the entire old row image to WAL. The wider the rows, the more WAL this adds, and it can overload logical replication consumers (Debezium, pglogical). Almost always a misconfiguration.`,
               ruleId: 'replica-identity-full',
               safeRewrite: {
-                description: 'REPLICA IDENTITY FULL is rarely the right answer. Use the table primary key (default) or a unique non-null index. Only use FULL on tables without any unique key, and only if you understand the WAL cost.',
+                description: 'REPLICA IDENTITY FULL is rarely the right answer. Use the table primary key (default) or a unique index on NOT NULL columns (not partial, not deferrable). Only use FULL on tables without any unique key, and only if you understand the WAL cost.',
                 steps: [
                   `-- Prefer the primary key (the default if one exists)`,
-                  `ALTER TABLE ${tableName} REPLICA IDENTITY DEFAULT;`,
-                  `-- Or a specific unique non-null index`,
-                  `ALTER TABLE ${tableName} REPLICA IDENTITY USING INDEX <unique_non_null_index>;`,
+                  `ALTER TABLE ${tableSql} REPLICA IDENTITY DEFAULT;`,
+                  `-- Or a unique index on NOT NULL columns. It cannot be partial or deferrable`,
+                  `ALTER TABLE ${tableSql} REPLICA IDENTITY USING INDEX <unique_not_null_index>;`,
                 ],
               },
             });
@@ -197,12 +199,12 @@ export function checkProdFootguns(stmt: ParsedStatement): CheckResult[] {
             blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
             risk: RiskLevel.HIGH,
             message: forcing
-              ? `ALTER TABLE "${tableName}" FORCE ROW LEVEL SECURITY: table owners are now subject to policies too. If no applicable policy exists for the owner path, owner-backed maintenance and application flows can stop seeing or changing rows.`
+              ? `ALTER TABLE "${tableSql}" FORCE ROW LEVEL SECURITY: table owners are now subject to policies too. If no applicable policy exists for the owner path, owner-backed maintenance and application flows can stop seeing or changing rows.`
               : noForcing
-                ? `ALTER TABLE "${tableName}" NO FORCE ROW LEVEL SECURITY: table owners bypass policies again. Verify owner-backed application connections are not relying on policy enforcement.`
+                ? `ALTER TABLE "${tableSql}" NO FORCE ROW LEVEL SECURITY: table owners bypass policies again. Verify owner-backed application connections are not relying on policy enforcement.`
                 : enabling
-                  ? `ALTER TABLE "${tableName}" ENABLE ROW LEVEL SECURITY: affected non-owner roles need matching policies. Without an applicable policy, reads return no rows and writes fail.`
-                  : `ALTER TABLE "${tableName}" DISABLE ROW LEVEL SECURITY: silently exposes every row that was previously gated by policies. Any role with table-level SELECT can see rows a policy was hiding.`,
+                  ? `ALTER TABLE "${tableSql}" ENABLE ROW LEVEL SECURITY: affected non-owner roles need matching policies. Without an applicable policy, reads return no rows and writes fail.`
+                  : `ALTER TABLE "${tableSql}" DISABLE ROW LEVEL SECURITY: silently exposes every row that was previously gated by policies. Any role with table-level SELECT can see rows a policy was hiding.`,
             ruleId: forcing ? 'force-rls' : noForcing ? 'no-force-rls' : enabling ? 'enable-rls' : 'disable-rls',
             safeRewrite: {
               description: forcing
@@ -215,29 +217,29 @@ export function checkProdFootguns(stmt: ParsedStatement): CheckResult[] {
               steps: forcing
                 ? [
                     `-- Audit policies and owner-backed access first`,
-                    `SELECT polname, polcmd, polqual FROM pg_policy WHERE polrelid = '${tableName}'::regclass;`,
-                    `ALTER TABLE ${tableName} FORCE ROW LEVEL SECURITY;`,
-                    `SET ROLE <owner_or_app_role>; SELECT count(*) FROM ${tableName};`,
+                    `SELECT polname, polcmd, polqual FROM pg_policy WHERE polrelid = '${tableSql}'::regclass;`,
+                    `ALTER TABLE ${tableSql} FORCE ROW LEVEL SECURITY;`,
+                    `SET ROLE <owner_or_app_role>; SELECT count(*) FROM ${tableSql};`,
                   ]
                 : noForcing
                   ? [
                       `-- Confirm owner bypass is intended`,
-                      `ALTER TABLE ${tableName} NO FORCE ROW LEVEL SECURITY;`,
+                      `ALTER TABLE ${tableSql} NO FORCE ROW LEVEL SECURITY;`,
                     ]
                   : enabling
                 ? [
                     `-- 1. Create the policies first`,
-                    `CREATE POLICY <name> ON ${tableName} FOR SELECT USING (<condition>);`,
+                    `CREATE POLICY <name> ON ${tableSql} FOR SELECT USING (<condition>);`,
                     `-- 2. Then enable RLS`,
-                    `ALTER TABLE ${tableName} ENABLE ROW LEVEL SECURITY;`,
+                    `ALTER TABLE ${tableSql} ENABLE ROW LEVEL SECURITY;`,
                     `-- 3. Test as the target role`,
-                    `SET ROLE <app_role>; SELECT count(*) FROM ${tableName};`,
+                    `SET ROLE <app_role>; SELECT count(*) FROM ${tableSql};`,
                     ]
                   : [
                       `-- Audit before disabling`,
-                      `SELECT polname, polcmd, polqual FROM pg_policy WHERE polrelid = '${tableName}'::regclass;`,
+                      `SELECT polname, polcmd, polqual FROM pg_policy WHERE polrelid = '${tableSql}'::regclass;`,
                       `-- Only then`,
-                      `ALTER TABLE ${tableName} DISABLE ROW LEVEL SECURITY;`,
+                      `ALTER TABLE ${tableSql} DISABLE ROW LEVEL SECURITY;`,
                     ],
             },
           });
@@ -255,11 +257,11 @@ export function checkProdFootguns(stmt: ParsedStatement): CheckResult[] {
             blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
             risk: RiskLevel.HIGH,
             message: adding
-              ? `ALTER TABLE "${tableName}" INHERIT: catalog-bound inheritance change that takes ACCESS EXCLUSIVE on the child and parent while validating inherited table metadata.`
-              : `ALTER TABLE "${tableName}" NO INHERIT: brief but ACCESS EXCLUSIVE on both parent and child; verify no application code expects the inheritance relationship.`,
+              ? `ALTER TABLE "${tableSql}" INHERIT: takes ACCESS EXCLUSIVE on this table (the child) and SHARE UPDATE EXCLUSIVE on the parent. Queries on the parent start returning this table's rows.`
+              : `ALTER TABLE "${tableSql}" NO INHERIT: takes a brief ACCESS EXCLUSIVE on this table (the child) and only ACCESS SHARE on the parent. Queries on the parent stop returning this table's rows.`,
             ruleId: adding ? 'inherit' : 'no-inherit',
             safeRewrite: {
-              description: 'Inheritance changes always lock both tables. Schedule in a maintenance window with explicit lock_timeout.',
+              description: 'The lock is brief. Set lock_timeout so it cannot queue behind a long query.',
               steps: [
                 `SET lock_timeout = '2s';`,
                 `${stmt.sql.trim().replace(/;\s*$/, '')};`,

@@ -25,6 +25,7 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { sqlIdentifier } from '../sql-names.js';
 import { NO_BLOCKED_OPERATIONS } from './session-and-server.js';
 
 interface DefElemNode {
@@ -153,9 +154,9 @@ function autovacuumResult(
       description: 'Tune autovacuum thresholds for the table instead of disabling it; if a bulk load needs it off, re-enable it in the same release',
       steps: [
         `-- Make autovacuum more or less aggressive instead of turning it off:`,
-        `ALTER TABLE ${tableName} SET (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_threshold = 1000);`,
+        `ALTER TABLE ${tableName === null ? '<table>' : sqlIdentifier(tableName)} SET (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_threshold = 1000);`,
         `-- If it was disabled for a bulk load, turn it back on afterwards:`,
-        `ALTER TABLE ${tableName} RESET (autovacuum_enabled);`,
+        `ALTER TABLE ${tableName === null ? '<table>' : sqlIdentifier(tableName)} RESET (autovacuum_enabled);`,
       ],
     },
   };

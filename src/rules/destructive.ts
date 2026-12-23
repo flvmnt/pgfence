@@ -27,6 +27,10 @@ import type { ParsedStatement } from '../parser.js';
 import type { CheckResult } from '../types.js';
 import { LockMode, RiskLevel, getBlockedOperations } from '../types.js';
 import { makePreview } from '../parser.js';
+import { sqlIdentifier, sqlRelation } from '../sql-names.js';
+import type { RelationNode } from '../sql-names.js';
+import { hasTrueOption } from '../def-elem.js';
+import type { DefElemNode } from '../def-elem.js';
 import type { AnalysisContext } from '../analysis-context.js';
 import { relationContextKey } from '../analysis-context.js';
 
@@ -36,11 +40,12 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
   switch (stmt.nodeType) {
     case 'AlterTableStmt': {
       const alterNode = stmt.node as {
-        relation: { relname: string };
+        relation: RelationNode & { relname: string };
         cmds: Array<{ AlterTableCmd: { subtype: string; name?: string } }>;
         objtype?: string;
       };
       const tableName = alterNode.relation?.relname ?? null;
+      const tableSql = sqlRelation(alterNode.relation);
       for (const cmd of alterNode.cmds ?? []) {
         const subtype = cmd.AlterTableCmd?.subtype;
         if (subtype === 'AT_SetLogged' || subtype === 'AT_SetUnLogged') {
@@ -60,7 +65,7 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
                 `-- SET LOGGED/UNLOGGED rewrites the entire table under ACCESS EXCLUSIVE.`,
                 `-- There is no non-blocking alternative. Minimize impact:`,
                 `SET lock_timeout = '2s';`,
-                `ALTER TABLE ${tableName} ${action};`,
+                `ALTER TABLE ${tableSql} ${action};`,
                 `-- Retry in a loop if lock_timeout expires.`,
               ],
             },
@@ -90,7 +95,7 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
                 `-- There is no non-blocking form. For large relations use pg_repack (--tablespace for moves)`,
                 `-- or run in a maintenance window with a short lock_timeout and retry:`,
                 `SET lock_timeout = '2s';`,
-                `ALTER ${objectKeyword} ${tableName} ${action};`,
+                `ALTER ${objectKeyword} ${tableSql} ${action};`,
               ],
             },
           });
@@ -112,7 +117,7 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
                 `-- 1. Stop reading "${colName}" in application code`,
                 `-- 2. Deploy the code change and verify in production`,
                 `-- 3. Drop the column in a separate migration:`,
-                `ALTER TABLE ${tableName} DROP COLUMN IF EXISTS ${colName};`,
+                `ALTER TABLE ${tableSql} DROP COLUMN IF EXISTS ${sqlIdentifier(colName)};`,
               ],
             },
           });
@@ -130,8 +135,8 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
             blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
             risk: knownCheck ? RiskLevel.LOW : RiskLevel.MEDIUM,
             message: knownCheck
-              ? `DROP CONSTRAINT "${constraintName}" on "${tableName}": drops a CHECK constraint added earlier in this run, a catalog-only change with no table scan or rewrite, but ACCESS EXCLUSIVE queues behind every running transaction. If it is the helper CHECK of a SET NOT NULL recipe whose SET NOT NULL already ran, the column stays protected by NOT NULL`
-              : `DROP CONSTRAINT "${constraintName}" on "${tableName}": acquires ACCESS EXCLUSIVE lock`,
+              ? `DROP CONSTRAINT "${constraintName}" on "${tableSql}": drops a CHECK constraint added earlier in this run, a catalog-only change with no table scan or rewrite, but ACCESS EXCLUSIVE queues behind every running transaction. If it is the helper CHECK of a SET NOT NULL recipe whose SET NOT NULL already ran, the column stays protected by NOT NULL`
+              : `DROP CONSTRAINT "${constraintName}" on "${tableSql}": acquires ACCESS EXCLUSIVE lock. If it is a foreign key, the referenced table is locked the same way`,
             ruleId: 'drop-constraint',
           });
         }
@@ -164,7 +169,8 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
       }
       if (node.removeType !== 'OBJECT_TABLE') break;
 
-      for (const tableName of extractDropTableNames(node.objects)) {
+      for (const [index, tableName] of extractDropTableNames(node.objects).entries()) {
+        const parts = node.objects?.[index]?.List?.items?.map((item) => item.String?.sval).filter(Boolean) ?? [];
         results.push({
           statement: stmt.sql,
           statementPreview: makePreview(stmt.sql),
@@ -172,7 +178,7 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
           lockMode: LockMode.ACCESS_EXCLUSIVE,
           blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
           risk: RiskLevel.CRITICAL,
-          message: `DROP TABLE "${tableName}": irreversible data loss, acquires ACCESS EXCLUSIVE lock`,
+          message: `DROP TABLE "${tableName}": irreversible data loss, acquires ACCESS EXCLUSIVE lock on it and on every table linked to it by a foreign key (or, for a partition, on its parent and the default partition)`,
           ruleId: 'drop-table',
           safeRewrite: {
             description: 'Drop table in a separate release after confirming no references remain',
@@ -180,7 +186,7 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
               `-- 1. Remove all application references to "${tableName}"`,
               `-- 2. Deploy and verify in production`,
               `-- 3. Drop in a follow-up migration after confirmation period`,
-              `DROP TABLE IF EXISTS ${tableName};`,
+              `DROP TABLE IF EXISTS ${parts.length > 0 ? parts.map(sqlIdentifier).join('.') : '<table>'};`,
             ],
           },
         });
@@ -190,13 +196,14 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
 
     case 'TruncateStmt': {
       const node = stmt.node as {
-        relations: Array<{ RangeVar: { relname: string } }>;
+        relations: Array<{ RangeVar: RelationNode }>;
         behavior?: string;
       };
       const isCascade = node.behavior === 'DROP_CASCADE';
       const tableNames = node.relations?.map((rel) => rel.RangeVar?.relname ?? null) ?? [null];
 
-      for (const tableName of tableNames) {
+      for (const [index, tableName] of tableNames.entries()) {
+        const tableSql = sqlRelation(node.relations?.[index]?.RangeVar);
         if (isCascade) {
           results.push({
             statement: stmt.sql,
@@ -211,7 +218,7 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
               description: 'Remove CASCADE and explicitly truncate each table, or use batched DELETE',
               steps: [
                 `-- Delete in batches out-of-band, table by table:`,
-                `-- DELETE FROM ${tableName} WHERE ctid IN (SELECT ctid FROM ${tableName} LIMIT 1000);`,
+                `-- DELETE FROM ${tableSql} WHERE ctid IN (SELECT ctid FROM ${tableSql} LIMIT 1000);`,
               ],
             },
           });
@@ -229,7 +236,7 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
               description: 'Use batched DELETE instead of TRUNCATE for safer data removal',
               steps: [
                 `-- Delete in batches out-of-band:`,
-                `-- DELETE FROM ${tableName} WHERE ctid IN (SELECT ctid FROM ${tableName} LIMIT 1000);`,
+                `-- DELETE FROM ${tableSql} WHERE ctid IN (SELECT ctid FROM ${tableSql} LIMIT 1000);`,
               ],
             },
           });
@@ -240,7 +247,7 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
 
     case 'DeleteStmt': {
       const node = stmt.node as {
-        relation: { relname: string };
+        relation: RelationNode;
         whereClause?: unknown;
       };
       const hasTautologicalWhere = node.whereClause
@@ -251,6 +258,7 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
       if (node.whereClause && !hasTautologicalWhere) break;
 
       const tableName = node.relation?.relname ?? null;
+      const tableSql = sqlRelation(node.relation);
       results.push({
         statement: stmt.sql,
         statementPreview: makePreview(stmt.sql),
@@ -266,7 +274,7 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
           description: 'Add a WHERE clause or use batched deletion',
           steps: [
             `-- Delete in batches out-of-band:`,
-            `-- DELETE FROM ${tableName} WHERE ctid IN (SELECT ctid FROM ${tableName} LIMIT 1000);`,
+            `-- DELETE FROM ${tableSql} WHERE ctid IN (SELECT ctid FROM ${tableSql} LIMIT 1000);`,
           ],
         },
       });
@@ -290,15 +298,10 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
 
     case 'VacuumStmt': {
       const node = stmt.node as {
-        options?: Array<{ DefElem: { defname: string; arg?: { String?: { sval: string } } } }>;
+        options?: DefElemNode[];
         rels?: Array<{ VacuumRelation: { relation: { relname: string } } }>;
       };
-      const isFull = (node.options ?? []).some((opt) => {
-        const option = opt.DefElem;
-        if (option?.defname !== 'full') return false;
-        const value = option.arg?.String?.sval;
-        return value === undefined || value.toLowerCase() === 'true' || value === '1' || value.toLowerCase() === 'on';
-      });
+      const isFull = hasTrueOption(node.options, 'full');
       if (!isFull) break;
 
       const tableNames = node.rels?.map((rel) => rel.VacuumRelation?.relation?.relname ?? null) ?? [null];

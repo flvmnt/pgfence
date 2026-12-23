@@ -1121,7 +1121,8 @@ ALTER TABLE users ADD COLUMN seq_id bigint GENERATED ALWAYS AS IDENTITY;`;
 
     const fkCheck = checks.find((c) => c.ruleId === 'add-column-inline-foreign-key');
     expect(fkCheck).toBeDefined();
-    expect(fkCheck!.risk).toBe(RiskLevel.HIGH);
+    // Without a DEFAULT every existing row is NULL, so PostgreSQL validates nothing.
+    expect(fkCheck!.risk).toBe(RiskLevel.MEDIUM);
     expect(fkCheck!.lockMode).toBe(LockMode.ACCESS_EXCLUSIVE);
     expect(fkCheck!.message).toContain('REFERENCES "users"');
     expect(fkCheck!.message).toContain('SHARE ROW EXCLUSIVE');
@@ -1144,7 +1145,7 @@ ALTER TABLE users ADD COLUMN seq_id bigint GENERATED ALWAYS AS IDENTITY;`;
 
   it('should fail hard when a migration file cannot be read during extraction', async () => {
     const missingFile = `/tmp/pgfence-missing-${randomUUID()}.sql`;
-    await expect(analyze([missingFile], defaultConfig)).rejects.toThrow(/ENOENT|no such file/i);
+    await expect(analyze([missingFile], defaultConfig)).rejects.toThrow(/File not found/);
   });
 
   // --- P1: RENAME TABLE ---
@@ -1853,8 +1854,8 @@ describe('parseTimeoutString', () => {
     expect(parseTimeoutString('1h')).toBe(3600000);
   });
 
-  it('should parse "2 seconds" as 2000ms', () => {
-    expect(parseTimeoutString('2 seconds')).toBe(2000);
+  it('should reject "2 seconds", as PostgreSQL does', () => {
+    expect(parseTimeoutString('2 seconds')).toBeNull();
   });
 
   it('should parse "0" as 0ms', () => {
@@ -2261,12 +2262,12 @@ COMMIT;
     expect(compounding).toBeUndefined();
   });
 
-  it('should detect REINDEX TABLE blocks writes but not reads (SHARE lock)', async () => {
+  it('should detect that REINDEX TABLE blocks writes, and reads through its indexes', async () => {
     const results = await analyze([fixture('reindex.sql')], defaultConfig);
     const checks = results[0].checks.filter((c) => c.ruleId === 'reindex-non-concurrent');
     const tableReindex = checks.find((c) => c.message.includes('TABLE'));
     expect(tableReindex).toBeDefined();
-    expect(tableReindex!.blocks.reads).toBe(false);
+    expect(tableReindex!.blocks.reads).toBe(true);
     expect(tableReindex!.blocks.writes).toBe(true);
   });
 

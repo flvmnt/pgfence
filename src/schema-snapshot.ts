@@ -205,6 +205,25 @@ export async function fetchSchemaSnapshot(dbUrl: string): Promise<SchemaSnapshot
       GROUP BY tc.table_schema, tc.table_name, tc.constraint_name, tc.constraint_type
     `);
 
+    // CHECK constraints: key_column_usage above lists keys only
+    const checksResult = await pool.query(`
+      SELECT
+        n.nspname AS table_schema,
+        c.relname AS table_name,
+        con.conname AS constraint_name,
+        ARRAY(
+          SELECT a.attname::text
+          FROM pg_attribute a
+          WHERE a.attrelid = con.conrelid AND a.attnum = ANY (con.conkey)
+          ORDER BY a.attnum
+        ) AS columns
+      FROM pg_constraint con
+      JOIN pg_class c ON c.oid = con.conrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE con.contype = 'c'
+        AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+    `);
+
     // Fetch indexes
     const indexesResult = await pool.query(`
       SELECT
@@ -281,6 +300,14 @@ export async function fetchSchemaSnapshot(dbUrl: string): Promise<SchemaSnapshot
           columns: row.columns,
         });
       }
+    }
+
+    for (const row of checksResult.rows) {
+      tableMap.get(`${row.table_schema}.${row.table_name}`)?.constraints.push({
+        constraintName: row.constraint_name,
+        constraintType: 'CHECK',
+        columns: row.columns,
+      });
     }
 
     for (const row of indexesResult.rows) {

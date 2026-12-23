@@ -9,7 +9,7 @@ import { RiskLevel } from '../src/types.js';
 
 /**
  * Tier 2 (--fix --split) tests: prove the generated sibling files match
- * CLAUDE.md's documented recipe step order and count, that the original file
+ * the RULES.md recipe step order and count, that the original file
  * is never touched, and that the generated expand step actually clears the
  * original finding when re-analyzed on its own.
  */

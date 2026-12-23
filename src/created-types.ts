@@ -61,8 +61,8 @@ export function constrainedDomainKeys(parts: string[]): string[] {
 /** True for a PostgreSQL built-in type (or anything in pg_catalog/information_schema). */
 export function isBuiltinTypeParts(parts: string[]): boolean {
   if (parts.length === 0) return false;
-  if (parts.length > 1 && (parts[0] === 'pg_catalog' || parts[0] === 'information_schema')) return true;
-  return BUILTIN_TYPE_NAMES.has(parts[parts.length - 1].toLowerCase());
+  if (parts.length > 1) return parts[0] === 'pg_catalog' || parts[0] === 'information_schema';
+  return BUILTIN_TYPE_NAMES.has(parts[0]) || EXTENSION_BASE_TYPES.has(parts[0]);
 }
 
 function stringParts(names: unknown): string[] {
@@ -159,37 +159,25 @@ export function collectCreatedTypes(
 }
 
 const BUILTIN_TYPE_NAMES: ReadonlySet<string> = new Set([
-  'bool',
-  'boolean',
-  'bpchar',
-  'bytea',
-  'char',
-  'date',
-  'float4',
-  'float8',
-  'inet',
-  'int',
-  'int2',
-  'int4',
-  'int8',
-  'integer',
-  'json',
-  'jsonb',
-  'numeric',
-  'serial',
-  'serial2',
-  'serial4',
-  'serial8',
-  'bigserial',
-  'smallserial',
-  'smallint',
-  'bigint',
-  'text',
-  'time',
-  'timetz',
-  'timestamp',
-  'timestamptz',
-  'uuid',
-  'varbit',
-  'varchar',
+  'bool', 'boolean', 'bytea', 'date', 'uuid', 'xml', 'oid', 'name', 'refcursor',
+  'bpchar', 'char', 'text', 'varchar', 'bit', 'varbit',
+  'int', 'int2', 'int4', 'int8', 'integer', 'smallint', 'bigint',
+  'serial', 'serial2', 'serial4', 'serial8', 'bigserial', 'smallserial',
+  'numeric', 'decimal', 'float4', 'float8', 'money',
+  'time', 'timetz', 'timestamp', 'timestamptz', 'interval',
+  'json', 'jsonb', 'jsonpath',
+  'inet', 'cidr', 'macaddr', 'macaddr8',
+  'point', 'line', 'lseg', 'box', 'path', 'polygon', 'circle',
+  'tsvector', 'tsquery', 'pg_lsn', 'pg_snapshot', 'txid_snapshot',
+  'int4range', 'int8range', 'numrange', 'tsrange', 'tstzrange', 'daterange',
+  'int4multirange', 'int8multirange', 'nummultirange', 'tsmultirange', 'tstzmultirange', 'datemultirange',
+  'regclass', 'regcollation', 'regconfig', 'regdictionary', 'regnamespace', 'regoper', 'regoperator', 'regproc',
+  'regprocedure', 'regrole', 'regtype',
+]);
+
+/** Base types of widely used extensions. A base type is never a constrained domain. */
+const EXTENSION_BASE_TYPES: ReadonlySet<string> = new Set([
+  'citext', 'hstore', 'ltree', 'lquery', 'ltxtquery', 'cube',
+  'geometry', 'geography',
+  'vector', 'halfvec', 'sparsevec',
 ]);

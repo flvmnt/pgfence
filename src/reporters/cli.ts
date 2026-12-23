@@ -41,6 +41,17 @@ function blocksStr(check: CheckResult): string {
   return parts.join(', ') || 'none';
 }
 
+/** Full width when there is room or no terminal; narrower columns to fit a smaller window. */
+function columnWidths(terminalColumns: number | undefined): number[] {
+  const wide = [5, 46, 20, 16, 12, 46];
+  const borders = wide.length + 1;
+  const total = wide.reduce((sum, width) => sum + width, borders);
+  if (terminalColumns === undefined || terminalColumns >= total) return wide;
+  const [index, lock, blocks, risk] = [5, 13, 10, 10];
+  const text = Math.max(18, Math.floor((terminalColumns - borders - index - lock - blocks - risk) / 2));
+  return [index, text, lock, blocks, risk, text];
+}
+
 export function reportCLI(results: AnalysisResult[], config: PgfenceConfig): string {
   const lines: string[] = [];
 
@@ -68,6 +79,9 @@ export function reportCLI(results: AnalysisResult[], config: PgfenceConfig): str
       const primaryRule = worstCheck.ruleId;
 
       lines.push(chalk.dim(`  Lock:`) + ` ${worstLock} ` + chalk.dim(`| Blocks:`) + ` ${worstBlocks} ` + chalk.dim(`| Risk:`) + ` ${worstRisk} ` + chalk.dim(`| Rule:`) + ` ${primaryRule}`);
+      if (riskIndex(result.maxRisk) > riskIndex(worstRisk)) {
+        lines.push(chalk.dim(`  Rated ${result.maxRisk} because of a policy violation, listed below.`));
+      }
     }
 
     lines.push('');
@@ -84,7 +98,7 @@ export function reportCLI(results: AnalysisResult[], config: PgfenceConfig): str
     if (result.checks.length > 0) {
       const table = new Table({
         head: ['#', 'Statement', 'Lock Mode', 'Blocks', 'Risk', 'Message'].map((h) => chalk.dim(h)),
-        colWidths: [4, 46, 20, 16, 12, 46],
+        colWidths: columnWidths(process.stdout.columns),
         wordWrap: true,
         style: { head: [], border: [] },
       });

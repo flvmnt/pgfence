@@ -133,7 +133,7 @@ export function getCodeActions(
       if (!rangeOverlaps(startPos, endPos, requestRange.start, requestRange.end)) continue;
 
       // 1. Safe rewrite quick fix
-      if (check.safeRewrite && isExecutableSafeRewrite(check.safeRewrite)) {
+      if (check.safeRewrite && check.rewriteIsPartial !== true && isExecutableSafeRewrite(check.safeRewrite)) {
         const safeRewriteSteps = check.safeRewrite.steps.join('\n') + '\n';
         const editRange = Range.create(startPos, endPos);
 
