@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.10.0 (unreleased)
+## 0.10.0 (2026-12-23)
 
 An accuracy release: 6 new rules (131 in total). The lock modes changed here were read from `pg_locks` on running PostgreSQL 14 and 17 servers, statement by statement. Expect some new findings on files that passed under 0.9.0.
 
