@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 (unreleased)
 
-An accuracy release. The lock modes changed here were read from `pg_locks` on running PostgreSQL 14 and 17 servers, statement by statement. Expect some new findings on files that passed under 0.9.0.
+An accuracy release: 6 new rules (131 in total). The lock modes changed here were read from `pg_locks` on running PostgreSQL 14 and 17 servers, statement by statement. Expect some new findings on files that passed under 0.9.0.
 
 ### Was reported as safe or not at all
 
@@ -15,6 +15,7 @@ An accuracy release. The lock modes changed here were read from `pg_locks` on ru
 - A `lock_timeout` that is no longer in force (`SET LOCAL` after its transaction, `RESET`, `DISCARD ALL`) no longer counts.
 - `DO`, `CALL` and `EXECUTE` count as not analyzed. Data changes inside a CTE, `PREPARE` or `EXPLAIN ANALYZE` are seen.
 - TypeORM, Knex and Sequelize: raw SQL built from literals and constants of the same file is read.
+- Knex and Sequelize: builder calls that use such constants (`dropTable(TABLE)`, `table.string(COLUMN, 40)`) are read. They used to be reported as dynamic.
 - TypeORM, Knex, Kysely and Sequelize: when the database handle goes somewhere pgfence does not follow, such as a helper function, that is reported.
 
 ### Corrected
@@ -22,13 +23,16 @@ An accuracy release. The lock modes changed here were read from `pg_locks` on ru
 - `REINDEX TABLE` also blocks reads. `INHERIT` and `NO INHERIT` lock the child, not the parent, ACCESS EXCLUSIVE.
 - TypeORM: `transaction = false as const` is understood. `CREATE INDEX CONCURRENTLY` in such a file was reported as an error.
 - A `RESET lock_timeout` at the end of a file no longer cancels the `SET` at its start.
+- `missing-lock-timeout` is no longer an error on a migration that only changes data. INSERT needs no `lock_timeout`; UPDATE, DELETE, MERGE and upserts give a warning about row locks.
 - Knex: `knex.fn.now()` is a stable default, so adding such a column is no longer reported as a table rewrite.
 - Suggested rewrites keep the schema, the quoting and every clause (`ON DELETE`, `INCLUDE`, `DEFERRABLE`), also when a comment precedes the statement.
+- The replica identity advice says that the index cannot be partial or deferrable, and no longer gives an amplification figure without a source.
 - `lock-held-across-long-operation` compares schema-qualified names exactly.
 
 ### `--fix`
 
 - **0.9.0 could remove the rollback section** of a goose, dbmate or sql-migrate file. Check files you changed with `--fix`. It now edits the original file, so the Down section, comments and a byte order mark survive. The result is parsed again before it is written.
+- No longer adds `lock_timeout = '2s'` and `statement_timeout = '5min'` to a file that builds, drops or rebuilds an index with `CONCURRENTLY`. These commands wait for older transactions, and a timeout partway through leaves an invalid index. A file with only such commands no longer gets the missing-timeout findings.
 - Does not add `CONCURRENTLY` to a file its runner wraps in a transaction.
 
 ### Setup
@@ -37,6 +41,7 @@ An accuracy release. The lock modes changed here were read from `pg_locks` on ru
 - Wrong options exit with 2, so CI can tell a usage error from a finding (1).
 - A directory, or a pattern that matches nothing, gives an error that says what to pass.
 - The terminal table fits the window.
+- Dependencies are up to date within what Node.js 20 supports.
 
 ## 0.9.0 (2026-12-01)
 

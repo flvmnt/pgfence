@@ -151,7 +151,7 @@ not on by default elsewhere (Squawk ships its equivalents as opt-in rules). Chec
 current rule list before relying on this.
 
 - **`CLUSTER table USING idx`**: full table rewrite under ACCESS EXCLUSIVE. Use `pg_repack` instead.
-- **`ALTER TABLE t REPLICA IDENTITY FULL`**: every UPDATE/DELETE now writes the full old row image to WAL. 10x to 100x amplification. Saturates Debezium / pglogical. Use the primary key (default) or a unique non-null index instead.
+- **`ALTER TABLE t REPLICA IDENTITY FULL`**: every UPDATE/DELETE now writes the full old row image to WAL. The wider the rows, the more WAL. It can overload Debezium / pglogical. Use the primary key (default) or a unique index on NOT NULL columns (not partial, not deferrable).
 - **`ALTER TABLE t ENABLE ROW LEVEL SECURITY`** without prior policies: affected non-owner roles see no rows and writes fail. The application may appear to lose its data.
 - **`ALTER TABLE t DISABLE ROW LEVEL SECURITY`**: silently exposes every row that was previously gated by policies.
 - **`ALTER TABLE t FORCE ROW LEVEL SECURITY`** / `NO FORCE`: changes whether table owners are subject to policies.
@@ -162,7 +162,7 @@ current rule list before relying on this.
 - **`DROP ... CASCADE`** (types, domains, extensions, functions, views, indexes, ...): silently drops dependents, including table columns and their data for types and domains, and locks every affected table ACCESS EXCLUSIVE. `DROP INDEX ... CASCADE` drops dependent foreign keys and attached partition indexes rather than columns, and `DROP INDEX CONCURRENTLY ... CASCADE` is rejected by PostgreSQL ("DROP INDEX CONCURRENTLY does not support CASCADE"), so pgfence reports it as a statement that will fail. Never CASCADE in a migration.
 - **`DROP VIEW` / `MATERIALIZED VIEW` / `SEQUENCE` / `TYPE` / `DOMAIN` / `EXTENSION` / `FUNCTION`**: breaks running clients. Objects created earlier in the same file are not reported.
 - **`ALTER ... SET SCHEMA`** and **`ALTER INDEX` / `VIEW` / `SEQUENCE` / `TYPE` / `FUNCTION` / `TRIGGER` / `POLICY ... RENAME`, `RENAME CONSTRAINT`**: compatibility hazards. Every client that uses the old name or schema breaks when the statement commits. `ALTER INDEX ... RENAME` takes only SHARE UPDATE EXCLUSIVE on PG12+ (ACCESS EXCLUSIVE on the index before PG12, which applies when `--min-pg-version` is below 12); renames of functions and types lock the object, not any table.
-- **`ALTER TABLE t REPLICA IDENTITY NOTHING`**: UPDATE and DELETE fail on a table that a publication publishes updates or deletes for. Use the primary key or a unique non-null index.
+- **`ALTER TABLE t REPLICA IDENTITY NOTHING`**: UPDATE and DELETE fail on a table that a publication publishes updates or deletes for. Use the primary key or a unique index on NOT NULL columns (not partial, not deferrable).
 - **`CREATE TABLE` without a primary key** (LOW): no replica identity for logical replication, CDC and online repack tools. Not reported for temp, unlogged, partition and `LIKE` tables, or when the same file adds a key afterwards.
 - **`DROP OWNED BY role`** (`drop-owned`): drops every object the role owns, tables and data included. Use `REASSIGN OWNED BY` first.
 - **`DROP DATABASE`**: irreversible. Move this to a separate ops procedure, never put it in a migration file.

@@ -524,7 +524,7 @@ These ship in v0.6. Some overlap with other linters: `CLUSTER` is also flagged b
 | # | Pattern | Lock Mode | Risk | Safe Alternative |
 |---|---------|-----------|------|------------------|
 | 43 | `CLUSTER table USING idx` | ACCESS EXCLUSIVE | HIGH | Use `pg_repack` for online reclustering |
-| 44 | `REPLICA IDENTITY FULL` | ACCESS EXCLUSIVE (brief) | HIGH | Use primary key (default) or unique non-null index; FULL amplifies WAL 10x-100x |
+| 44 | `REPLICA IDENTITY FULL` | ACCESS EXCLUSIVE (brief) | HIGH | Use primary key (default) or a unique, non-partial index on NOT NULL columns; FULL writes the whole old row to WAL |
 | 45 | `ENABLE ROW LEVEL SECURITY` | ACCESS EXCLUSIVE | HIGH | Create policies BEFORE enabling RLS or affected non-owner roles lose access |
 | 46 | `DISABLE ROW LEVEL SECURITY` | ACCESS EXCLUSIVE | HIGH | Audit which rows were gated by policies before disabling |
 | 47 | `ALTER TABLE ... INHERIT/NO INHERIT` | ACCESS EXCLUSIVE on the child only | HIGH | Changes what queries on the parent return; set `lock_timeout` |
@@ -543,7 +543,7 @@ These ship in v0.6. Some overlap with other linters: `CLUSTER` is also flagged b
 | 65 | `DROP VIEW` / `MATERIALIZED VIEW` / `SEQUENCE` / `TYPE` / `DOMAIN` / `EXTENSION` / `FUNCTION` (`drop-object`) | ACCESS EXCLUSIVE on the object | MEDIUM | Remove all uses first, drop in a later release; objects created earlier in the same file are not reported |
 | 66 | `ALTER ... SET SCHEMA` (`set-schema`) | ACCESS EXCLUSIVE | HIGH | Expand and contract: keep the old path working until callers have moved |
 | 67 | `ALTER INDEX` / `VIEW` / `SEQUENCE` / `TYPE` / `FUNCTION` / `TRIGGER` / `POLICY ... RENAME`, `RENAME CONSTRAINT` (`rename-object`) | ACCESS EXCLUSIVE (SHARE UPDATE EXCLUSIVE for `ALTER INDEX` on PG12+, ACCESS EXCLUSIVE on the index before PG12) | MEDIUM | Compatibility hazard: introduce the new name, migrate callers, retire the old name |
-| 68 | `REPLICA IDENTITY NOTHING` (`replica-identity-nothing`) | ACCESS EXCLUSIVE (brief) | MEDIUM | Use the primary key (`DEFAULT`) or `USING INDEX` on a unique NOT NULL index |
+| 68 | `REPLICA IDENTITY NOTHING` (`replica-identity-nothing`) | ACCESS EXCLUSIVE (brief) | MEDIUM | Use the primary key (`DEFAULT`) or `USING INDEX` on a unique, non-partial index on NOT NULL columns |
 | 69 | `CREATE TABLE` without a primary key or unique NOT NULL key (`create-table-no-primary-key`) | none | LOW | Declare a key; not reported for temp, unlogged, partition and `LIKE` tables or when the same file adds a key later |
 
 ### Session, server, storage and statement-shape checks
@@ -580,7 +580,7 @@ Added in 0.9. Several of these are not table-lock hazards (server settings, dura
 
 Beyond DDL analysis, pgfence enforces operational best practices:
 
-- **Missing `SET lock_timeout`**: prevents lock queue death spirals
+- **Missing `SET lock_timeout`**: prevents lock queue death spirals. A migration that only inserts rows does not need it; one that only updates or deletes rows gets a warning about row locks instead of the error. A file with only `CONCURRENTLY` index commands should not have a short one: these commands wait for older transactions, and a timeout partway through leaves an invalid index
 - **`lock_timeout` not in force** when a dangerous statement runs: set too late, ended with its transaction (`SET LOCAL`), or reset
 - **A timeout value PostgreSQL rejects**, such as `'2 seconds'` (`invalid-timeout-value`)
 - **Missing `SET statement_timeout`**: aborts statements that run past the threshold instead of holding locks indefinitely
@@ -643,7 +643,7 @@ Use a concrete migration path or a glob here. The composite action expands `path
     max-risk: medium
 ```
 
-`v1` is a moving major tag, so it picks up fixes to the action itself. Pin a release such as `@v0.9.0` if you want it frozen. Do not pin any tag older than `v0.8.0`: every earlier tag runs the CLI through an npx symlink, and CLI versions 0.5.0 through 0.7.0 skipped analysis entirely when launched that way, so the gate reported success without checking anything.
+`v1` is a moving major tag, so it picks up fixes to the action itself. Pin a release such as `@v0.10.0` if you want it frozen. Do not pin any tag older than `v0.8.0`: every earlier tag runs the CLI through an npx symlink, and CLI versions 0.5.0 through 0.7.0 skipped analysis entirely when launched that way, so the gate reported success without checking anything.
 
 ### GitHub PR Comments
 
