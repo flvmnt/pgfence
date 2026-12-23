@@ -26,6 +26,7 @@ An accuracy release: 6 new rules (131 in total). The lock modes changed here wer
 - `missing-lock-timeout` is no longer an error on a migration that only changes data. INSERT needs no `lock_timeout`; UPDATE, DELETE, MERGE and upserts give a warning about row locks.
 - Knex: `knex.fn.now()` is a stable default, so adding such a column is no longer reported as a table rewrite.
 - Suggested rewrites keep the schema, the quoting and every clause (`ON DELETE`, `INCLUDE`, `DEFERRABLE`), also when a comment precedes the statement.
+- `ADD COLUMN ... REFERENCES ... NOT ENFORCED` (PG18): the message no longer says the check is deferred. PostgreSQL never makes it, and the referenced table is locked too.
 - The replica identity advice says that the index cannot be partial or deferrable, and no longer gives an amplification figure without a source.
 - `lock-held-across-long-operation` compares schema-qualified names exactly.
 

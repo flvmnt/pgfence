@@ -204,7 +204,7 @@ export function checkAddColumn(
         blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
         risk: skipsValidation ? RiskLevel.LOW : validates ? RiskLevel.HIGH : RiskLevel.MEDIUM,
         message: skipsValidation
-          ? `ADD COLUMN "${colDef.colname}" with REFERENCES ${refTable}(${referencedList}) ${foreignKeyNotEnforced ? 'NOT ENFORCED' : 'NOT VALID'}: acquires ACCESS EXCLUSIVE lock on "${tableName}" and defers referenced-table validation`
+          ? `ADD COLUMN "${colDef.colname}" with REFERENCES ${refTable}(${referencedList}) ${foreignKeyNotEnforced ? 'NOT ENFORCED' : 'NOT VALID'}: acquires a brief ACCESS EXCLUSIVE lock on "${tableName}" and SHARE ROW EXCLUSIVE on ${refTable}, so writes to the referenced table wait too. No row is scanned${foreignKeyNotEnforced ? ', and PostgreSQL never checks this foreign key, not for new rows either' : ''}`
           : `ADD COLUMN "${colDef.colname}" with REFERENCES ${refTable}(${referencedList}) without NOT VALID: acquires ACCESS EXCLUSIVE lock on "${tableName}" and also takes SHARE ROW EXCLUSIVE lock on ${refTable}${validates
               ? ', and checks every existing row while both are held'
               : '. The new column is NULL in every existing row, so nothing is scanned and both locks are brief, but writes to the referenced table wait too'}`,
