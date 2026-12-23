@@ -53,6 +53,14 @@ export function unwrapTypeCasts(root: SourceNode): void {
   visit(root);
 }
 
+/** Where an identifier stands for a value, not for a name (a parameter, a property, a callee). */
+const VALUE_POSITIONS: Readonly<Record<string, ReadonlySet<string>>> = {
+  CallExpression: new Set(['arguments']),
+  ArrayExpression: new Set(['elements']),
+  Property: new Set(['value']),
+};
+const RESOLVABLE = new Set(['Identifier', 'TemplateLiteral', 'BinaryExpression']);
+
 export interface StaticText {
   value: string;
   range: { startOffset: number; endOffset: number };
@@ -113,6 +121,38 @@ export class StaticStrings {
         ? { startOffset: start + 1, endOffset: Math.max(start + 1, end - 1) }
         : { startOffset: start, endOffset: end },
     };
+  }
+
+  /**
+   * A copy of a builder call in which every value that is a constant of the same file is a plain
+   * literal: `dropTable(TABLE)` reads like `dropTable('users')`. Values only known at run time stay
+   * as they are, so the caller still reports them. The original tree is not changed.
+   */
+  withConstants<T extends SourceNode>(node: T): T {
+    const copy: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'parent') continue;
+      const isValue = VALUE_POSITIONS[node.type]?.has(key) === true;
+      copy[key] = Array.isArray(value)
+        ? value.map((item: unknown) => (isNode(item) ? this.literalOr(item, isValue) : item))
+        : isNode(value) ? this.literalOr(value, isValue) : value;
+    }
+    return copy as T;
+  }
+
+  private literalOr(node: SourceNode, isValue: boolean): SourceNode {
+    if (isValue && RESOLVABLE.has(node.type)) {
+      const value = this.evaluate(node, new Set()) ?? this.numberOf(node, new Set());
+      if (value !== null) return { type: 'Literal', value, loc: node.loc, range: node.range };
+    }
+    return this.withConstants(node);
+  }
+
+  private numberOf(node: SourceNode, resolving: ReadonlySet<string>): number | null {
+    if (node.type === 'Literal') return typeof node.value === 'number' ? node.value : null;
+    if (node.type !== 'Identifier') return null;
+    const constant = this.constantOf(node, resolving);
+    return constant ? this.numberOf(constant.init, constant.resolving) : null;
   }
 
   private evaluate(node: SourceNode, resolving: ReadonlySet<string>): string | null {

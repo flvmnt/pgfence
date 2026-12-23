@@ -24,6 +24,7 @@ import { detectFormat, extractSQL, parseExtractedStatements } from '../analyzer.
 import { readTextMigrationFile } from '../extractors/file-guards.js';
 import { splitMigrationSections } from '../extractors/migration-sections.js';
 import { parseSQL } from '../parser.js';
+import { isConcurrentIndexCommand } from '../rules/policy.js';
 import { findStatementExtent, splitLeadingTrivia } from '../sql-scan.js';
 import { createTransactionState, processTransactionStmt } from '../transaction-state.js';
 import {
@@ -261,6 +262,11 @@ export async function applyFixesToFile(
     });
   }
 
+  // A SET at the top also covers every CONCURRENTLY command below it, and a short timeout can stop
+  // such a command halfway (see isConcurrentIndexCommand).
+  const buildsConcurrently = fileStmts.some(isConcurrentIndexCommand) ||
+    edits.some((edit) => /\bINDEX\s+CONCURRENTLY\b/i.test(edit.replacement));
+
   // --- Tier 1: policy findings (prepend a single SET statement) ---
   for (const violation of result.policyViolations) {
     if (!TIER1_POLICY_RULE_IDS.has(violation.ruleId)) continue;
@@ -278,6 +284,18 @@ export async function applyFixesToFile(
     const outcome = buildPolicyFix(violation);
     if (outcome.status === 'skipped') {
       tier1.push({ ruleId: violation.ruleId, kind: 'policy', status: 'skipped', reason: outcome.reason });
+      continue;
+    }
+
+    if (buildsConcurrently && ['missing-lock-timeout', 'missing-statement-timeout'].includes(violation.ruleId)) {
+      tier1.push({
+        ruleId: violation.ruleId,
+        kind: 'policy',
+        status: 'skipped',
+        reason: 'this file runs an index command with CONCURRENTLY, which waits for older transactions; a short timeout ' +
+          'can stop it halfway and leave an INVALID index. Keep that command in its own migration without a short ' +
+          'timeout, and set the timeouts in the files with the other statements.',
+      });
       continue;
     }
 

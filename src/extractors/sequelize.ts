@@ -127,7 +127,7 @@ export async function extractSequelizeSQLFromSource(
                 } else if (isQueryInterfaceBuilder(node, builderNames)) {
                     // Gap 13: Transpile queryInterface builder calls to SQL
                     foundQuery = true;
-                    const result = transpileSequelizeCall(node, filePath);
+                    const result = transpileSequelizeCall(staticStrings.withConstants(node), filePath);
                     if (result.sql.length > 0) {
                         queries.push(...result.sql);
                         for (let i = 0; i < result.sql.length; i++) {

@@ -178,7 +178,7 @@ export function checkDestructive(stmt: ParsedStatement, context?: AnalysisContex
           lockMode: LockMode.ACCESS_EXCLUSIVE,
           blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
           risk: RiskLevel.CRITICAL,
-          message: `DROP TABLE "${tableName}": irreversible data loss, acquires ACCESS EXCLUSIVE lock on it and on every table linked to it by a foreign key (or, for a partition, on its parent)`,
+          message: `DROP TABLE "${tableName}": irreversible data loss, acquires ACCESS EXCLUSIVE lock on it and on every table linked to it by a foreign key (or, for a partition, on its parent and the default partition)`,
           ruleId: 'drop-table',
           safeRewrite: {
             description: 'Drop table in a separate release after confirming no references remain',

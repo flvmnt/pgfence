@@ -29,6 +29,7 @@ import { findActiveDirective } from '../ignores.js';
 import type { IgnoreDirective } from '../ignores.js';
 import { hasTrueOption } from '../def-elem.js';
 import type { DefElemNode } from '../def-elem.js';
+import { hasTrueOption, type DefElemNode } from '../def-elem.js';
 import { nestedDataStatements } from '../nested-statements.js';
 import { getVisibilityTableKeys } from '../table-ref.js';
 import { classifyDefaultExpression } from './default-volatility.js';
@@ -78,6 +79,46 @@ function parsePostgresTimeoutMs(args: unknown[] | null): { ms: number | null; ra
   }
 
   return null;
+}
+
+/**
+ * CREATE INDEX, DROP INDEX and REINDEX with CONCURRENTLY. They wait for older transactions on
+ * purpose (WaitForLockers and WaitForOlderSnapshots in indexcmds.c, index_drop in index.c), and
+ * lock_timeout and statement_timeout count those waits: a short value stops the command halfway
+ * and leaves an INVALID index. While they wait they block neither reads nor writes.
+ */
+export function isConcurrentIndexCommand(stmt: ParsedStatement): boolean {
+  if (stmt.nodeType === 'ReindexStmt') {
+    return hasTrueOption((stmt.node as { params?: DefElemNode[] }).params, 'concurrently');
+  }
+  return (stmt.nodeType === 'IndexStmt' || stmt.nodeType === 'DropStmt') &&
+    (stmt.node as { concurrent?: boolean }).concurrent === true;
+}
+
+function runsOnlyConcurrentIndexCommands(stmts: ParsedStatement[]): boolean {
+  const commands = stmts.filter((stmt) => stmt.nodeType !== 'VariableSetStmt' && stmt.nodeType !== 'TransactionStmt');
+  return commands.length > 0 && commands.every(isConcurrentIndexCommand);
+}
+
+/**
+ * Files that only change data never queue for ACCESS EXCLUSIVE, which is what the lock_timeout
+ * error is about. INSERT takes ROW EXCLUSIVE and only conflicts with schema changes; UPDATE,
+ * DELETE, MERGE and INSERT ... ON CONFLICT DO UPDATE can also wait for row locks.
+ * Anything else, a function call in a SELECT included, may run DDL: null.
+ */
+function dataOnlyKind(stmts: ParsedStatement[]): 'insert' | 'row-locks' | null {
+  let kind: 'insert' | 'row-locks' | null = null;
+  for (const stmt of stmts) {
+    if (stmt.nodeType === 'VariableSetStmt' || stmt.nodeType === 'TransactionStmt') continue;
+    const changesRows = (item: ParsedStatement): boolean =>
+      ['UpdateStmt', 'DeleteStmt', 'MergeStmt'].includes(item.nodeType) ||
+      (item.node as { onConflictClause?: { action?: string } }).onConflictClause?.action === 'ONCONFLICT_UPDATE';
+    if (changesRows(stmt)) kind = 'row-locks';
+    else if (stmt.nodeType !== 'InsertStmt') return null;
+    else if (nestedDataStatements(stmt).some(changesRows)) kind = 'row-locks';
+    else kind ??= 'insert';
+  }
+  return kind;
 }
 
 export function checkPolicies(
@@ -442,18 +483,22 @@ export function checkPolicies(
   // Check required policies
   const expiredTooEarly = firstUnprotectedIndex >= 0 && !setTooLate && lockTimeout.lastSetIndex >= 0;
   const neverSet = hasDangerousStatement ? lockTimeout.lastSetIndex < 0 : !lockTimeout.lastWasSet;
-  if (config.requireLockTimeout && (neverSet || expiredTooEarly) && !fileIgnored('missing-lock-timeout')) {
+  const dataOnly = dataOnlyKind(stmts);
+  const concurrentOnly = runsOnlyConcurrentIndexCommands(stmts);
+  if (config.requireLockTimeout && (neverSet || expiredTooEarly) && dataOnly !== 'insert' && !concurrentOnly && !fileIgnored('missing-lock-timeout')) {
     violations.push({
       ruleId: 'missing-lock-timeout',
-      message: expiredTooEarly
+      message: dataOnly === 'row-locks'
+        ? 'Missing SET lock_timeout: UPDATE, DELETE and MERGE wait without a limit for rows that another transaction has locked, and keep their own row locks while they wait'
+        : expiredTooEarly
         ? `lock_timeout is no longer in force when "${firstUnprotectedSql}" runs: SET LOCAL ends with its transaction, and RESET or ROLLBACK removes the setting`
         : 'Missing SET lock_timeout: without this, an ACCESS EXCLUSIVE lock will queue behind running queries and every new query queues behind it, causing a lock queue death spiral',
       suggestion: "Add SET lock_timeout = '2s'; at the start of the migration",
-      severity: 'error',
+      severity: dataOnly === 'row-locks' ? 'warning' : 'error',
     });
   }
 
-  if (config.requireStatementTimeout && !statementTimeout.lastWasSet && !fileIgnored('missing-statement-timeout')) {
+  if (config.requireStatementTimeout && !statementTimeout.lastWasSet && !concurrentOnly && !fileIgnored('missing-statement-timeout')) {
     violations.push({
       ruleId: 'missing-statement-timeout',
       message: 'Missing SET statement_timeout: long-running operations can block other queries indefinitely',

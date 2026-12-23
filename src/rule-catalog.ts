@@ -62,7 +62,7 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'add-column-inline-unique': L('ADD COLUMN with inline UNIQUE', 'An inline UNIQUE constraint builds a unique index while holding an ACCESS EXCLUSIVE lock. Create the index concurrently and attach it with USING INDEX.'),
   'add-column-inline-check': L('ADD COLUMN with an inline CHECK', 'An inline CHECK on a new column is validated against every existing row while the ALTER holds an ACCESS EXCLUSIVE lock. Add the column, then add the CHECK as NOT VALID and validate it separately.'),
   'add-column-inline-foreign-key': L('ADD COLUMN with an inline foreign key', 'An inline REFERENCES validates against the referenced table while locks are held. Add the column, then add the foreign key as NOT VALID and validate it separately.'),
-  'add-column-inline-foreign-key-not-valid': L('ADD COLUMN with an inline foreign key marked NOT VALID', 'The foreign key skips validation, but the ALTER still takes an ACCESS EXCLUSIVE lock on the table.'),
+  'add-column-inline-foreign-key-not-valid': L('ADD COLUMN with an inline foreign key that is not checked (NOT ENFORCED)', 'The foreign key skips validation, but the ALTER still takes an ACCESS EXCLUSIVE lock on the table.'),
   'add-column-constrained-domain': L('ADD COLUMN using a domain with constraints', 'Adding a column of a constrained domain validates the domain constraint against existing rows and can rewrite the table under an ACCESS EXCLUSIVE lock.'),
   'add-column-unresolved-custom-type': L('ADD COLUMN with an unresolved custom type', 'pgfence cannot tell whether the custom type carries constraints, so it cannot prove the ADD COLUMN is cheap. Provide a schema snapshot to resolve it.'),
   'add-column-json': D('Prefer jsonb over json', 'The json type has no equality operator and is generally slower than jsonb.'),
@@ -198,7 +198,7 @@ export const RULE_CATALOG: Readonly<Record<string, RuleMetadata>> = {
   'rename-object': L('RENAME of an index, view, sequence, type, function, constraint, trigger or policy', 'Renaming breaks code that uses the old name. Index renames take SHARE UPDATE EXCLUSIVE on PG12 and later (ACCESS EXCLUSIVE on the index before that); constraint, trigger and policy renames take ACCESS EXCLUSIVE on the table.'),
 
   // Added in 0.9: replication and table shape
-  'replica-identity-nothing': L('REPLICA IDENTITY NOTHING', 'With no replica identity, UPDATE and DELETE fail on a table that is part of a publication. Use the primary key (DEFAULT) or a unique NOT NULL index.'),
+  'replica-identity-nothing': L('REPLICA IDENTITY NOTHING', 'With no replica identity, UPDATE and DELETE fail on a table that is part of a publication. Use the primary key (DEFAULT) or a unique index on NOT NULL columns, not partial.'),
   'create-table-no-primary-key': L('CREATE TABLE without a primary key', 'A table without a primary key or unique NOT NULL key cannot replicate UPDATE and DELETE logically and is hard to deduplicate. Declare a key.'),
   'create-unlogged-table': L('CREATE UNLOGGED TABLE', 'Unlogged tables are truncated after a crash and are not replicated to standbys. Use a logged table unless the data is disposable.'),
   'autovacuum-disabled': L('autovacuum_enabled = false', 'Disabling autovacuum lets dead rows and transaction ID age build up until a forced anti-wraparound vacuum. Tune the scale factors instead.'),

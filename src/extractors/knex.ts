@@ -106,7 +106,7 @@ export async function extractKnexSQLFromSource(
         return;
       }
     }
-    const result = transpileKnexSchemaCall(call, filePath);
+    const result = transpileKnexSchemaCall(staticStrings.withConstants(call), filePath);
     queries.push(...result.sql);
     for (let i = 0; i < result.sql.length; i++) sourceRanges.push(nodeRange(call));
     if (result.sql.length === 0 && result.warnings.length === 0) {

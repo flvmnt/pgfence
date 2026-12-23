@@ -147,12 +147,12 @@ export function checkProdFootguns(stmt: ParsedStatement): CheckResult[] {
               message: `ALTER TABLE "${tableName}" REPLICA IDENTITY NOTHING: if this table is in a publication that publishes updates or deletes, every UPDATE and DELETE on it fails, and CDC consumers (Debezium, pglogical) receive no row key. Brief ACCESS EXCLUSIVE.`,
               ruleId: 'replica-identity-nothing',
               safeRewrite: {
-                description: 'Give the table a real replica identity: its primary key (the default) or a unique non-null index.',
+                description: 'Give the table a real replica identity: its primary key (the default) or a unique index on NOT NULL columns (not partial, not deferrable).',
                 steps: [
                   `-- Prefer the primary key (the default if one exists)`,
                   `ALTER TABLE ${tableSql} REPLICA IDENTITY DEFAULT;`,
-                  `-- Or a specific unique non-null index`,
-                  `ALTER TABLE ${tableSql} REPLICA IDENTITY USING INDEX <unique_non_null_index>;`,
+                  `-- Or a unique index on NOT NULL columns. It cannot be partial or deferrable`,
+                  `ALTER TABLE ${tableSql} REPLICA IDENTITY USING INDEX <unique_not_null_index>;`,
                 ],
               },
             });
@@ -165,15 +165,15 @@ export function checkProdFootguns(stmt: ParsedStatement): CheckResult[] {
               lockMode: LockMode.ACCESS_EXCLUSIVE,
               blocks: getBlockedOperations(LockMode.ACCESS_EXCLUSIVE),
               risk: RiskLevel.HIGH,
-              message: `ALTER TABLE "${tableName}" REPLICA IDENTITY FULL: every UPDATE and DELETE now writes the entire old row image to WAL. This 10x to 100x amplifies WAL volume on this table and saturates logical replication consumers (Debezium, pglogical). Almost always a misconfiguration.`,
+              message: `ALTER TABLE "${tableName}" REPLICA IDENTITY FULL: every UPDATE and DELETE now writes the entire old row image to WAL. The wider the rows, the more WAL this adds, and it can overload logical replication consumers (Debezium, pglogical). Almost always a misconfiguration.`,
               ruleId: 'replica-identity-full',
               safeRewrite: {
-                description: 'REPLICA IDENTITY FULL is rarely the right answer. Use the table primary key (default) or a unique non-null index. Only use FULL on tables without any unique key, and only if you understand the WAL cost.',
+                description: 'REPLICA IDENTITY FULL is rarely the right answer. Use the table primary key (default) or a unique index on NOT NULL columns (not partial, not deferrable). Only use FULL on tables without any unique key, and only if you understand the WAL cost.',
                 steps: [
                   `-- Prefer the primary key (the default if one exists)`,
                   `ALTER TABLE ${tableSql} REPLICA IDENTITY DEFAULT;`,
-                  `-- Or a specific unique non-null index`,
-                  `ALTER TABLE ${tableSql} REPLICA IDENTITY USING INDEX <unique_non_null_index>;`,
+                  `-- Or a unique index on NOT NULL columns. It cannot be partial or deferrable`,
+                  `ALTER TABLE ${tableSql} REPLICA IDENTITY USING INDEX <unique_not_null_index>;`,
                 ],
               },
             });

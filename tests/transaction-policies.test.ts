@@ -46,6 +46,61 @@ describe('lock_timeout follows the session and the transaction', () => {
   });
 });
 
+describe('lock_timeout in migrations that only change data', () => {
+  const only = async (sql: string): Promise<PolicyViolation[]> => lockViolations(await run(sql));
+
+  it.each([
+    "INSERT INTO plans VALUES (1, 'free');",
+    "BEGIN;\nINSERT INTO plans VALUES (1, 'free') ON CONFLICT DO NOTHING;\nCOMMIT;",
+    'INSERT INTO archive SELECT * FROM plans;',
+  ])('does not ask for it: %s', async (sql) => {
+    expect(await only(sql)).toEqual([]);
+  });
+
+  it.each([
+    "UPDATE plans SET name = 'x' WHERE id = 1;",
+    'DELETE FROM plans WHERE id = 1;',
+    "INSERT INTO plans VALUES (1, 'free') ON CONFLICT (id) DO UPDATE SET name = 'free';",
+    'WITH gone AS (DELETE FROM plans WHERE id = 1 RETURNING *) INSERT INTO archive SELECT * FROM gone;',
+  ])('warns about row locks: %s', async (sql) => {
+    const [violation] = await only(sql);
+    expect(violation).toMatchObject({ ruleId: 'missing-lock-timeout', severity: 'warning' });
+    expect(violation.message).toContain('rows that another transaction has locked');
+  });
+
+  it.each([
+    `INSERT INTO plans VALUES (1);\n${DROP}`,
+    'INSERT INTO plans VALUES (1);\nSELECT migrate_plans();',
+    'INSERT INTO plans VALUES (1);\nCREATE INDEX i ON plans (id);',
+    'SELECT migrate_plans();',
+  ])('stays an error when anything else runs: %s', async (sql) => {
+    expect(await only(sql)).toMatchObject([{ ruleId: 'missing-lock-timeout', severity: 'error' }]);
+  });
+});
+
+describe('timeouts and CONCURRENTLY', () => {
+  const missing = (result: AnalysisResult): string[] =>
+    ids(result).filter((id) => id === 'missing-lock-timeout' || id === 'missing-statement-timeout');
+
+  it.each([
+    'CREATE INDEX CONCURRENTLY i ON users (email);',
+    'DROP INDEX CONCURRENTLY IF EXISTS i;\nCREATE INDEX CONCURRENTLY i ON users (email);',
+    'REINDEX TABLE CONCURRENTLY users;',
+    'REINDEX (CONCURRENTLY) INDEX i;',
+  ])('does not ask for a timeout that could leave an invalid index: %s', async (sql) => {
+    expect(missing(await run(sql))).toEqual([]);
+  });
+
+  it.each([
+    'CREATE INDEX i ON users (email);',
+    'REINDEX TABLE users;',
+    'REINDEX (CONCURRENTLY false) TABLE users;',
+    `CREATE INDEX CONCURRENTLY i ON users (email);\n${DROP}`,
+  ])('still asks for it: %s', async (sql) => {
+    expect(missing(await run(sql))).toEqual(['missing-lock-timeout', 'missing-statement-timeout']);
+  });
+});
+
 describe('timeout values', () => {
   it.each(["'2 seconds'", "'5 minutes'", "'2S'"])('reports %s, which PostgreSQL rejects', async (value) => {
     expect(ids(await run(`SET lock_timeout = ${value};`))).toContain('invalid-timeout-value');

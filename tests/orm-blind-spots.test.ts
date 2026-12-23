@@ -17,6 +17,59 @@ const kysely = (up: string): Promise<ExtractionResult> => extractKyselySQLFromSo
 
 const unread = (result: ExtractionResult): string[] => result.warnings.filter((w) => w.unanalyzable).map((w) => w.message);
 
+describe('constants in builder calls', () => {
+  const COLUMN_TOP = "const TABLE = 'users';\nconst COLUMN = 'age';\nconst LENGTH = 40;\nconst OLD = `${TABLE}_old`;\n";
+
+  it('Knex: reads table names, columns, lists and lengths', async () => {
+    const result = await extractKnexSQLFromSource(`${COLUMN_TOP}export async function up(knex) {
+      await knex.schema.dropTable(OLD);
+      await knex.schema.alterTable(TABLE, (table) => {
+        table.string(COLUMN, LENGTH).defaultTo(COLUMN);
+        table.index([COLUMN, 'id'], TABLE + '_idx');
+        table.dropColumn(\`${'$'}{COLUMN}_2\`);
+      });
+    }`);
+    expect(result.statements).toEqual([
+      'DROP TABLE "users_old"',
+      `ALTER TABLE "users" ADD COLUMN "age" varchar(40) DEFAULT 'age'`,
+      'CREATE INDEX "users_idx" ON "users" ("age", "id")',
+      'ALTER TABLE "users" DROP COLUMN "age_2"',
+    ]);
+    expect(unread(result)).toEqual([]);
+  });
+
+  it('Sequelize: reads table names, columns and options', async () => {
+    const result = await extractSequelizeSQLFromSource(`${COLUMN_TOP}module.exports = { async up(queryInterface) {
+      await queryInterface.removeColumn(TABLE, COLUMN);
+      await queryInterface.addIndex(TABLE, [COLUMN], { name: OLD, concurrently: true });
+    } };`);
+    expect(result.statements).toEqual([
+      'ALTER TABLE "users" DROP COLUMN "age"',
+      'CREATE INDEX CONCURRENTLY "users_old" ON "users" ("age")',
+    ]);
+    expect(unread(result)).toEqual([]);
+  });
+
+  it.each([
+    ['a value from the environment', 'const TABLE = process.env.TABLE;'],
+    ['a let', "let TABLE = 'users';"],
+    ['an import', "import { TABLE } from './tables';"],
+  ])('still reports %s', async (_name, top) => {
+    const viaKnex = await extractKnexSQLFromSource(`${top}\nexport async function up(knex) { await knex.schema.dropTable(TABLE); }`);
+    const viaSequelize = await extractSequelizeSQLFromSource(`${top}\nmodule.exports = { async up(queryInterface) { await queryInterface.dropTable(TABLE); } };`);
+    for (const result of [viaKnex, viaSequelize]) {
+      expect(result.statements ?? []).toEqual([]);
+      expect(unread(result)).toHaveLength(1);
+    }
+  });
+
+  it('does not take a callback parameter for a constant of the same name', async () => {
+    const result = await extractKnexSQLFromSource(`const table = 'wrong';
+      export async function up(knex) { await knex.schema.alterTable('users', (table) => { table.dropColumn('age'); }); }`);
+    expect(result.statements).toEqual(['ALTER TABLE "users" DROP COLUMN "age"']);
+  });
+});
+
 describe('TypeORM', () => {
   it('reads constants, concatenation and numbers into the SQL', async () => {
     const result = await typeorm(

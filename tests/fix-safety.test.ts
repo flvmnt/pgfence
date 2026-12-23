@@ -16,12 +16,35 @@ async function fix(sql: string, split = false): Promise<{ text: string; report: 
 }
 
 describe('--fix never damages the file', () => {
+  it.each([
+    ['goose', '-- +goose Up', '-- +goose Down'],
+    ['dbmate', '-- migrate:up', '-- migrate:down'],
+    ['sql-migrate', '-- +migrate Up', '-- +migrate Down'],
+  ])('never drops the rollback section of a %s file', async (_runner, up, down) => {
+    const rollback = `${down}\nDROP INDEX i;\nALTER TABLE users ADD COLUMN age int; -- put it back\n`;
+    const { text } = await fix(`${up}\nCREATE INDEX i ON users (email);\nALTER TABLE users DROP COLUMN age;\n${rollback}`);
+    expect(text).toContain("SET lock_timeout = '2s';");
+    expect(text.endsWith(rollback)).toBe(true);
+    expect(text.split(down)).toHaveLength(2);
+    expect(text.startsWith(up)).toBe(true);
+  });
+
+  it.each([
+    'CREATE INDEX i ON users (email);\n',
+    'CREATE INDEX CONCURRENTLY i ON users (email);\nALTER TABLE users DROP COLUMN age;\n',
+  ])('adds no short timeout in front of a concurrent build: %s', async (sql) => {
+    const { text } = await fix(sql);
+    expect(text).toContain('CREATE INDEX CONCURRENTLY i ON users (email);');
+    expect(text).not.toContain('SET lock_timeout');
+    expect(text).not.toContain('SET statement_timeout');
+  });
+
   it('keeps the goose Down section and its line endings', async () => {
     const down = '-- +goose Down\nDROP INDEX i;\nDROP TABLE keep_me;\n';
     const { text } = await fix(`-- +goose NO TRANSACTION\n-- +goose Up\nCREATE INDEX i ON users (email);\n${down}`);
     expect(text.endsWith(down)).toBe(true);
     expect(text).toContain('CREATE INDEX CONCURRENTLY i ON users (email);');
-    expect(text.indexOf('-- +goose Up')).toBeLessThan(text.indexOf('SET lock_timeout'));
+    expect(text.indexOf('-- +goose Up')).toBeLessThan(text.indexOf('SET idle_in_transaction_session_timeout'));
   });
 
   it('does not add CONCURRENTLY where the runner opens a transaction', async () => {
